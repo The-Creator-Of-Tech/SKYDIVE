@@ -115,13 +115,14 @@ class Transport:
 
 
 class LiveGuidanceTests(unittest.TestCase):
-    def invoke(self, transport, sd, stop, emit, seconds=1, frame_source=None, frame=FRAME, user_event=None, allow_paused_frames=False, screen_guard=None):
+    def invoke(self, transport, sd, stop, emit, seconds=1, frame_source=None, frame=FRAME, user_event=None, allow_paused_frames=False, screen_guard=None, task_request=None, task_cancel=None):
         with patch.dict("os.environ", {"GEMINI_API_KEY": KEY}, clear=True), \
                 patch.object(live, "_audio_module", return_value=sd), \
                 patch.object(live, "_connect", return_value=transport) as connect:
             live.run_live(live.MODEL, frame, stop, emit.append, seconds=seconds,
                           frame_source=frame_source, user_event=user_event,
-                          allow_paused_frames=allow_paused_frames, screen_guard=screen_guard)
+                          allow_paused_frames=allow_paused_frames, screen_guard=screen_guard,
+                          task_request=task_request, task_cancel=task_cancel)
         connect.assert_called_once_with(KEY)
 
     def test_success_uses_one_approved_png_real_pcm_protocol_and_closes(self):
@@ -288,6 +289,139 @@ class LiveGuidanceTests(unittest.TestCase):
             self.assertEqual(sd.streams, [])
             self.assertEqual(len(transport.sent), 1)
             self.assertTrue(transport.exited)
+
+    def test_task_mode_real_wire_and_review_only_response(self):
+        stop, sd, events, user, proposals, cancelled = threading.Event(), FakeSD(), [], [], [], []
+        class VoiceTask(Transport):
+            n = 0
+            async def recv(self):
+                if not self.ack_sent:
+                    return await super().recv()
+                while not any("audio" in m.get("realtimeInput", {}) for m in self.sent):
+                    await asyncio.sleep(.005)
+                messages = [
+                    {"serverContent": {"inputTranscription": {"text": "Type"}}},
+                    {"serverContent": {"inputTranscription": {"text": "Type hello in Notepad"}}},
+                    {"toolCall": {"functionCalls": [{"id": "call-1", "name": live.TASK_NAME,
+                        "args": {"intent": "notepad_draft", "objective": "hello"}}]}},
+                    {"toolCallCancellation": {"ids": ["call-1"]}},
+                ]
+                if self.n < len(messages):
+                    value = messages[self.n]
+                    self.n += 1
+                    return json.dumps(value)
+                return await super().recv()
+        transport = VoiceTask(stop, sd)
+        def review(req):
+            proposals.append(req)
+            return True
+        self.invoke(transport, sd, stop, events, frame=None, user_event=user.append,
+                    task_request=review, task_cancel=cancelled.append)
+        self.assertEqual(proposals, [live.LiveTaskRequest("call-1", "notepad_draft", "hello", "Type hello in Notepad")])
+        self.assertEqual(cancelled, ["call-1"])
+        setup = transport.sent[0]["setup"]
+        self.assertEqual(setup["inputAudioTranscription"], {})
+        decl = setup["tools"][0]["functionDeclarations"][0]
+        self.assertEqual(decl["name"], live.TASK_NAME)
+        self.assertEqual(decl["behavior"], "NON_BLOCKING")
+        self.assertEqual(decl["parameters"]["properties"]["intent"]["enum"], list(live.TASK_INTENTS))
+        responses = [m["toolResponse"] for m in transport.sent if "toolResponse" in m]
+        self.assertEqual(responses, [{"functionResponses": [{"id": "call-1", "name": live.TASK_NAME,
+            "response": {"status": "awaiting_user_review"}, "scheduling": "WHEN_IDLE", "willContinue": False}]}])
+        self.assertEqual(transport.played, PLAY)
+        self.assertNotIn("Type hello in Notepad", repr(events))
+
+    def test_two_voice_task_turns_reset_only_on_next_genuine_input(self):
+        stop, sd, events, user, proposals, cancelled = threading.Event(), FakeSD(), [], [], [], []
+        class TwoTurns(Transport):
+            n = 0
+            async def recv(self):
+                if not self.ack_sent:
+                    return await super().recv()
+                while not any("audio" in m.get("realtimeInput", {}) for m in self.sent):
+                    await asyncio.sleep(.005)
+                messages = [
+                    {"serverContent": {"inputTranscription": {"text": "Type one"}}},
+                    {"toolCall": {"functionCalls": [{"id": "one", "name": live.TASK_NAME,
+                        "args": {"intent": "notepad_draft", "objective": "one"}}]}},
+                    {"serverContent": {"outputTranscription": {"text": "not user input"}}},
+                    {"serverContent": {"inputTranscription": {"text": " "}}},
+                    {"serverContent": {"inputTranscription": {"text": "Search Google"}}},
+                    {"toolCall": {"functionCalls": [{"id": "two", "name": live.TASK_NAME,
+                        "args": {"intent": "chrome_search", "objective": "Google"}}]}},
+                ]
+                if self.n < len(messages):
+                    value = messages[self.n]
+                    self.n += 1
+                    return json.dumps(value)
+                return await super().recv()
+        transport = TwoTurns(stop, sd)
+        self.invoke(transport, sd, stop, events, frame=None, user_event=user.append,
+                    task_request=lambda req: proposals.append(req) or True,
+                    task_cancel=cancelled.append)
+        self.assertEqual([p.transcript for p in proposals], ["Type one", "Search Google"])
+        self.assertEqual(user, [live.LiveUserEvent("onset"),
+                                live.LiveUserEvent("transcript_partial", "Type one"),
+                                live.LiveUserEvent("reset_review"),
+                                live.LiveUserEvent("onset"),
+                                live.LiveUserEvent("transcript_partial", "Search Google")])
+        self.assertEqual(set(cancelled), {"one", "two"})
+        self.assertEqual(len([m for m in transport.sent if "toolResponse" in m]), 2)
+
+    def test_task_without_review_callbacks_never_connects(self):
+        with patch.object(live, "_connect") as connect, self.assertRaises(Rejected):
+            live.run_live(live.MODEL, None, threading.Event(), lambda _: None,
+                          task_request=lambda _: True)
+        connect.assert_not_called()
+
+    def test_task_requires_fresh_transcript_and_strict_args(self):
+        stop, proposals, cancels = threading.Event(), [], []
+        async def probe():
+            sd = FakeSD()
+            ws = Transport(stop, sd)
+            lane = live._TaskLane(lambda req: proposals.append(req) or True, cancels.append)
+            actions = [
+                ({}, live._Progress(sent_pcm=True)),
+                ({"intent": "notepad_draft", "objective": "hello"}, live._Progress(sent_pcm=True)),
+                ({"intent": "notepad_draft", "objective": "hello"}, live._Progress(sent_pcm=True,
+                    latest_transcript="old", transcript_at=time.monotonic()-60)),
+                ({"intent": "shell", "objective": KEY}, live._Progress(sent_pcm=True,
+                    latest_transcript="hello", transcript_at=time.monotonic())),
+                ({"intent": "open_notepad", "objective": "arbitrary path"}, live._Progress(sent_pcm=True,
+                    latest_transcript="open notepad", transcript_at=time.monotonic())),
+                ({"intent": "notepad_draft", "objective": "x", "transcript": "fake"}, live._Progress(sent_pcm=True,
+                    latest_transcript="hello", transcript_at=time.monotonic())),
+            ]
+            for i, (args, progress) in enumerate(actions):
+                await lane.propose(ws, {"functionCalls": [{"id": str(i), "name": live.TASK_NAME,
+                    "args": args}]}, stop, progress)
+            self.assertTrue(all(x["toolResponse"]["functionResponses"][0]["response"]["status"] == "rejected"
+                                for x in ws.sent))
+            self.assertEqual(proposals, [])
+            self.assertEqual(cancels, [])
+        asyncio.run(probe())
+
+    def test_task_duplicate_stop_and_session_cleanup(self):
+        stop, proposals, cancels = threading.Event(), [], []
+        async def probe():
+            ws = Transport(stop, FakeSD())
+            lane = live._TaskLane(lambda req: proposals.append(req) or True, cancels.append)
+            call = {"functionCalls": [{"id": "id1", "name": live.TASK_NAME,
+                        "args": {"intent": "open_notepad", "objective": ""}}]}
+            progress = live._Progress(sent_pcm=True, latest_transcript="open notepad", transcript_at=time.monotonic())
+            await lane.propose(ws, call, stop, progress)
+            with self.assertRaises(live.LiveFailure):
+                await lane.propose(ws, call, stop, progress)
+            self.assertEqual(len(proposals), 1)
+            lane.close()
+            self.assertEqual(cancels, ["id1"])
+            stop.set()
+            fresh = {"functionCalls": [{"id": "id2", "name": live.TASK_NAME,
+                        "args": {"intent": "open_notepad", "objective": ""}}]}
+            await lane.propose(ws, fresh, stop, progress)
+            self.assertEqual(len(proposals), 1)
+            self.assertEqual(len(ws.sent), 1)
+        asyncio.run(probe())
 
     def test_audio_only_refuses_capture_source_before_connect(self):
         with patch.dict("os.environ", {"GEMINI_API_KEY": KEY}, clear=True), \

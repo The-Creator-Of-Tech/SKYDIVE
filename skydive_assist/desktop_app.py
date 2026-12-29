@@ -196,6 +196,10 @@ class DesktopController:
             picked.append("launch_isolated")
             dialog.destroy()
         ttk.Button(dialog,text="Launch isolated Chrome",command=launch).pack(pady=(0,6))
+        def launch_note():
+            picked.append("launch_notepad")
+            dialog.destroy()
+        ttk.Button(dialog,text="Launch fresh Notepad",command=launch_note).pack(pady=(0,6))
         ttk.Button(dialog,text="Cancel",command=dialog.destroy).pack(pady=(0,8))
         dialog.grab_set()
         self.root.wait_window(dialog)
@@ -203,6 +207,8 @@ class DesktopController:
             return False
         if picked[0]=="launch_isolated":
             return self._confirm_launch_chrome()
+        if picked[0]=="launch_notepad":
+            return self._confirm_launch_notepad()
         return self._install_target(picked[0])
 
     def _confirm_launch_chrome(self,pending_query=None):
@@ -222,6 +228,26 @@ class DesktopController:
                     if pending_query:
                         self.events.put_nowait((generation,"transcript",pending_query))
         return self._start("launch",run,"acting","Launching verified isolated Chrome. Stop prevents any further action.",
+                           "Local app launch only")
+
+    def _confirm_launch_notepad(self,pending_text=None):
+        if self._busy():
+            return False
+        if not messagebox.askyesno("Launch fresh Microsoft Notepad?",
+            "Open the Windows Notepad application. Only a provably new blank single-tab window may be selected. "
+            "If Windows restores older tabs, no document content will be captured or modified; you may need to open a new blank window manually. "
+            "No typing or upload until separate task review.",
+            parent=self._dialog_parent()):
+            return False
+        from .desktop_native import launch_fresh_app
+        def run(cancel,generation):
+            descriptor=launch_fresh_app("notepad",cancel=cancel)
+            with self.lock:
+                if generation==self.generation and not cancel.is_set():
+                    self.events.put_nowait((generation,"selected",descriptor))
+                    if pending_text:
+                        self.events.put_nowait((generation,"transcript",pending_text))
+        return self._start("launch",run,"acting","Launching verified fresh Notepad. Stop prevents further action.",
                            "Local app launch only")
 
     def _install_target(self,descriptor):
@@ -345,14 +371,20 @@ class DesktopController:
         return self._start("capture",run,"capturing","Activating selected app. If needed click its title bar within 12 seconds.",
                            "Local capture only")
 
-    def submit(self,objective):
+    def submit(self,objective,*,expected_app=None):
         if self._busy() or not isinstance(objective,str) or not objective.strip():
             return False
         launch=re.fullmatch(r"(?:open|launch|start)\s+(?:google\s+)?chrome(?:\s+and\s+(?:search(?:\s+for)?|find)\s+(.{1,200}))?[.!]?",objective.strip(),re.I)
-        if launch:
+        if launch and expected_app is None:
             return self._confirm_launch_chrome(launch.group(1))
+        note_launch=re.fullmatch(r"(?:open|launch|start)\s+(?:microsoft\s+)?notepad(?:\s+and\s+(?:type|write)\s+(.{1,1000}))?[.!]?",objective.strip(),re.I)
+        if note_launch and expected_app is None:
+            return self._confirm_launch_notepad(note_launch.group(1))
         if self.target is None or self.preview_frame is None:
             self._display("error","Select a fresh app and capture its local preview first.")
+            return False
+        if expected_app is not None and self.target.identity.app!=expected_app:
+            self._display("error","Reviewed task target changed. Select the exact approved app again.")
             return False
         if not self.hotkey.available:
             self._display("error","Global emergency shortcut unavailable. Desktop execution disabled.")
@@ -588,15 +620,16 @@ class DesktopController:
                   "Google receives microphone audio during the session; eligible free usage depends on your project quota "
                   "and data-use terms. Use non-sensitive content and headphones.",
                   wraplength=440).pack(anchor="w",pady=(6,10))
-        mode=tk.StringVar(master=dialog,value="compat" if compatibility else "audio")
+        mode=tk.StringVar(master=dialog,value="audio")
         duration=tk.StringVar(master=dialog,value="120")
         if compatibility:
             ttk.Radiobutton(body,text="Voice only — compatibility (no speech transcript)",variable=mode,value="compat").pack(anchor="w",pady=3)
             ttk.Label(body,text="Same audio-only setup as v0.3.1. Use this for a controlled voice connection test. Typed tasks remain available; spoken task review is not enabled.",
                       wraplength=435).pack(anchor="w",pady=(0,5))
-            ttk.Radiobutton(body,text="Voice + reviewed spoken tasks (input transcription)",variable=mode,value="audio").pack(anchor="w",pady=3)
-            ttk.Label(body,text="Input speech fragments can stop a task and be reviewed for a new one. Every new task still requires authorization. No automatic retry or mode switching.",
+            ttk.Radiobutton(body,text="Voice + reviewed spoken tasks (Gemini task requests)",variable=mode,value="audio").pack(anchor="w",pady=3)
+            ttk.Label(body,text="Gemini can propose Notepad or public Chrome search tasks, not execute them directly. Review and authorize the actual work. No automatic retry or mode switching.",
                       wraplength=435).pack(anchor="w",pady=(0,5))
+            ttk.Radiobutton(body,text="Voice + transcript only (diagnostic, no task tool)",variable=mode,value="transcript").pack(anchor="w",pady=3)
         else:
             ttk.Radiobutton(body,text="Voice only • no screenshot or desktop action",variable=mode,value="audio").pack(anchor="w",pady=3)
         screen=ttk.Radiobutton(body,text="Voice + explicitly reviewed selected-app preview",variable=mode,value="screen")
@@ -625,7 +658,7 @@ class DesktopController:
         def accept():
             selected=mode.get()
             allowed=(selected=="screen" and screen_available or selected=="audio"
-                     or selected=="compat" and compatibility)
+                     or selected in {"compat","transcript"} and compatibility)
             limits=(30,60,120) if selected=="screen" else (30,60,120,180,300)
             if not allowed or int(duration.get()) not in limits:
                 return

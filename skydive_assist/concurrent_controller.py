@@ -15,6 +15,7 @@ from .session import Rejected
 from .session_coordinator import ConcurrentSessionCoordinator
 from .live_guidance import run_live, LiveFailure, MODEL as LIVE_MODEL, capture_callback_pending
 from .audio_meter import AudioMeter
+from .task_voice_review import PendingVoiceTask,match_task_to_transcript
 
 
 class ConcurrentDesktopController(DesktopController):
@@ -41,6 +42,16 @@ class ConcurrentDesktopController(DesktopController):
         self.heard=None
         self.voice_revision=0
         self.scope_voice_revision=None
+        self.scope_task_call=None
+        self.proposal_lock=threading.RLock()
+        self.proposal=None
+        self.displayed_proposal=None
+        self.proposal_ids=set()
+        self.cancelled_proposals=set()
+        self.pending_voice_task=None
+        self.live_session_number=0
+        self.live_current="Stopped"
+        self.task_current="No task"
         super().__init__(root)
 
     def _media_busy(self):
@@ -53,13 +64,28 @@ class ConcurrentDesktopController(DesktopController):
                 or self._media_busy() and self.media_target is not None and self.media_phase=="connecting")
 
     def _display(self,phase,message,privacy=None):
+        if not str(message).startswith("LIVE-"):
+            self.task_current=str(message)
         if not self._media_busy():
-            return super()._display(phase,message,privacy)
+            result=super()._display(phase,message,privacy)
+            self._current_labels()
+            return result
         self.phase=phase
         if privacy is not None:
             self.privacy=privacy
         self.status.set(str(message))
         self._compose()
+
+    def _current_labels(self):
+        self.bar.set_current_status(getattr(self,"live_current","Stopped"),
+                                    getattr(self,"task_current","No task"))
+
+    def _remember(self,text):
+        stamp=time.strftime("%H:%M:%S")
+        label=str(text)
+        if not label.startswith("[Live #"):
+            label="[Task/controller] "+label
+        super()._remember(stamp+" "+label)
 
     def settings(self):
         if self._media_busy():
@@ -127,14 +153,18 @@ class ConcurrentDesktopController(DesktopController):
         self._revoke_screen()
         super()._detach()
 
-    def submit(self,objective):
-        # A speech correction arriving during the modal task-authorization
-        # flow invalidates that proposed objective before any lease is opened.
-        self.scope_voice_revision=self.voice_revision
+    def submit(self,objective,*,expected_app=None,reviewed_proposal=None):
+        # A speech correction or cancellation during a task-scope dialog
+        # invalidates the exact proposal before any lease may be opened.
+        self.scope_voice_revision=(reviewed_proposal.voice_revision if reviewed_proposal else self.voice_revision)
+        self.scope_task_call=(reviewed_proposal.request.call_id if reviewed_proposal else None)
         try:
-            return super().submit(objective)
+            if reviewed_proposal and not self._proposal_current(reviewed_proposal):
+                return False
+            return super().submit(objective,expected_app=expected_app)
         finally:
             self.scope_voice_revision=None
+            self.scope_task_call=None
 
     def _new_cancel(self):
         return self.action_lease.cancel
@@ -142,8 +172,8 @@ class ConcurrentDesktopController(DesktopController):
     def _start(self,kind,fn,phase,message,privacy):
         if self._busy() or self.closing:
             return False
-        if (self.scope_voice_revision is not None
-                and self.scope_voice_revision!=self.voice_revision):
+        if ((self.scope_voice_revision is not None and self.scope_voice_revision!=self.voice_revision)
+                or getattr(self,"scope_task_call",None) in self.cancelled_proposals):
             self._display("paused","Voice input changed while authorizing. Review the heard text and authorize again.")
             return False
         if self.vision:
@@ -165,8 +195,8 @@ class ConcurrentDesktopController(DesktopController):
                 self._renew_screen(task=True)
         lease=self.coordinator.start("action")
         self.action_lease=lease
-        if (self.scope_voice_revision is not None
-                and self.scope_voice_revision!=self.voice_revision):
+        if ((self.scope_voice_revision is not None and self.scope_voice_revision!=self.voice_revision)
+                or getattr(self,"scope_task_call",None) in self.cancelled_proposals):
             self.coordinator.cancel_action()
             self._revoke_screen()
         def wrapped(cancel,generation):
@@ -215,32 +245,159 @@ class ConcurrentDesktopController(DesktopController):
 
     def emergency_stop(self):
         self.coordinator.stop_all()
+        with self.proposal_lock:
+            self.proposal=None
+            self.pending_voice_task=None
         self._revoke_screen()
         super().emergency_stop()
 
     def _on_user_event(self,lease,event):
         from .live_guidance import LiveUserEvent
-        if type(event) is LiveUserEvent and self.coordinator.current(lease) and event.kind=="onset":
-            self.voice_revision+=1
+        if type(event) is LiveUserEvent and self.coordinator.current(lease) and event.kind in {"onset","reset_review"}:
+            with self.proposal_lock:
+                had_proposal=bool(self.proposal or self.displayed_proposal or self.pending_voice_task)
+                self.voice_revision+=1
+                self.proposal=None
+                self.pending_voice_task=None
+            if event.kind=="reset_review":
+                self.media_events.put((lease,"heard_reset",None))
+            elif had_proposal:
+                self.media_events.put((lease,"proposal_clear",None))
         disarmed,review=self.coordinator.on_input_event(lease,event)
         if disarmed:
             self._invalidate_action()
         if review:
             self.media_events.put((lease,"heard",review))
 
-    def use_heard(self):
-        if not self.heard or not self.media_lease:
+    def _proposal_current(self,proposal):
+        return (proposal.lease is self.media_lease and self.coordinator.current(proposal.lease)
+                and proposal.voice_revision==self.voice_revision
+                and proposal.request.call_id not in self.cancelled_proposals)
+
+    def _on_task_request(self,lease,request):
+        """Provider tool proposes review only; never launches or executes."""
+        from .live_guidance import LiveTaskRequest
+        if type(request) is not LiveTaskRequest or not self.coordinator.current(lease):
             return False
+        review=self.coordinator.current_review(lease)
+        revision=self.voice_revision
+        target=self.target
+        selected=target.identity.app if target is not None else None
+        if (review is None or review.text!=request.transcript or time.monotonic()-review.updated_at>20
+                or not match_task_to_transcript(request.intent,request.objective,review.text,selected)):
+            return False
+        proposal=PendingVoiceTask(lease,request,review.revision,revision)
+        with self.proposal_lock:
+            if (revision!=self.voice_revision or lease.cancel.is_set()
+                    or request.call_id in self.proposal_ids or len(self.proposal_ids)>=128
+                    or self.proposal is not None or self.pending_voice_task is not None
+                    or self.scope_task_call is not None):
+                return False
+            self.proposal_ids.add(request.call_id)
+            self.proposal=proposal
+        self.media_events.put((lease,"task_proposal",proposal))
+        return True
+
+    def _on_task_cancel(self,lease,call_id):
+        """Invalidate only an unconsumed proposal or scope-review flow."""
+        if lease is not self.media_lease:
+            return
+        with self.proposal_lock:
+            if call_id not in self.proposal_ids:
+                return
+            self.cancelled_proposals.add(call_id)
+            if self.proposal and self.proposal.request.call_id==call_id:
+                self.proposal=None
+            if self.pending_voice_task and self.pending_voice_task[0].request.call_id==call_id:
+                self.pending_voice_task=None
+            authorizing=self.scope_task_call==call_id
+        if authorizing and self.coordinator.cancel_action():
+            self._invalidate_action()
+        self.media_events.put((lease,"proposal_clear",None))
+
+    def _with_proposal_scope(self,proposal,fn):
+        if not self._proposal_current(proposal):
+            return False
+        self.scope_voice_revision=proposal.voice_revision
+        self.scope_task_call=proposal.request.call_id
         try:
-            value=self.coordinator.reviewed_text(self.media_lease,self.heard.revision)
+            return fn()
+        finally:
+            self.scope_voice_revision=None
+            self.scope_task_call=None
+
+    def _begin_proposed_task(self,proposal):
+        req=proposal.request
+        expected="notepad" if req.intent in {"notepad_draft","open_notepad"} else "chrome"
+        literal=req.objective
+        launch=(self._confirm_launch_notepad if expected=="notepad" else self._confirm_launch_chrome)
+        if req.intent.startswith("open_"):
+            return self._with_proposal_scope(proposal,lambda:launch())
+        if self.target is not None and self.target.identity.app==expected:
+            if self.preview_frame is not None and self.preview_frame.identity==self.target.identity:
+                return self.submit(literal,expected_app=expected,reviewed_proposal=proposal)
+            # Explicit Review proposed task opens a fresh local preview before
+            # showing the ordinary exact task scope. No provider upload yet.
+            self.pending_voice_task=(proposal,"capture",self.target)
+            if not self._with_proposal_scope(proposal,self.capture):
+                self.pending_voice_task=None
+                return False
+            return True
+        old=self.target
+        self.pending_voice_task=(proposal,"launch",old)
+        if not self._with_proposal_scope(proposal,lambda:launch(literal)):
+            self.pending_voice_task=None
+            return False
+        return True
+
+    def _advance_pending_voice(self):
+        pending=self.pending_voice_task
+        if not pending or self._busy() or self.closing:
+            return
+        proposal,stage,old=pending
+        if not self._proposal_current(proposal) or self.phase in {"error","paused","stopped","stopping"}:
+            self.pending_voice_task=None
+            return
+        expected="notepad" if proposal.request.intent=="notepad_draft" else "chrome"
+        if stage=="launch":
+            if self.target is None or self.target is old or self.target.identity.app!=expected:
+                self.pending_voice_task=None
+                return
+            self.pending_voice_task=(proposal,"capture",self.target)
+            if not self._with_proposal_scope(proposal,self.capture):
+                self.pending_voice_task=None
+        elif stage=="capture":
+            self.pending_voice_task=None
+            if (self.target is old and self.preview_frame is not None
+                    and self.preview_frame.identity==self.target.identity):
+                self.submit(proposal.request.objective,expected_app=expected,reviewed_proposal=proposal)
+
+    def use_heard(self):
+        if not self.heard or not self.media_lease or self._busy():
+            return False
+        with self.proposal_lock:
+            proposed=self.displayed_proposal
+            if proposed is not None:
+                if self.proposal is not proposed:
+                    return False
+                self.proposal=None
+        if proposed:
+            current=self.coordinator.current_review(self.media_lease)
+            if (not self._proposal_current(proposed) or current is None
+                    or current.revision!=proposed.heard_revision
+                    or time.monotonic()-current.updated_at>20):
+                return False
+        try:
+            value=self.coordinator.reviewed_text(self.media_lease,
+                       proposed.heard_revision if proposed else self.heard.revision)
         except Rejected:
             return False
         self.heard=None
+        self.displayed_proposal=None
         self.bar.set_heard_review(None)
-        self.bar.set_input(value)
-        # This click is an explicit user request to review the exact heard
-        # objective. Normal task scope dialog remains mandatory; no automatic
-        # dispatch merely from receiving a transcript.
+        self.bar.set_input(proposed.request.objective if proposed else value)
+        if proposed:
+            return self._begin_proposed_task(proposed)
         return self.submit(value)
 
     def _frame_source(self,lease):
@@ -297,6 +454,7 @@ class ConcurrentDesktopController(DesktopController):
         if self.kind=="dictation" and self._busy():
             return False
         if not os.environ.get("GEMINI_API_KEY","").strip():
+            self.live_current="LIVE-KEY: no configured key"
             self._show_error("LIVE-KEY: No Gemini API key configured. Open Settings, enter your own key, then start Live. No microphone or network was opened.")
             return False
         available=(not self._busy() and self.target is not None and self.preview_frame is not None
@@ -306,15 +464,17 @@ class ConcurrentDesktopController(DesktopController):
             return False
         mode,seconds=choice
         attached=mode=="screen"
-        transcript=mode in {"audio","screen"}
-        if (mode not in {"compat","audio","screen"} or type(seconds) is not int
+        transcript=mode in {"transcript","audio","screen"}
+        task_mode=mode in {"audio","screen"}
+        if (mode not in {"compat","transcript","audio","screen"} or type(seconds) is not int
                 or not 1<=seconds<=(120 if attached else 300) or attached and not available):
             self._show_error("LIVE-SESSION: Invalid session duration or sharing mode.")
             return False
         # Separate explicit consent for input transcripts and any task sharing.
         if transcript and not messagebox.askyesno("Consent to reviewed voice corrections?",
-            "Gemini input speech fragments may stop any active desktop task. They are held only in memory for you to review. "
-            "They never grant new task authority. If a screen is attached, later separately authorized tasks in that exact app "
+            ("Gemini can propose supported desktop tasks for your review. Proposals are held only in memory and never grant task authority. "
+             "You must review and authorize actual work. " if task_mode else "Input transcription only; no model task requests are enabled. ")
+            +"Actual input speech fragments may stop an active task. If a screen is attached, later separately authorized tasks in that exact app "
             "may share their verified current frames. Voice remains active if screen sharing pauses. Continue?",
             parent=self._dialog_parent()):
             return False
@@ -331,6 +491,15 @@ class ConcurrentDesktopController(DesktopController):
         self.media_terminal=None
         self.vision=None
         self.heard=None
+        with self.proposal_lock:
+            self.proposal=None
+            self.displayed_proposal=None
+            self.proposal_ids.clear()
+            self.cancelled_proposals.clear()
+            self.pending_voice_task=None
+        self.live_session_number+=1
+        self.live_current=f"#{self.live_session_number} Connecting: "+("task review" if task_mode else "transcript only" if transcript else "compatibility voice")
+        self._remember(f"[Live #{self.live_session_number}] New session started; previous entries are historical.")
         meter=AudioMeter()
         self.media_meter=meter
         self.media_phase="connecting"
@@ -359,7 +528,9 @@ class ConcurrentDesktopController(DesktopController):
                          frame_source=(lambda:self._frame_source(lease)) if attached else None,
                          meter=meter,user_event=(lambda event:self._on_user_event(lease,event)) if transcript else None,
                          allow_paused_frames=attached,
-                         screen_guard=(lambda png:self._screen_delivery(lease,png)) if attached else None)
+                         screen_guard=(lambda png:self._screen_delivery(lease,png)) if attached else None,
+                         task_request=(lambda req:self._on_task_request(lease,req)) if task_mode else None,
+                         task_cancel=(lambda cid:self._on_task_cancel(lease,cid)) if task_mode else None)
             except Exception as exc:
                 if not lease.cancel.is_set():
                     detail=(f"LIVE-{exc.stage.upper()}/{exc.category.upper()}"
@@ -377,6 +548,7 @@ class ConcurrentDesktopController(DesktopController):
         return True
 
     def _compose(self):
+        self._current_labels()
         busy=self._media_busy()
         if not busy:
             if self.kind!="dictation":
@@ -420,7 +592,24 @@ class ConcurrentDesktopController(DesktopController):
                 continue
             if kind=="heard":
                 self.heard=value
+                self.displayed_proposal=None
                 self.bar.set_heard_review(value.text)
+            elif kind=="task_proposal":
+                with self.proposal_lock:
+                    ready=self.proposal is value
+                if ready and self._proposal_current(value):
+                    self.displayed_proposal=value
+                    req=value.request
+                    description=req.intent.replace("_"," ") + (": "+req.objective if req.objective else "")
+                    self.bar.set_heard_review(req.transcript,description)
+                    self.bar.show_activity()
+            elif kind=="heard_reset":
+                self.heard=None
+                self.displayed_proposal=None
+                self.bar.set_heard_review(None)
+            elif kind=="proposal_clear":
+                self.displayed_proposal=None
+                self.bar.set_heard_review(self.heard.text if self.heard else None)
             elif kind=="frame":
                 if not self.screen_revoked:
                     self.bar.set_preview(value.png)
@@ -429,17 +618,25 @@ class ConcurrentDesktopController(DesktopController):
                     kind,value=self.media_terminal
                 if kind in {"idle","error"}:
                     self.media_terminal=(kind,value)
-                    self._remember(value)
+                    self._remember(f"[Live #{self.live_session_number}] {value}")
                     if kind=="error":
                         self.bar.show_activity()
                 self.media_phase,self.media_message=kind,value
+                self.live_current=f"#{self.live_session_number} {value}"
         if self.media_worker and not self._media_busy():
             self.media_worker=None
             self.heard=None
+            with self.proposal_lock:
+                self.proposal=None
+                self.displayed_proposal=None
+                self.pending_voice_task=None
             self.bar.set_heard_review(None)
+            if self.media_terminal is None:
+                self.live_current=f"#{self.live_session_number} Stopped"
             if self.media_terminal and not self._busy() and not self.stop_requested:
                 self._display(*self.media_terminal,"No screen / mic shared")
             self.media_terminal=None
         super().poll()
         if not self.closing:
             self._compose()
+            self._advance_pending_voice()

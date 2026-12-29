@@ -30,6 +30,15 @@ class ConcurrentControllerTests(unittest.TestCase):
         c.heard=None
         c.voice_revision=0
         c.scope_voice_revision=None
+        c.scope_task_call=None
+        c.proposal_lock=threading.RLock()
+        c.proposal=None
+        c.displayed_proposal=None
+        c.proposal_ids=set()
+        c.cancelled_proposals=set()
+        c.pending_voice_task=None
+        c.target=None
+        c._busy=Mock(return_value=False)
         c.broker=Mock()
         self.assertTrue(c.coordinator.bind_broker(c.action_lease,c.broker))
         return c
@@ -50,6 +59,89 @@ class ConcurrentControllerTests(unittest.TestCase):
         c.submit.assert_called_once_with("new objective")
         self.assertFalse(c.use_heard())
         self.assertTrue(c.action_lease.cancel.is_set())
+    def test_tool_proposal_requires_actual_transcript_and_user_click(self):
+        from skydive_assist.live_guidance import LiveTaskRequest
+        c=self.controller()
+        req=LiveTaskRequest("call-1","notepad_draft","hello world","Open Notepad and type hello world")
+        self.assertFalse(c._on_task_request(c.media_lease,req))
+        c._on_user_event(c.media_lease,LiveUserEvent("onset",""))
+        c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial",req.transcript))
+        self.assertFalse(c._on_task_request(c.media_lease,LiveTaskRequest("bad","notepad_draft","made up",req.transcript)))
+        self.assertTrue(c._on_task_request(c.media_lease,req))
+        self.assertFalse(c._on_task_request(c.media_lease,req))
+        c.submit.assert_not_called()
+        c._begin_proposed_task=Mock(return_value=True)
+        c._begin_proposed_task.assert_not_called()
+        c.heard=c.coordinator.current_review(c.media_lease)
+        c.displayed_proposal=c.proposal
+        self.assertTrue(c.use_heard())
+        c._begin_proposed_task.assert_called_once()
+        self.assertEqual(c._begin_proposed_task.call_args.args[0].request,req)
+        c.submit.assert_not_called()
+    def test_stale_cancelled_proposal_cannot_authorize(self):
+        from skydive_assist.live_guidance import LiveTaskRequest
+        c=self.controller()
+        req=LiveTaskRequest("call-1","open_chrome","","Open Chrome")
+        c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial",req.transcript))
+        self.assertTrue(c._on_task_request(c.media_lease,req))
+        c.heard=c.coordinator.current_review(c.media_lease)
+        c.displayed_proposal=c.proposal
+        c._on_task_cancel(c.media_lease,"call-1")
+        self.assertFalse(c.use_heard())
+        c.submit.assert_not_called()
+    def test_new_speech_reset_invalidates_old_review_and_supports_next_task(self):
+        from skydive_assist.live_guidance import LiveTaskRequest
+        c=self.controller()
+        c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial","Open Chrome"))
+        self.assertTrue(c._on_task_request(c.media_lease,LiveTaskRequest("one","open_chrome","","Open Chrome")))
+        c._on_user_event(c.media_lease,LiveUserEvent("reset_review",""))
+        self.assertIsNone(c.proposal)
+        c._on_user_event(c.media_lease,LiveUserEvent("onset",""))
+        c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial","Open Notepad"))
+        self.assertEqual(c.coordinator.current_review(c.media_lease).text,"Open Notepad")
+        self.assertTrue(c._on_task_request(c.media_lease,LiveTaskRequest("two","open_notepad","","Open Notepad")))
+    def test_selected_proposed_literal_uses_exact_app_scope(self):
+        from skydive_assist.live_guidance import LiveTaskRequest
+        c=self.controller()
+        c.target=Mock()
+        c.target.identity.app="notepad"
+        c.preview_frame=Mock(identity=c.target.identity)
+        req=LiveTaskRequest("one","notepad_draft","open chrome","Type open chrome in Notepad")
+        c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial",req.transcript))
+        self.assertTrue(c._on_task_request(c.media_lease,req))
+        c.heard=c.coordinator.current_review(c.media_lease)
+        c.displayed_proposal=c.proposal
+        c.submit.assert_not_called()
+        self.assertTrue(c.use_heard())
+        self.assertEqual(c.submit.call_args.args,("open chrome",))
+        self.assertEqual(c.submit.call_args.kwargs["expected_app"],"notepad")
+    def test_no_target_launch_then_local_capture_then_review_scope(self):
+        from skydive_assist.live_guidance import LiveTaskRequest
+        c=self.controller()
+        c.closing=False
+        c.phase="idle"
+        c._confirm_launch_notepad=Mock(return_value=True)
+        c._confirm_launch_chrome=Mock(return_value=True)
+        c.capture=Mock(return_value=True)
+        req=LiveTaskRequest("one","notepad_draft","hello","Open Notepad and type hello")
+        c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial",req.transcript))
+        self.assertTrue(c._on_task_request(c.media_lease,req))
+        c.heard=c.coordinator.current_review(c.media_lease)
+        c.displayed_proposal=c.proposal
+        c._confirm_launch_notepad.assert_not_called()
+        self.assertTrue(c.use_heard())
+        c._confirm_launch_notepad.assert_called_once_with("hello")
+        c.submit.assert_not_called()
+        c.target=Mock()
+        c.target.identity.app="notepad"
+        c._advance_pending_voice()
+        c.capture.assert_called_once()
+        c.submit.assert_not_called()
+        c.preview_frame=Mock(identity=c.target.identity)
+        c._advance_pending_voice()
+        c.submit.assert_called_once()
+        self.assertEqual(c.submit.call_args.kwargs["expected_app"],"notepad")
+        self.assertIsNone(c.pending_voice_task)
     def test_manual_takeover_is_action_only_global_stop_both(self):
         c=self.controller()
         c._manual_takeover()
@@ -112,6 +204,14 @@ class LiveModeTests(unittest.TestCase):
         c.screen_epoch=0
         c.screen_ticket=None
         c.media_cache=None
+        c.proposal_lock=threading.RLock()
+        c.proposal=None
+        c.displayed_proposal=None
+        c.proposal_ids=set()
+        c.cancelled_proposals=set()
+        c.pending_voice_task=None
+        c.live_session_number=0
+        c._remember=Mock()
         c._busy=Mock(return_value=False)
         c._choose_live_mode=Mock(return_value=(mode,30))
         c._dialog_parent=Mock()
@@ -131,6 +231,8 @@ class LiveModeTests(unittest.TestCase):
             self.assertIsNone(run.call_args.kwargs["user_event"])
             self.assertIsNone(run.call_args.kwargs["frame_source"])
             self.assertIsNone(run.call_args.kwargs["screen_guard"])
+            self.assertIsNone(run.call_args.kwargs["task_request"])
+            self.assertIsNone(run.call_args.kwargs["task_cancel"])
             consent.assert_not_called()
     def test_spoken_task_mode_requires_consent_and_is_not_silent_fallback(self):
         from unittest.mock import patch
@@ -148,5 +250,18 @@ class LiveModeTests(unittest.TestCase):
             c.media_worker.join(2)
             self.assertFalse(c.media_worker.is_alive())
             self.assertTrue(callable(run.call_args.kwargs["user_event"]))
+            self.assertTrue(callable(run.call_args.kwargs["task_request"]))
+            self.assertTrue(callable(run.call_args.kwargs["task_cancel"]))
             self.assertIsNone(run.call_args.args[1])
             run.assert_called_once()
+    def test_transcript_diagnostic_has_no_task_tool(self):
+        from unittest.mock import patch
+        c=self.controller("transcript")
+        with patch.dict("os.environ",{"GEMINI_API_KEY":"synthetic-not-a-real-key"}), \
+             patch("skydive_assist.concurrent_controller.run_live") as run, \
+             patch("skydive_assist.concurrent_controller.messagebox.askyesno",return_value=True):
+            self.assertTrue(c.live())
+            c.media_worker.join(2)
+            self.assertTrue(callable(run.call_args.kwargs["user_event"]))
+            self.assertIsNone(run.call_args.kwargs["task_request"])
+            self.assertIsNone(run.call_args.kwargs["task_cancel"])

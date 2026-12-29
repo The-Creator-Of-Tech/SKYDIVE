@@ -375,23 +375,157 @@ def native_operation_pending():
     return _NATIVE_SLOT.locked()
 
 
-def launch_fresh_app(app, cancel=None):
-    """Explicit UI action only: start signed Chrome with a new isolated profile.
+def _root_snapshot():
+    """Bounded HWND/PID metadata only, including invisible pre-existing roots."""
+    roots = []
+    @checks._ENUM
+    def collect(hwnd, _):
+        if len(roots) >= 4096:
+            return False
+        pid = checks._owner_pid(hwnd)
+        if pid:
+            roots.append((hwnd, pid))
+        return True
+    if not checks._EnumWindows(collect, 0):
+        raise Rejected("Prior window identities could not be safely inventoried.")
+    return frozenset(roots)
 
-    No model-selected executable/flags or existing user profile are accepted.
-    Notepad is manually selected because its packaged launcher can restore
-    prior user documents. A launched browser remains open; its temporary
+
+def _new_notepad_candidate(before, started):
+    """Never inspect a prior HWND's title, UIA tree or text."""
+    previous_handles = {hwnd for hwnd, _ in before}
+    candidates = []
+    for hwnd, pid in checks._visible_roots():
+        if hwnd in previous_handles or checks._class(hwnd) not in _NOTEPAD_CLASSES:
+            continue
+        try:
+            item = _describe(hwnd, app="notepad")
+        except Rejected:
+            continue
+        if item.pid == pid and item.creation_time >= started:
+            candidates.append(item)
+    if len(candidates) > 1:
+        raise Rejected("Multiple new Notepad windows appeared. Manually select a fresh blank window.")
+    return candidates[0] if candidates else None
+
+
+def _prove_new_notepad_blank(descriptor, cancel):
+    """Prove emptiness by lengths/endpoints, never retrieve prior text or screenshot."""
+    def work(uia, module, cancelled):
+        def check():
+            if cancelled():
+                raise Rejected("Notepad launch stopped; any opened window remains detached.")
+            _default_desktop()
+            if (_Foreground() != descriptor.hwnd
+                    or _describe(descriptor.hwnd, app="notepad") != descriptor):
+                raise Rejected("New Notepad identity or foreground changed; select manually.")
+        check()
+        hwnd, pid = descriptor.hwnd, descriptor.pid
+        geometry = _geometry(hwnd)
+        root = _root(uia, hwnd, pid)
+        # Count all tab controls before looking for editor metadata.
+        tabs = _elements(uia, root, 30003, 50019, 16)
+        if (len(tabs) != 1 or tabs[0].CurrentProcessId != pid
+                or tabs[0].CurrentIsOffscreen or tabs[0].CurrentName not in {"Untitled", "Untitled - Notepad", "New Tab"}):
+            raise Rejected("Notepad restored tabs or is not a fresh untitled window; open a new blank window manually.")
+        _element_safe(tabs[0], pid)
+        tab_id = _runtime(tabs[0])
+        editors = {}
+        for kind in (50004, 50030):
+            for element in _visible_elements(uia, root, kind, pid, 32):
+                try:
+                    _element_safe(element, pid)
+                    l, t, r, b = _bounds(element, geometry)
+                    if r-l < 120 or b-t < 60 or (r-l)*(b-t) < geometry[2]*geometry[3]//5:
+                        continue
+                    # Text pattern availability only; don't read the text.
+                    _text_pattern(element, module)
+                    editors[_runtime(element)] = element
+                except Exception:
+                    continue
+        if len(editors) != 1:
+            raise Rejected("Cannot prove a single new blank Notepad editor; select manually.")
+        editor = next(iter(editors.values()))
+        check()
+        handle = editor.CurrentNativeWindowHandle
+        if (handle and native.IsWindow(handle) and checks._owner_pid(handle) == pid
+                and _Ancestor(handle, 2) == hwnd
+                and (checks._class(handle) or "").casefold() in
+                    {"edit", "richeditd2dpt", "richedit50w", "richedit20w"}):
+            # WM_GETTEXTLENGTH returns only a length, no restored content.
+            blank = native.send(handle, 0x000E) == 0
+        else:
+            # Exact degenerate range; if provider reports an implicit final
+            # paragraph, stop rather than reading pixels/text to guess.
+            document = _text_pattern(editor, module).DocumentRange
+            blank = document.CompareEndpoints(0, document, 1) == 0
+        check()
+        tabs = _elements(uia, _root(uia, hwnd, pid), 30003, 50019, 16)
+        if (not blank or len(tabs) != 1 or _runtime(tabs[0]) != tab_id
+                or tabs[0].CurrentName not in {"Untitled", "Untitled - Notepad", "New Tab"}):
+            raise Rejected("New blank document could not be proved without reading restored contents; open a fresh window manually.")
+        check()
+        return descriptor
+    return _run_uia(work, cancel)
+
+
+def _launch_notepad(cancel, require_launch):
+    """Explicit launch via fixed Windows system launcher, never arbitrary shell."""
+    before = _root_snapshot()
+    executable = ntpath.join(checks._system_directory(), "notepad.exe")
+    if not os.path.isfile(executable):
+        raise Rejected("Windows Notepad system launcher is unavailable; open Notepad manually.")
+    environment = {key: value for key, value in os.environ.items()
+                   if key.upper() in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP",
+                                      "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMFILES",
+                                      "PROGRAMFILES(X86)", "PROGRAMW6432", "PROGRAMDATA",
+                                      "ALLUSERSPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME", "USERDOMAIN"}}
+    require_launch()
+    _default_desktop()
+    started = time.time_ns() // 100 + 116444736000000000
+    require_launch()
+    try:
+        # Modern launcher can exit after activating its packaged app. Do not
+        # assume its PID is the editor PID, or terminate any launched app.
+        subprocess.Popen([executable], executable=executable, shell=False,
+                         cwd=ntpath.dirname(executable), env=environment,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        raise Rejected("Notepad could not be launched. Open a fresh window manually.") from None
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        require_launch()
+        descriptor = _new_notepad_candidate(before, started)
+        if descriptor is not None:
+            require_launch()
+            if _Foreground() != descriptor.hwnd:
+                raise Rejected("New Notepad did not become foreground; inspect and select it manually.")
+            verified = _prove_new_notepad_blank(descriptor, cancel)
+            require_launch()
+            return verified
+        time.sleep(.12)
+    raise Rejected("No provably new untitled Notepad window appeared. Open a new blank window manually; no existing document was read or edited.")
+
+
+def launch_fresh_app(app, cancel=None):
+    """Explicit UI action only; known fresh Chrome or verified blank Notepad.
+
+    No model-selected executable/flags or prior document content are accepted.
+    Notepad may restore tabs; unsupported/ambiguous launches require manual
+    new-window selection. A launched app remains open. Chrome's temporary
     profile is never deleted while it may be in use.
     """
     def require_launch():
         if cancel is not None and cancel.is_set():
-            raise Rejected("Isolated Chrome launch stopped; any already opened window remains detached.")
+            raise Rejected("Application launch stopped; any already opened window remains detached.")
 
     require_launch()
     native.ensure_windows()
-    if app != "chrome":
-        raise Rejected("Open a fresh untitled Notepad manually; only isolated Chrome launch is supported.")
+    if app not in {"chrome", "notepad"}:
+        raise Rejected("Only explicit isolated Chrome or fresh blank Notepad launch is supported.")
     _default_desktop()
+    if app == "notepad":
+        return _launch_notepad(cancel, require_launch)
     candidates = [candidate for candidate in sorted(_chrome_paths()) if os.path.isfile(candidate)]
     if not candidates:
         raise Rejected("An ordinary installed Google Chrome executable was not found.")

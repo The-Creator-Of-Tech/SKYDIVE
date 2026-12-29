@@ -22,7 +22,7 @@ RED = "#ff8e92"
 BLUE = "#76bcff"
 KEY = "#ff00ff"
 COMPACT_HEIGHT = 124
-EXPANDED_HEIGHT = 330
+EXPANDED_HEIGHT = 380
 MAX_HISTORY = 16
 MAX_HISTORY_LINE = 400
 MAX_PROPOSAL = 20_000
@@ -305,6 +305,10 @@ class FloatingBar:
         self.heard_button=self._button(nav,"Review heard task",key="heard")
         self.heard_button.pack(side="right")
         self.heard_button.configure(state="disabled")
+        self.current_live_label=tk.Label(self.panel,text="Current Live: stopped",bg=FIELD,fg=AMBER,anchor="w",justify="left",wraplength=600,font=("Segoe UI",9,"bold"))
+        self.current_live_label.pack(fill="x",pady=(0,2),ipadx=5,ipady=2)
+        self.current_task_label=tk.Label(self.panel,text="Current task: none",bg=FIELD,fg=TEXT,anchor="w",justify="left",wraplength=600,font=("Segoe UI",9))
+        self.current_task_label.pack(fill="x",pady=(0,4),ipadx=5,ipady=2)
         self.heard_label=tk.Label(self.panel,text="",bg=SHELL,fg=AMBER,anchor="w",wraplength=600,font=("Segoe UI",9))
         self.heard_label.pack(fill="x",pady=(0,4))
         self.history_pane = tk.Frame(self.panel, bg=FIELD)
@@ -479,11 +483,20 @@ class FloatingBar:
         else:
             self.expand()
 
-    def set_heard_review(self,text):
-        """Only actual provider-input fragments, never a submitted command."""
+    def set_current_status(self,live,task):
+        """Current state is separate from timestamped historical activity."""
+        self.current_live_label.configure(text="Current Live: "+_single_line(live,180))
+        self.current_task_label.configure(text="Current task: "+_single_line(task,180))
+
+    def set_heard_review(self,text,proposal=None):
+        """Observed input and a separate unexecuted model proposal."""
         self._heard_available=isinstance(text,str) and bool(text.strip())
-        self.heard_label.configure(text=("Heard (review, not sent): "+_single_line(text,220)) if self._heard_available else "")
-        self.heard_button.configure(state="normal" if self._heard_available and self._callbacks.get("heard") else "disabled")
+        label=("Heard (review, not sent): "+_single_line(text,220)) if self._heard_available else ""
+        if self._heard_available and proposal:
+            label+="\nProposed by AI (not executed): "+_single_line(proposal,155)
+        self.heard_label.configure(text=label)
+        self.heard_button.configure(text="Review proposed task" if self._heard_available and proposal else "Review heard task",
+                                    state="normal" if self._heard_available and self._callbacks.get("heard") else "disabled")
         if self._heard_available and not self._expanded:
             self.show_activity()
 
@@ -516,7 +529,7 @@ class FloatingBar:
         if self._closed:
             return
         self._history = _history_lines(entries)
-        value = "\n\n".join(self._history) or "No completed activity yet."
+        value = "Activity history (earlier events; not current status)\n\n" + ("\n\n".join(self._history) or "No completed activity yet.")
         self._replace_text(self.history_text, value)
         self.history_text.see("end")
 

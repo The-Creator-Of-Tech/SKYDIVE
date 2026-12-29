@@ -71,6 +71,42 @@ class DesktopNativeBoundaryTests(unittest.TestCase):
             windows.assert_not_called()
             popen.assert_not_called()
 
+    def test_cancelled_notepad_launch_never_opens_app(self):
+        cancel=threading.Event()
+        cancel.set()
+        with patch.object(adapter.native, "ensure_windows") as windows, patch.object(
+                adapter.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(Rejected, "launch stopped"):
+                launch_fresh_app("notepad", cancel)
+            windows.assert_not_called()
+            popen.assert_not_called()
+
+    def test_notepad_launch_never_inspects_preexisting_windows(self):
+        descriptor = DesktopWindow("notepad", 11, 22, 100, r"C:\Notepad.exe", "Notepad")
+        with patch.object(adapter.checks, "_visible_roots", return_value=[(10, 20), (11, 22)], create=True), patch.object(
+                adapter.checks, "_class", return_value="Notepad", create=True) as cls, patch.object(
+                adapter, "_describe", return_value=descriptor) as describe:
+            self.assertEqual(adapter._new_notepad_candidate({(10, 20)}, 100), descriptor)
+            cls.assert_called_once_with(11)
+            describe.assert_called_once_with(11, app="notepad")
+            self.assertIsNone(adapter._new_notepad_candidate({(10, 20)}, 101))
+
+    def test_notepad_restored_tabs_rejected_before_editor_or_text_access(self):
+        descriptor = DesktopWindow("notepad", 11, 22, 100, r"C:\Notepad.exe", "Notepad")
+        def run(work, cancel):
+            return work(Mock(), Mock(), lambda: False)
+        with patch.object(adapter, "_run_uia", side_effect=run), patch.object(
+                adapter, "_default_desktop"), patch.object(adapter, "_Foreground", return_value=11, create=True), patch.object(
+                adapter, "_describe", return_value=descriptor), patch.object(adapter, "_geometry", return_value=(0,0,800,600)), patch.object(
+                adapter, "_root", return_value=Mock()), patch.object(adapter, "_elements", return_value=[Mock(),Mock()]), patch.object(
+                adapter, "_visible_elements") as editors, patch.object(adapter, "_editor_readback") as readback, patch.object(
+                adapter, "_capture_png") as capture:
+            with self.assertRaisesRegex(Rejected, "restored tabs"):
+                adapter._prove_new_notepad_blank(descriptor, None)
+            editors.assert_not_called()
+            readback.assert_not_called()
+            capture.assert_not_called()
+
     def test_owned_launch_diagnostics_exclude_unrelated_roots(self):
         with patch.object(adapter.checks, "_visible_roots", return_value=[(10, 20), (11, 21)], create=True), patch.object(
                 adapter.checks, "_class", return_value=adapter._CHROME_CLASS, create=True) as cls, patch.object(
@@ -147,6 +183,23 @@ class NativeDesktopTests(unittest.TestCase):
                 return found[0]
             time.sleep(0.15)
         return None
+
+    @unittest.skipUnless(os.environ.get("AERO_TEST_NOTEPAD_LAUNCH") == "1",
+                         "Opt-in genuine modern Notepad launch on compatible Windows")
+    def test_real_explicit_new_notepad_launch(self):
+        set_dpi_awareness()
+        # Do not deliberately activate a person's existing document in a
+        # test; this flag is reserved for a disposable Windows test profile.
+        if any(item.application == "notepad" for item in list_desktop_windows()):
+            self.skipTest("Existing Notepad window present; no launch in this test")
+        descriptor = launch_fresh_app("notepad")
+        target = DesktopTarget(descriptor)
+        try:
+            self.assertEqual(descriptor.application, "notepad")
+            initial = target.capture()
+            self.assertEqual(initial.verified_text, "")
+        finally:
+            target.close()  # detach; do not close an external document
 
     def test_real_notepad_literal_draft_and_native_save_as(self):
         set_dpi_awareness()

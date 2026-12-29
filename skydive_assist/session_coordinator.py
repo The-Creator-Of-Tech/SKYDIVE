@@ -116,6 +116,11 @@ class ConcurrentSessionCoordinator:
         with self.lock:
             if not self.current(media_lease) or media_lease.lane!="media":
                 return False,None
+            if event.kind=="reset_review" and not event.text:
+                self._heard=""
+                self._review_revision+=1
+                self._heard_at=0.
+                return False,None
             if event.kind=="onset" and not event.text:
                 # Provider's early nonempty input-transcription signal, not
                 # inferred speaker playback or claimed instantaneous speech onset.
@@ -138,6 +143,14 @@ class ConcurrentSessionCoordinator:
             self._heard_at=self.clock()
             return disarmed,HeardReview(media_lease.generation,self._review_revision,
                                         self._heard,self._heard_at)
+
+    def current_review(self,media_lease):
+        """Read an exact current input-transcription revision; not task authority."""
+        with self.lock:
+            if (not self.current(media_lease) or media_lease.lane!="media"
+                    or not self._heard.strip()):
+                return None
+            return HeardReview(media_lease.generation,self._review_revision,self._heard,self._heard_at)
 
     def reviewed_text(self,media_lease,revision):
         """User initiated copy into editable request, not execution authority."""
