@@ -1,0 +1,32 @@
+name: Disposable Windows standard-user native source test
+on:
+  push:
+    branches:
+      - windows-standard-user-native-preflight-20261229
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-standard-user:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: One bounded supported standard-user launch and native source tests
+        shell: pwsh
+        run: ./packaging/standard-user-native-preflight.ps1
+      - name: Preserve sanitized test evidence (not a packaged installer)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standard-user-native-source-evidence
+          path: standard-user-native-evidence.json
+          if-no-files-found: error
+          retention-days: 7
