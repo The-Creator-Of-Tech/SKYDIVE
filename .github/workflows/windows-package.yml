@@ -1,0 +1,44 @@
+name: Windows installable candidate
+on:
+  push:
+    branches:
+      - windows-installable-candidate-20261229
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package-windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+      - name: Obtain and validate pinned vendor compiler
+        shell: pwsh
+        run: |
+          $tool=./packaging/install-compiler.ps1 -Destination (Join-Path $env:RUNNER_TEMP 'aero-compiler')
+          "AERO_ISCC=$tool" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Build independent x64 Windows installer
+        shell: pwsh
+        run: ./packaging/build-windows.ps1 -Compiler $env:AERO_ISCC -OutputDirectory (Join-Path $PWD 'dist/installer')
+      - name: Actual fresh installation, installed native GUI workflow and scoped uninstall
+        shell: pwsh
+        run: ./packaging/test-installer.ps1 -Installer (Join-Path $PWD 'dist/installer/Aero-Workbench-Windows-Setup.exe') -EvidenceDirectory (Join-Path $PWD 'dist/installer/evidence')
+      - name: Upload verified installer and actual validation evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aero-Workbench-Windows-x64-Setup
+          path: dist/installer/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Preserve diagnostics on failure (not a deliverable)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windows-install-test-diagnostics
+          path: dist/installer/evidence/
+          if-no-files-found: ignore
+          retention-days: 7

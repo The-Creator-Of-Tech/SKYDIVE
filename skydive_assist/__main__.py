@@ -3,7 +3,7 @@ import io
 import queue
 import threading
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 from PIL import Image, ImageTk, ImageDraw
 from .session import Session, Rejected, RequestEpoch, parse_direct
 from .win32 import WorkspaceTarget, set_dpi_awareness
@@ -12,6 +12,9 @@ from .read_only_window import ReadOnlyWindowTarget, list_guidance_windows
 from .providers import plan, compose_request, VisualGuidance
 from .speech import listen
 from .notes import load_note, save_note
+from .document_workflow import DocumentWorkflow
+from .setup_ui import ProviderSetup
+from .guide_overlay import GuideOverlay
 from .live_guidance import run_live, capture_callback_pending, MODEL as LIVE_MODEL
 
 class Console:
@@ -23,6 +26,9 @@ class Console:
         self.session = Session()
         self.target = self.frame = self.revision = self.proposal = None
         self.workspace_target = self.notepad_target = self.guidance_target = None
+        self.workflow = None
+        self.setup_dialog = None
+        self.overlay = self.guide_point = None
         self.worker = None
         self.worker_kind = None
         self.worker_cancel_pending = False
@@ -36,6 +42,7 @@ class Console:
         self.closed = False
         self.image = None
         self.status = tk.StringVar(value="Stopped • select a harmless practice workspace to begin")
+        self.workflow_status=tk.StringVar(value="No verified document task active.")
         self.media_status = tk.StringVar(value="Microphone idle • Live inactive")
         self.provider = tk.StringVar(value="offline")
         self.model = tk.StringVar(value="gemini-3.5-flash-lite")
@@ -61,6 +68,11 @@ class Console:
         ttk.Button(files, text="Open text (manual)", command=self.open_text).pack(side="left", padx=(0,6))
         ttk.Button(files, text="Save new text (manual)", command=self.save_text).pack(side="left")
         ttk.Label(files, text="Manual targets/files only.").pack(side="left", padx=8)
+        tasks=ttk.Frame(shell)
+        tasks.pack(fill="x",pady=(4,0))
+        ttk.Button(tasks,text="New document task",command=self.new_document).pack(side="left",padx=(0,6))
+        ttk.Button(tasks,text="End document task",command=self.cancel_document).pack(side="left",padx=(0,8))
+        ttk.Label(tasks,textvariable=self.workflow_status,wraplength=600).pack(side="left")
         ttk.Label(shell, textvariable=self.status, wraplength=910).pack(anchor="w", pady=7)
         frame = ttk.LabelFrame(shell, text="Selected application capture — no full-screen recording")
         frame.pack(fill="both", expand=True)
@@ -73,7 +85,8 @@ class Console:
                      values=("offline", "gemini", "ollama", "openai"), width=12).pack(side="left")
         ttk.Label(cfg, text="Vision model").pack(side="left", padx=(12,5))
         ttk.Entry(cfg, textvariable=self.model, width=30).pack(side="left")
-        ttk.Label(cfg, text="Remote provider requires confirmation.").pack(side="left", padx=10)
+        ttk.Button(cfg,text="Gemini key setup",command=self.provider_setup).pack(side="left",padx=8)
+        ttk.Label(cfg, text="Remote consent required.").pack(side="left", padx=8)
         promptrow = ttk.Frame(shell)
         promptrow.pack(fill="x", pady=5)
         ttk.Label(promptrow,text="Your request").pack(side="left",padx=(0,8))
@@ -116,9 +129,103 @@ class Console:
         self.approve_button=ttk.Button(line,text="Approve exactly this action",command=self.approve,state="disabled")
         self.approve_button.pack(side="left")
         ttk.Button(line,text="Reject",command=self.reject).pack(side="left",padx=8)
+        ttk.Button(line,text="Show desktop guide",command=self.show_desktop_guide).pack(side="left")
         root.bind("<Escape>",lambda event:self.stop())
         root.protocol("WM_DELETE_WINDOW",self.close)
         root.after(60,self.poll)
+
+    def provider_setup(self, mode="settings"):
+        if self._block_conflict():
+            return
+        if self.setup_dialog and self.setup_dialog.dialog.winfo_exists():
+            self.setup_dialog.dialog.lift()
+            return
+        import os
+        def changed():
+            if os.environ.get("GEMINI_API_KEY"):
+                self.provider.set("gemini")
+                self.model.set("gemini-3.5-flash-lite")
+                self.report("Gemini key available for this process. No request was sent.")
+            else:
+                self.provider.set("offline")
+                self.report("Gemini key removed from this process. Offline actions available.")
+        self.setup_dialog=ProviderSetup(self.root,changed,mode=mode)
+
+    def _task_active(self):
+        return self.workflow is not None and self.workflow.progress.stage not in {"saved","cancelled"}
+
+    def _update_workflow(self):
+        if self.workflow is None:
+            self.workflow_status.set("No verified document task active.")
+            return
+        p=self.workflow.progress
+        self.workflow_status.set(p.context.purpose+" • "+p.stage+" • revision "+str(p.revision)
+                                 +" • "+str(p.note_chars)+" characters")
+
+    def cancel_document(self):
+        if self._block_conflict():
+            return
+        if self.workflow:
+            self.workflow.cancel()
+            self.workflow=None
+        self.session.reject()
+        self.clear()
+        self._update_workflow()
+        self.report("Document task ended. Native note remains open; no content was deleted.")
+
+    def new_document(self):
+        if self._block_conflict():
+            return
+        purpose=simpledialog.askstring("New document task","What document are you preparing?",
+                                       parent=self.root,initialvalue="New text document")
+        if purpose is None:
+            return
+        if not purpose.strip():
+            self.report("Enter a short document purpose.")
+            return
+        if not messagebox.askyesno("Start a new blank workspace?",
+            "This starts a new verified document task in the owned workspace. The previous "
+            "ephemeral workspace is closed; save its note first if needed. Continue?"):
+            self.report("New document cancelled; current workspace unchanged.")
+            return
+        try:
+            self.start_document_workflow(purpose,confirmed=True)
+        except (Rejected,OSError) as exc:
+            self.report(str(exc))
+
+    def start_document_workflow(self,purpose,*,confirmed=False):
+        """Start a real blank native document only after a human confirmation."""
+        if confirmed is not True:
+            raise Rejected("Confirm creating the new blank document first.")
+        if self._block_conflict():
+            raise Rejected("Finish stopping the active worker first.")
+        if not isinstance(purpose,str) or not 1<=len(purpose.strip())<=160 or not purpose.isprintable():
+            raise Rejected("Use a short plain-text document purpose.")
+        self.stop()
+        if self.workflow:
+            self.workflow.cancel()
+            self.workflow=None
+        if self.guidance_target:
+            self.guidance_target.close()
+            self.guidance_target=None
+        # Launch and verify the new target before closing the previous one so
+        # a failed startup does not destroy the previous draft.
+        previous=self.workspace_target
+        fresh=WorkspaceTarget()
+        try:
+            workflow=DocumentWorkflow.begin(fresh,confirmed=True,purpose=purpose)
+        except BaseException:
+            fresh.close()
+            raise
+        if previous:
+            previous.close()
+        self.workspace_target=fresh
+        self.target=fresh
+        self.workflow=workflow
+        self.session.select(fresh)
+        self._update_workflow()
+        self.report("New blank document verified. Capture its preview, request a draft, then approve exactly the edit.")
+        return workflow.progress
 
     def refresh_review(self, *_):
         self.review.configure(state="normal")
@@ -129,7 +236,14 @@ class Console:
     def report(self, message):
         self.status.set(str(message))
 
+    def _hide_overlay(self):
+        overlay=getattr(self,"overlay",None)
+        if overlay is not None:
+            overlay.close()
+        self.overlay=self.guide_point=None
+
     def clear(self):
+        self._hide_overlay()
         self.task_epoch.invalidate()
         if getattr(self,"live_preview_lock",None) is not None:
             with self.live_preview_lock:
@@ -196,6 +310,10 @@ class Console:
         if self.guidance_target:
             self.guidance_target.close()
             self.guidance_target=None
+        if self.workflow:
+            self.workflow.cancel()
+            self.workflow=None
+            self._update_workflow()
         if self.notepad_target:
             self.notepad_target.close()
         try:
@@ -241,6 +359,10 @@ class Console:
             self.report("Read-only selection cancelled.")
             return
         self.stop()
+        if self.workflow:
+            self.workflow.cancel()
+            self.workflow=None
+            self._update_workflow()
         if self.guidance_target:
             self.guidance_target.close()
         try:
@@ -314,6 +436,7 @@ class Console:
     def reject(self):
         if self._block_conflict():
             return
+        self._hide_overlay()
         self.task_epoch.invalidate()
         self.cancel.set()
         self.session.reject()
@@ -330,10 +453,15 @@ class Console:
             self.reject()
             if isinstance(result,VisualGuidance):
                 self.render_png(self.frame.png,point=result.point)
-                self.details.set("AI guidance point (unverified, preview only): "+result.message)
+                self.guide_point=(self.target,self.frame,revision,generation,result.point)
+                self.details.set("AI guidance point (unverified): "+result.message+"\nDesktop guide optional on the owned workspace only.")
             else:
                 self.details.set("Guidance only: "+result)
             self.report("Guidance displayed; nothing executed.")
+            return
+        if self._task_active() and result.kind!="type":
+            self.reject()
+            self.report("The active document task accepts note edits only. End the task for other actions.")
             return
         self.proposal=self.session.propose(result,revision,generation)
         self.render(result.control)
@@ -341,6 +469,35 @@ class Console:
         self.details.set(action+"\nThis approval expires in 20 seconds and is valid only for this exact capture.")
         self.approve_button.config(state="normal")
         self.report("Review the highlighted native control and approve or reject.")
+
+    def show_desktop_guide(self):
+        if self._block_conflict():
+            return
+        selected=getattr(self,"guide_point",None)
+        if not selected or type(self.target) is not WorkspaceTarget:
+            self.report("Request a guidance point on the owned workspace first.")
+            return
+        target,frame,revision,generation,point=selected
+        if not messagebox.askyesno("Show a temporary desktop guide?",
+            "Show a non-clicking highlight on the exact selected owned workspace for up to five seconds? "
+            "The point is an AI suggestion and may be wrong. No mouse action is performed."):
+            return
+        try:
+            if (capture_callback_pending() or target is not self.target or frame is not self.frame
+                    or revision != self.revision or generation != self.session.generation
+                    or selected is not self.guide_point):
+                raise Rejected("Guidance is stale. Capture again.")
+            current=target.capture()
+            if current.target != frame.target or current.approval_digest != frame.approval_digest:
+                raise Rejected("Workspace changed. Capture again.")
+            if self.overlay is not None:
+                self.overlay.close()
+            self.overlay=GuideOverlay(self.root,target)
+            self.overlay.show(point,"Look here")
+            self.report("Temporary desktop guide displayed. It cannot perform clicks.")
+        except (Rejected,OSError) as exc:
+            self._hide_overlay()
+            self.report(str(exc))
 
     def request(self):
         if self._block_conflict():
@@ -410,15 +567,24 @@ class Console:
         token=self.proposal.token
         self.approve_button.config(state="disabled")
         try:
-            self.session.approve(token)
-            self.clear()
-            self.report("Native action completed. Capture again to inspect the actual result.")
+            if self._task_active():
+                progress=self.workflow.apply_approved_edit(self.target,self.session,self.proposal)
+                self.clear()
+                self._update_workflow()
+                self.report("Native document "+progress.stage+" verified. Capture again to revise, or select Save new text.")
+            else:
+                self.session.approve(token)
+                self.clear()
+                self.report("Native action completed. Capture again to inspect the actual result.")
         except (Rejected,OSError) as exc:
             self.clear()
             self.report(str(exc))
 
     def open_text(self):
         if self._block_conflict():
+            return
+        if self._task_active():
+            self.report("End the verified document task before manual import, or approve a revised note.")
             return
         if not isinstance(self.target,WorkspaceTarget) or self.target.proc.poll() is not None:
             self.report("Select an editable practice workspace or supported blank Notepad before opening text.")
@@ -455,10 +621,21 @@ class Console:
             self.report("Save cancelled; session remains paused.")
             return
         try:
-            save_note(selected,self.target.state()["note"])
-            self.report("Workspace note saved. Resume if paused, or select the workspace again if stopped.")
+            self.save_selected_text(selected)
         except Rejected as exc:
             self.report(str(exc))
+
+    def save_selected_text(self,path):
+        """Called only after the user's Save New Text path selection, not by a model."""
+        if self._task_active():
+            result=self.workflow.save_verified(path,self.target)
+            self._update_workflow()
+            self.report("Document saved and independently read back: "+str(result.bytes_written)
+                        +" bytes, SHA-256 "+result.sha256[:16]+"…")
+            return result
+        save_note(path,self.target.state()["note"])
+        self.report("Workspace note saved. Resume if paused, or select the workspace again if stopped.")
+        return None
 
     def start_live(self):
         if self._block_conflict():
@@ -656,6 +833,11 @@ class Console:
             self.report("Closing when the cancelled worker releases its resources.")
             self.root.after(100,self.close)
             return
+        if self._task_active() and self.workflow.progress.stage in {"drafted","revised"}:
+            if not messagebox.askyesno("Unsaved document task","Close without saving this verified draft?"):
+                self.closing=False
+                self.report("Closing cancelled. You can save the native draft.")
+                return
         self.closed=True
         for target in (self.workspace_target,self.notepad_target,self.guidance_target):
             if target:
@@ -668,7 +850,8 @@ class Console:
 def main():
     set_dpi_awareness()
     root=tk.Tk()
-    Console(root)
+    console=Console(root)
+    root.after(200,lambda:console.provider_setup("welcome"))
     root.mainloop()
 
 if __name__=="__main__":

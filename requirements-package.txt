@@ -1,0 +1,5 @@
+# Packaging only; installed Windows artifacts include a Python runtime.
+-r requirements.txt
+-r requirements-voice.txt
+-r requirements-live.txt
+PyInstaller==6.22.3

@@ -76,3 +76,15 @@ Portable unit tests exercise immutable action proposals, cancellation, replay pr
 The feature comparison and acceptance gates are in [docs/COMPARISON.md](docs/COMPARISON.md). The control boundary and threat model are in [docs/SECURITY.md](docs/SECURITY.md). This is a bounded engineering candidate. It is neither a full-purpose desktop automation platform nor a parity or production-readiness claim.
 
 To uninstall, close the app and delete the cloned project folder (including its .venv). Optional speech models/Ollama are separate installations; remove them separately only if you do not use them for other work.
+
+### Windows packaged candidate (0.2.0)
+
+The isolated Windows packaging workflow builds an unsigned x64 per-user setup
+executable, including Python and the native workspace runtime, so a successful
+artifact needs no separately installed Python. The workflow tests fresh install,
+installed frozen GUI, verified native document revisions/export, exit, and
+scoped uninstall before uploading an artifact. **Do not assume a passing
+installer until the exact workflow run is green.** Use only the successful
+run's artifact; do not bypass SmartScreen. The setup wizard can continue offline
+or accept your own Gemini key for this process only. The Vosk model is separate.
+See [Windows acceptance matrix](docs/ACCEPTANCE-WINDOWS.md).

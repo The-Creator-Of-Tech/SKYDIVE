@@ -69,6 +69,14 @@ CONTROL_IDS = {"note": 100, "count": 101, "reset": 102}
 WINDOW_CLASS = "IndependentPracticeWorkspaceWindow"
 _NATIVE_CAPTURE_SLOT = threading.Lock()  # all native captures, until the actual call returns
 
+def _workspace_environment():
+    """The native child needs only normal Windows session variables, not credentials."""
+    allowed={"SYSTEMROOT","WINDIR","SYSTEMDRIVE","TEMP","TMP","USERPROFILE",
+             "APPDATA","LOCALAPPDATA","PROGRAMDATA","ALLUSERSPROFILE","HOMEDRIVE",
+             "HOMEPATH","USERNAME","USERDOMAIN","COMPUTERNAME","PATH","PATHEXT",
+             "PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","SESSIONNAME"}
+    return {key:value for key,value in os.environ.items() if key.upper() in allowed}
+
 def ensure_windows():
     if sys.platform != "win32":
         raise Rejected("Native workspace requires Windows. No simulated desktop actions.")
@@ -100,18 +108,33 @@ class WorkspaceTarget:
         self.nonce = secrets.token_hex(16)
         self.title = "Practice Workspace · " + self.nonce
         # The workspace never needs provider credentials.
-        environment={key:value for key,value in os.environ.items()
-                     if key.upper() not in {"GEMINI_API_KEY","GOOGLE_API_KEY","OPENAI_API_KEY"}}
+        environment=_workspace_environment()
         # Windows virtual-environment redirectors may spawn a different real
         # interpreter PID. The dependency-free Win32 workspace uses the actual
         # base Python executable, preserving direct parent/owner identity.
-        executable=Path(getattr(sys,"_base_executable",sys.executable)).resolve()
+        if getattr(sys,"frozen",False):
+            # The onedir build includes a separate actual native workspace
+            # executable. It has its own Python runtime, not the user's Python.
+            install_root=Path(sys.executable).resolve().parent
+            executable=(install_root/"workspace"/"AeroWorkspace.exe").resolve()
+            if executable.parent!=install_root/"workspace" or not executable.is_relative_to(install_root):
+                raise Rejected("Packaged workspace escaped its expected location.")
+            command=[str(executable),self.nonce]
+            workdir=str(executable.parent)
+            launch_flags=getattr(subprocess,"CREATE_NO_WINDOW",0)
+            # Separate PyInstaller bootloader/runtime instance; never reuse the
+            # main GUI's DLL search/extraction state.
+            environment["PYINSTALLER_RESET_ENVIRONMENT"]="1"
+        else:
+            executable=Path(getattr(sys,"_base_executable",sys.executable)).resolve()
+            command=[str(executable),"-E","-s","-m","skydive_assist.fixture",self.nonce]
+            workdir=str(Path(__file__).resolve().parent.parent)
+            launch_flags=0
         if not executable.is_file() or executable.suffix.lower()!=".exe":
-            raise Rejected("Cannot identify the installed Windows Python executable.")
-        self.proc = subprocess.Popen([str(executable), "-E", "-s", "-m", "skydive_assist.fixture",
-                                      self.nonce], stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.PIPE, env=environment,
-                                     cwd=str(Path(__file__).resolve().parent.parent))
+            raise Rejected("Cannot identify the expected native workspace executable.")
+        self.proc = subprocess.Popen(command,stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE,env=environment,
+                                     cwd=workdir,creationflags=launch_flags)
         self.hwnd = None
         readiness=queue.Queue(maxsize=1)
         def read_ready():
