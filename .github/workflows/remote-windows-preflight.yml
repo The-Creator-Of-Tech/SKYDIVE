@@ -1,0 +1,33 @@
+name: Remote Windows 11 ARM64 capability preflight
+on:
+  push:
+    branches:
+      - windows-remote-native-preflight-20261229
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capability-preflight:
+    runs-on: windows-11-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The standard runner image provides Python. Keep the probe independent
+      # of optional ARM wheels; failure to install audio bindings is evidence.
+      - name: Optional audio hardware probe dependency
+        continue-on-error: true
+        shell: pwsh
+        run: python -m pip install --only-binary=:all: --disable-pip-version-check --no-input --retries 0 --timeout 10 "sounddevice>=0.5,<1"
+      - name: Collect sanitized capability evidence (no app input or recording)
+        shell: pwsh
+        run: python -B packaging/remote-windows-preflight.py
+      - name: Preserve preflight JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-windows-11-arm-preflight
+          path: remote-preflight-evidence.json
+          if-no-files-found: error
+          retention-days: 7
