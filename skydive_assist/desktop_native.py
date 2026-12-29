@@ -347,6 +347,34 @@ def list_desktop_windows():
     return tuple(result)
 
 
+def _owned_chrome_candidates(pid):
+    """Return only exact directly launched PID's eligible descriptors and fixed diagnostics.
+
+    Never log window titles, contents, executable paths, or unrelated process metadata.
+    Rejection reasons originate only in static identity/window validation messages.
+    """
+    candidates, reasons = [], set()
+    roots = [hwnd for hwnd, owner_pid in checks._visible_roots() if owner_pid == pid]
+    if not roots:
+        return (), ("No visible root window belongs to the fresh Chrome process.",)
+    for hwnd in roots:
+        if checks._class(hwnd) != _CHROME_CLASS:
+            reasons.add("Fresh Chrome process has a visible unsupported window class.")
+            continue
+        try:
+            candidates.append(_describe(hwnd, app="chrome"))
+        except Rejected as exc:
+            reasons.add(str(exc))
+    if len(candidates) > 1:
+        reasons.add("Multiple eligible Chrome windows belong to the fresh process.")
+    return tuple(candidates), tuple(sorted(reasons))
+
+
+def native_operation_pending():
+    """A timed-out native worker may still be unwinding; do not restart it."""
+    return _NATIVE_SLOT.locked()
+
+
 def launch_fresh_app(app, cancel=None):
     """Explicit UI action only: start signed Chrome with a new isolated profile.
 
@@ -392,17 +420,28 @@ def launch_fresh_app(app, cancel=None):
         raise Rejected("Could not start the isolated Chrome browser.") from None
     _ISOLATED_CHROME[proc.pid] = (proc, started, profile)
     deadline = time.monotonic() + 12
+    diagnostics = ()
     while time.monotonic() < deadline:
         require_launch()
         if proc.poll() is not None:
             _ISOLATED_CHROME.pop(proc.pid, None)
             raise Rejected("Chrome used a launcher handoff; a fresh isolated instance could not be proven.")
-        candidates = [item for item in list_desktop_windows() if item.application == "chrome" and item.pid == proc.pid]
+        candidates, diagnostics = _owned_chrome_candidates(proc.pid)
         if len(candidates) == 1:
             require_launch()
             return candidates[0]
         time.sleep(0.12)
-    raise Rejected("Isolated Chrome did not expose a verified blank window. Inspect or close it manually.")
+    require_launch()
+    # The direct Popen handle is still live. Verify token/session/executable
+    # even if the process opened no visible root; this distinguishes hosted
+    # elevation/session blockers from ordinary unsupported Chrome UI.
+    try:
+        checks._process_metadata(proc.pid, executable)
+    except Rejected as exc:
+        diagnostics = tuple(sorted(set(diagnostics + (str(exc),))))
+    detail = " ".join(diagnostics[:5]) or "No unique eligible root window was found."
+    raise Rejected("Isolated Chrome did not expose a verified blank window. "
+                   + detail + " Inspect or close it manually.")
 
 
 def _uia_module():
@@ -639,11 +678,6 @@ def _mouse(flags, dx=0, dy=0):
     item.kind = 0
     item.mouse = _Mouse(dx, dy, 0, flags, 0, 0)
     return item
-
-
-def native_operation_pending():
-    """True until the actual native worker releases its single capture/input slot."""
-    return _NATIVE_SLOT.locked()
 
 
 class DesktopTarget:

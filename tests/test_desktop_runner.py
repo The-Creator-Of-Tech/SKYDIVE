@@ -65,3 +65,12 @@ class RunnerTests(unittest.TestCase):
                        planner=lambda *a,**kw:called.append(True)).run()
         self.assertEqual(called,[])
         self.assertEqual(t.count,0)
+
+
+    def test_explicit_native_check_requires_actual_two_receipts(self):
+        from skydive_assist.desktop_runner import native_notepad_diagnostic
+        b,t,_=broker("notepad")
+        receipt=native_notepad_diagnostic(b,b.observe(),lambda *a:None)
+        self.assertTrue(receipt.completed)
+        self.assertEqual([a.kind for a in t.issued],["replace_text","save_as"])
+        self.assertEqual(receipt.frame.saved_path,PATH)

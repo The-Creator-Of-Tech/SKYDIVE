@@ -165,3 +165,31 @@ class TaskRunner:
         finally:
             # Scope is one task only; no auto-resume or lingering authority.
             self.broker.stop()
+
+
+def native_notepad_diagnostic(broker,expected_preview,emit,guard_ok=lambda:True):
+    """Explicit synthetic whole-task test; actual native broker, no Gemini.
+
+    This must never substitute for normal planner execution or a provider
+    acceptance claim. The caller gets explicit user consent and a new path.
+    """
+    auth=broker.authorization
+    if auth.intent!="notepad_draft" or not auth.save_path:
+        raise Rejected("Native diagnostic needs one approved fresh Notepad draft and new file.")
+    try:
+        frame=broker.observe()
+        if not guard_ok() or not _same_state(expected_preview,frame):
+            raise Rejected("Diagnostic preview or manual guard changed; capture again.")
+        emit("acting","Native diagnostic: entering exact synthetic draft in real Notepad.",frame)
+        receipt=broker.step(DesktopAction("replace_text","notepad_edit",auth.draft_text),frame)
+        if receipt.completed or not guard_ok():
+            raise Rejected("Native diagnostic did not verify an unsaved draft.")
+        emit("acting","Native draft readback verified. Performing actual approved Save As.",receipt.frame)
+        result=broker.step(DesktopAction("save_as","notepad_save",""),receipt.frame)
+        if not result.completed or not result.frame.saved_sha256:
+            raise Rejected("Actual Notepad Save As not verified.")
+        emit("idle","Native Notepad diagnostic PASSED: actual new file SHA-256 "+
+             result.frame.saved_sha256+". No Gemini request was made.",result.frame)
+        return result
+    finally:
+        broker.stop()

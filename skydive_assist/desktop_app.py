@@ -9,7 +9,7 @@ from tkinter import ttk,messagebox,simpledialog,filedialog
 from pathlib import Path
 from .session import Rejected
 from .desktop_broker import DesktopBroker,TaskAuthorization,_same_state
-from .desktop_runner import TaskRunner
+from .desktop_runner import TaskRunner,native_notepad_diagnostic
 from .desktop_planner import MODEL
 from .floating_bar import FloatingBar
 from .setup_ui import ProviderSetup
@@ -67,6 +67,7 @@ class DesktopController:
         for text,fn in (("Open floating bar",self.show_bar),("Gemini setup",self.settings),
                         ("Stop",self.stop),("Exit",self.close)):
             ttk.Button(row,text=text,command=fn).pack(side="left",padx=4)
+        ttk.Button(pane,text="Native Notepad self-check (no AI)",command=self.native_check).pack(anchor="w",pady=(0,8))
         root.protocol("WM_DELETE_WINDOW",self.show_bar)
         root.withdraw()
         self.bar.show()
@@ -399,6 +400,60 @@ class DesktopController:
         if accepted:
             self._remember("User task: "+objective)
         return accepted
+
+    def native_check(self):
+        if self._busy() or self.target is None or self.preview_frame is None:
+            self._display("error","Select and capture a fresh blank Notepad before native diagnostic.")
+            return False
+        if self.target.identity.app!="notepad" or not self.hotkey.available:
+            self._display("error","Native diagnostic needs verified blank Notepad and registered emergency shortcut.")
+            return False
+        parent=self._dialog_parent()
+        selected=filedialog.asksaveasfilename(parent=parent,title="Choose NEW synthetic diagnostic .txt",
+                                              defaultextension=".txt",filetypes=[("Text files","*.txt")])
+        if not selected:
+            return False
+        try:
+            path=str(_selected_path(selected))
+            if Path(path).exists():
+                raise Rejected("Diagnostic requires a new file; no overwrite.")
+        except Rejected as exc:
+            self._display("error",str(exc))
+            return False
+        text="Aero Workbench real Notepad diagnostic.\nNative typing and Save As verification."
+        if not messagebox.askyesno("Authorize actual Notepad native check?",
+            "This is an explicitly labeled hardware diagnostic, not an AI task. "
+            "Type this exact synthetic text in the selected fresh blank Notepad:\n"+text+
+            "\n\nUse the actual Notepad Save As dialog to create only:\n"+path+
+            "\nNo Gemini request, network or other file. Physical keyboard/mouse activity or Stop disarms new input. Continue?",
+            parent=parent):
+            return False
+        target=self.target
+        shown=self.preview_frame
+        auth=TaskAuthorization(target.identity,"notepad_draft",draft_text=text,save_path=path,
+                               max_actions=2,ttl_seconds=120)
+        def run(cancel,generation):
+            broker=DesktopBroker(auth,target)
+            with self.lock:
+                if cancel.is_set() or generation!=self.generation:
+                    broker.stop()
+                    return
+                self.broker=broker
+            self._foreground(target,cancel)
+            activity=ManualActivityGuard(self.emergency_stop)
+            try:
+                if not activity.start():
+                    broker.stop()
+                    raise Rejected("Manual activity guard unavailable; diagnostic disabled.")
+                native_notepad_diagnostic(broker,shown,
+                    lambda phase,msg,frame=None:self._emit(generation,phase,msg,frame),
+                    guard_ok=lambda:activity.available)
+            finally:
+                activity.close()
+                while activity.pending:
+                    time.sleep(.1)
+        return self._start("native-check",run,"capturing","Authorized synthetic self-check. Focus selected Notepad.",
+                           "Local native test • no upload")
 
     def show_guide(self):
         if self._busy() or self.pending_guide is None or self.target is None:

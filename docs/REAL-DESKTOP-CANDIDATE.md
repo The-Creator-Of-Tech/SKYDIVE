@@ -83,3 +83,12 @@ Chrome/Notepad, live Gemini, Hinglish, microphone or physical PC validation.
 General unrestricted desktop control, broad app support, exact proprietary
 animations/latency, simultaneous voice correction/action and the full earlier
 18-case specification are not established merely by this candidate.
+
+For physical compatibility testing only, the advanced panel provides an
+explicit **Native Notepad self-check (no AI)**. It requires a selected,
+captured fresh blank Notepad, the user's explicit synthetic new local
+filename and reviewed fixed test text, global Stop and manual activity guard.
+It performs the actual two native operations through the same broker and
+verifies actual file hash; no provider or hidden script execution. This
+diagnostic is not evidence of live Gemini planning, and portable doubles
+testing it are not actual Windows acceptance.

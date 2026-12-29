@@ -71,6 +71,22 @@ class DesktopNativeBoundaryTests(unittest.TestCase):
             windows.assert_not_called()
             popen.assert_not_called()
 
+    def test_owned_launch_diagnostics_exclude_unrelated_roots(self):
+        with patch.object(adapter.checks, "_visible_roots", return_value=[(10, 20), (11, 21)], create=True), patch.object(
+                adapter.checks, "_class", return_value=adapter._CHROME_CLASS, create=True) as cls, patch.object(
+                adapter, "_describe", side_effect=Rejected("Elevated applications are not supported.")) as describe:
+            candidates, reasons = adapter._owned_chrome_candidates(20)
+            self.assertEqual(candidates, ())
+            self.assertEqual(reasons, ("Elevated applications are not supported.",))
+            cls.assert_called_once_with(10)
+            describe.assert_called_once_with(10, app="chrome")
+        with patch.object(adapter.checks, "_visible_roots", return_value=[(10, 21)], create=True), patch.object(
+                adapter, "_describe") as describe:
+            candidates, reasons = adapter._owned_chrome_candidates(20)
+            self.assertEqual(candidates, ())
+            self.assertIn("No visible root", reasons[0])
+            describe.assert_not_called()
+
     def test_absolute_motion_with_negative_virtual_origin(self):
         # Pure mapping boundary; not evidence of actual native mouse motion.
         desktop = (-1920, -100, 3840, 1200)
