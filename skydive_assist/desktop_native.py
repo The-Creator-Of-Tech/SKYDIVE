@@ -641,6 +641,11 @@ def _mouse(flags, dx=0, dy=0):
     return item
 
 
+def native_operation_pending():
+    """True until the actual native worker releases its single capture/input slot."""
+    return _NATIVE_SLOT.locked()
+
+
 class DesktopTarget:
     """One explicit external application. Close only detaches."""
 

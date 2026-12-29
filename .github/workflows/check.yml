@@ -35,7 +35,21 @@ jobs:
           AERO_TEST_READ_ONLY_WINDOW: "1"
         run: ./.venv/Scripts/python.exe -m unittest tests.test_read_only_window -v
 
-      - name: Actual selected Chrome and Notepad native desktop tasks
+  external-desktop-native:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - name: Actual selected Chrome search and Notepad native Save As
         env:
           AERO_TEST_DESKTOP_NATIVE: "1"
-        run: ./.venv/Scripts/python.exe -m unittest tests.test_desktop_native -v
+        run: python -m unittest tests.test_desktop_native -v
+      - name: Actual selected Chrome native desktop guide (separate from retired practice)
+        if: always()
+        env:
+          AERO_TEST_DESKTOP_NATIVE: "1"
+        run: python -m unittest tests.test_desktop_guide -v

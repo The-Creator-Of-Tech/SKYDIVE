@@ -48,7 +48,7 @@ class DesktopController:
         self.status=tk.StringVar(value="Open a supported app and select it.")
         self.bar=FloatingBar(root,self.submit,self.dictate,self.stop,self.settings,
                              self.show_panel,self.capture,self.live,
-                             on_select=self.select_app)
+                             on_select=self.select_app,on_guide=self.show_guide)
         self.hotkey=EmergencyHotkey(self.emergency_stop)
         hotkey_ok=self.hotkey.start()
         pane=ttk.Frame(root,padding=18)
@@ -74,8 +74,13 @@ class DesktopController:
                       "No screen / mic shared")
         root.after(45,self.poll)
 
+    def _native_pending(self):
+        from .desktop_native import native_operation_pending
+        return native_operation_pending()
+
     def _busy(self):
-        return bool((self.worker and self.worker.is_alive()) or capture_callback_pending())
+        return bool((self.worker and self.worker.is_alive()) or capture_callback_pending()
+                    or self._native_pending())
 
     def _dialog_parent(self):
         return self.bar.window if self.bar.visible else self.root
@@ -229,6 +234,8 @@ class DesktopController:
     def _start(self,kind,fn,phase,message,privacy):
         if self.closing or self._busy():
             return False
+        self.pending_guide=None
+        self.bar.set_guide_available(False)
         with self.lock:
             self.generation+=1
             generation=self.generation
@@ -393,6 +400,43 @@ class DesktopController:
             self._remember("User task: "+objective)
         return accepted
 
+    def show_guide(self):
+        if self._busy() or self.pending_guide is None or self.target is None:
+            return False
+        frame,action=self.pending_guide
+        target=self.target
+        if frame.identity!=target.identity or action.point is None:
+            self._display("error","Selected guide point is stale.")
+            return False
+        if not messagebox.askyesno("Show a temporary native desktop guide?",
+            "Highlight the verified suggested location in the selected app only. "
+            "No click or text input will occur. Focus the selected app after confirmation; "
+            "the highlight disappears on Stop, state change, focus loss or expiry.",
+            parent=self._dialog_parent()):
+            return False
+        from .desktop_guide import DesktopGuide
+        hwnd=self.bar.window.winfo_id()
+        def run(cancel,generation):
+            self._foreground(target,cancel)
+            fresh=target.capture()
+            if cancel.is_set() or not _same_state(frame,fresh):
+                raise Rejected("Guide state changed. Request a fresh guide point.")
+            guide=DesktopGuide(hwnd,target,fresh,action,cancel=cancel)
+            try:
+                guide.show()
+                if not guide.visible:
+                    raise Rejected("Actual native desktop guide could not be displayed.")
+                self._emit(generation,"acting","Actual native guide visible; no input sent.")
+                while guide.visible and not cancel.wait(.05):
+                    pass
+                self._emit(generation,"idle","Native guide dismissed. No input sent.")
+            finally:
+                guide.close()
+                while guide.pending:
+                    time.sleep(.05)
+        return self._start("guide",run,"capturing","Focus the approved app to show the temporary guide.",
+                           "Local guide • no upload")
+
     def dictate(self):
         if self._busy():
             self.stop()
@@ -473,6 +517,8 @@ class DesktopController:
     def stop(self):
         self.emergency_stop()
         self.preview_frame=None
+        self.pending_guide=None
+        self.bar.set_guide_available(False)
         self.bar.set_preview(None)
         self._display("stopping" if self._busy() else "stopped","Stopped; no new input authorized. Waiting for any in-flight cleanup.",
                       "Stopping • no new input" if self._busy() else "No screen / mic shared")
@@ -500,7 +546,8 @@ class DesktopController:
                 self._install_target(message)
             elif phase=="guide_ready":
                 self.pending_guide=message
-                self._remember("A verified guide point is available in the selected-app observation; desktop marker support is separate.")
+                self.bar.set_guide_available(True)
+                self._remember("A verified guidance point is available. Desktop guide requires a separate explicit display choice.")
             elif phase=="transcript":
                 self.bar.set_input(message)
                 self._display("idle","Transcript ready. Review/edit it before authorizing a task.")
@@ -510,6 +557,8 @@ class DesktopController:
                     self._remember(message)
         if stopped:
             self.preview_frame=None
+            self.pending_guide=None
+            self.bar.set_guide_available(False)
             self.bar.set_preview(None)
             if self._busy():
                 self._display("stopping","Stopped. No new input; waiting for in-flight cleanup.","Stopping • no new input")
@@ -519,7 +568,7 @@ class DesktopController:
                     self.broker=None
                 self._detach()
                 self._display("stopped","Stopped. Select an app again for a new task.","No screen / mic shared")
-        elif capture_callback_pending() and not (self.worker and self.worker.is_alive()):
+        elif (capture_callback_pending() or self._native_pending()) and not (self.worker and self.worker.is_alive()):
             self._display("stopping","Local selected-app capture is still completing; no transmission.","Local cleanup • no upload")
         elif self._busy() and self.kind in {"dictation","live"} and self.meter is not None:
             phase,level=self.meter.reading()
