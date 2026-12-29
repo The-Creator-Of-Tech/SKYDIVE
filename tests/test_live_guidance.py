@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import ssl
 from io import BytesIO
 import threading
 import time
@@ -114,11 +115,11 @@ class Transport:
 
 
 class LiveGuidanceTests(unittest.TestCase):
-    def invoke(self, transport, sd, stop, emit, seconds=1, frame_source=None):
+    def invoke(self, transport, sd, stop, emit, seconds=1, frame_source=None, frame=FRAME):
         with patch.dict("os.environ", {"GEMINI_API_KEY": KEY}, clear=True), \
                 patch.object(live, "_audio_module", return_value=sd), \
                 patch.object(live, "_connect", return_value=transport) as connect:
-            live.run_live(live.MODEL, FRAME, stop, emit.append, seconds=seconds,
+            live.run_live(live.MODEL, frame, stop, emit.append, seconds=seconds,
                           frame_source=frame_source)
         connect.assert_called_once_with(KEY)
 
@@ -144,6 +145,101 @@ class LiveGuidanceTests(unittest.TestCase):
         self.assertEqual(events[-1], "Live guidance stopped.")
         self.assertNotIn(KEY, repr(events))
 
+    def test_audio_only_uses_real_pcm_without_video(self):
+        for seconds in (120, 300):
+            with self.subTest(seconds=seconds):
+                stop, sd, events = threading.Event(), FakeSD(), []
+                transport = Transport(stop, sd)
+                self.invoke(transport, sd, stop, events, seconds=seconds, frame=None)
+                setup = transport.sent[0]["setup"]
+                self.assertNotIn("realtimeInputConfig", setup)
+                self.assertNotIn("tools", setup)
+                self.assertIn("no screen images", setup["systemInstruction"]["parts"][0]["text"])
+                self.assertFalse(any("video" in m.get("realtimeInput", {}) for m in transport.sent))
+                self.assertIn({"realtimeInput": {"audio": {
+                    "mimeType": "audio/pcm;rate=16000",
+                    "data": base64.b64encode(MIC).decode("ascii")}}}, transport.sent)
+                self.assertEqual(transport.played, PLAY)
+                self.assertEqual(events.count("Gemini voice reply received."), 1)
+                self.assertTrue(any("No screen shared." in e for e in events))
+                self.assertTrue(all(s.started and s.aborted and s.closed for s in sd.streams))
+
+    def test_audio_only_refuses_capture_source_before_connect(self):
+        with patch.dict("os.environ", {"GEMINI_API_KEY": KEY}, clear=True), \
+                patch.object(live, "_connect") as connect, \
+                patch.object(live, "_audio_module") as audio:
+            source = Mock(return_value=FRAME)
+            with self.assertRaises(Rejected):
+                live.run_live(live.MODEL, None, threading.Event(), lambda _: None,
+                              frame_source=source)
+            connect.assert_not_called()
+            audio.assert_not_called()
+            source.assert_not_called()
+
+    def test_http_and_tls_diagnostics_are_sanitized_before_audio(self):
+        from websockets.exceptions import InvalidStatus
+        from websockets.http11 import Response
+        from websockets.datastructures import Headers
+        for exc, category in [
+            (InvalidStatus(Response(401, KEY, Headers(), KEY.encode())), "access"),
+            (InvalidStatus(Response(403, KEY, Headers(), KEY.encode())), "access"),
+            (InvalidStatus(Response(429, KEY, Headers(), KEY.encode())), "quota"),
+            (InvalidStatus(Response(404, KEY, Headers(), KEY.encode())), "model_access"),
+            (ssl.SSLCertVerificationError(KEY), "tls"),
+        ]:
+            with self.subTest(category=category):
+                stop, sd, events = threading.Event(), FakeSD(), []
+                class Refused(Transport):
+                    async def __aenter__(self):
+                        raise exc
+                with self.assertRaises(live.LiveFailure) as raised:
+                    self.invoke(Refused(stop, sd), sd, stop, events, frame=None)
+                self.assertEqual((raised.exception.category, raised.exception.stage), (category, "connect"))
+                self.assertNotIn(KEY, str(raised.exception))
+                self.assertNotIn(KEY, repr(events))
+                self.assertEqual(sd.streams, [])
+
+    def test_provider_setup_error_and_stream_close_are_sanitized(self):
+        from websockets.exceptions import ConnectionClosedError
+        from websockets.frames import Close
+        for during_setup in (True, False):
+            with self.subTest(during_setup=during_setup):
+                stop, sd, events = threading.Event(), FakeSD(), []
+                class Failed(Transport):
+                    async def recv(self):
+                        if during_setup:
+                            return json.dumps({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": KEY}})
+                        if not self.ack_sent:
+                            self.ack_sent = True
+                            return json.dumps({"setupComplete": {}})
+                        raise ConnectionClosedError(Close(1011, KEY), None)
+                transport = Failed(stop, sd)
+                with self.assertRaises(live.LiveFailure) as raised:
+                    self.invoke(transport, sd, stop, events, frame=None)
+                expected = ("quota", "setup") if during_setup else ("provider_close", "stream")
+                self.assertEqual((raised.exception.category, raised.exception.stage), expected)
+                self.assertNotIn(KEY, str(raised.exception))
+                self.assertNotIn(KEY, repr(events))
+                self.assertTrue(transport.exited)
+                self.assertEqual(len(sd.streams), 0 if during_setup else 2)
+                self.assertTrue(all(s.closed and s.aborted for s in sd.streams))
+
+    def test_device_open_failure_has_explicit_format_diagnostic(self):
+        stop, events = threading.Event(), []
+        class NoSpeaker(FakeSD):
+            def RawOutputStream(self, **kwargs):
+                raise OSError(KEY)
+        sd = NoSpeaker()
+        transport = Transport(stop, sd)
+        with self.assertRaises(live.LiveFailure) as raised:
+            self.invoke(transport, sd, stop, events, frame=None)
+        self.assertEqual((raised.exception.category, raised.exception.stage), ("speaker_device", "audio"))
+        self.assertIn("24 kHz", str(raised.exception))
+        self.assertNotIn(KEY, str(raised.exception))
+        self.assertTrue(transport.exited)
+        self.assertEqual(sd.streams, [])
+        self.assertEqual(len(transport.sent), 1)
+
     def test_already_stopped_never_loads_audio_or_network(self):
         stop = threading.Event()
         stop.set()
@@ -163,7 +259,8 @@ class LiveGuidanceTests(unittest.TestCase):
                 (live.MODEL, b"not png", 1),
                 (live.MODEL, live.PNG_MAGIC + b"broken chunks", 1),
                 (live.MODEL, live.PNG_MAGIC + bytes(live.MAX_IMAGE_BYTES), 1),
-                (live.MODEL, FRAME, 31),
+                (live.MODEL, FRAME, live.MAX_SCREEN_SECONDS + 1),
+                (live.MODEL, None, live.MAX_AUDIO_SECONDS + 1),
                 (live.MODEL, FRAME, True),
             ]:
                 with self.subTest(model=model, seconds=seconds), self.assertRaises(Rejected):

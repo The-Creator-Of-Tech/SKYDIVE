@@ -2,6 +2,7 @@
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import tkinter as tk
@@ -17,7 +18,7 @@ from .remote_dictation import transcribe
 from .audio_meter import AudioMeter
 from .emergency_stop import EmergencyHotkey,HOTKEY_DESCRIPTION
 from .manual_activity import ManualActivityGuard
-from .live_guidance import run_live,capture_callback_pending,MODEL as LIVE_MODEL
+from .live_guidance import run_live,capture_callback_pending,LiveFailure,MODEL as LIVE_MODEL
 from .document_workflow import _selected_path
 from .win32 import set_dpi_awareness
 
@@ -25,7 +26,7 @@ class DesktopController:
     def __init__(self,root):
         self.root=root
         root.title("Aero Workbench — desktop session controls")
-        root.geometry("510x300")
+        root.geometry("510x340")
         root.minsize(460,270)
         self.target=None
         self.preview_frame=None
@@ -45,6 +46,7 @@ class DesktopController:
         self.privacy="No screen / mic shared"
         self.setup=None
         self.pending_guide=None
+        self._terminal_media_status=None
         self.status=tk.StringVar(value="Open a supported app and select it.")
         self.bar=FloatingBar(root,self.submit,self.dictate,self.stop,self.settings,
                              self.show_panel,self.capture,self.live,
@@ -71,13 +73,14 @@ class DesktopController:
         root.protocol("WM_DELETE_WINDOW",self.show_bar)
         root.withdraw()
         self.bar.show()
-        self._display("stopped","Open a fresh blank Chrome or Notepad window, then Select.",
+        self._display("stopped","Live voice or select an app for a desktop task.",
                       "No screen / mic shared")
         root.after(45,self.poll)
 
     def _native_pending(self):
-        from .desktop_native import native_operation_pending
-        return native_operation_pending()
+        # Standalone voice must not initialize the desktop automation adapter.
+        module=sys.modules.get("skydive_assist.desktop_native")
+        return bool(module and module.native_operation_pending())
 
     def _busy(self):
         return bool((self.worker and self.worker.is_alive()) or capture_callback_pending()
@@ -98,6 +101,12 @@ class DesktopController:
         self.history.append(str(text)[:600])
         self.history=self.history[-16:]
         self.bar.set_history(self.history)
+
+    def _show_error(self,message,privacy="No screen / mic shared"):
+        """Keep sanitized diagnostic readable, rather than clipping it in the bar."""
+        self._remember(message)
+        self._display("error",message,privacy)
+        self.bar.show_activity()
 
     def show_panel(self):
         self.root.deiconify()
@@ -246,13 +255,18 @@ class DesktopController:
             self.latest=None
             self.broker=None
             self.kind=kind
+            self._terminal_media_status=None
         def run():
             try:
                 fn(cancel,generation)
             except Exception as exc:
                 if not cancel.is_set():
-                    self._emit(generation,"error",str(exc) if isinstance(exc,Rejected) else
-                               "Operation failed safely. Inspect the selected app.")
+                    fallback=("LIVE-INTERNAL: unexpected local Live failure. Check audio/dependencies; no automatic retry."
+                              if kind=="live" else "Operation failed safely. Inspect the selected app.")
+                    detail=str(exc) if isinstance(exc,Rejected) else fallback
+                    if kind=="live" and isinstance(exc,LiveFailure):
+                        detail=f"LIVE-{exc.stage.upper()}/{exc.category.upper()}: "+detail
+                    self._emit(generation,"error",detail)
             finally:
                 with self.lock:
                     if generation==self.generation and self.broker:
@@ -517,47 +531,127 @@ class DesktopController:
         return self._start("dictation",run,"connecting","Speak your request. Stop cancels transcription.",
                            "Mic audio → Gemini")
 
+    def _choose_live_mode(self,screen_available):
+        """Explicit microphone consent; screen sharing is optional and off by default."""
+        parent=self._dialog_parent()
+        dialog=tk.Toplevel(parent)
+        dialog.title("Start Gemini Live conversation")
+        dialog.transient(parent)
+        body=ttk.Frame(dialog,padding=16)
+        body.pack(fill="both",expand=True)
+        ttk.Label(body,text="Gemini Live",font=("Segoe UI",14,"bold")).pack(anchor="w")
+        ttk.Label(body,text="Talk naturally and hear spoken replies. Voice only works without any app or screen capture. "
+                  "Google receives microphone audio during the session; eligible free usage depends on your project quota "
+                  "and data-use terms. Use non-sensitive content and headphones.",
+                  wraplength=440).pack(anchor="w",pady=(6,10))
+        mode=tk.StringVar(master=dialog,value="audio")
+        duration=tk.StringVar(master=dialog,value="120")
+        ttk.Radiobutton(body,text="Voice only • no screenshot or desktop action",variable=mode,value="audio").pack(anchor="w",pady=3)
+        screen=ttk.Radiobutton(body,text="Voice + explicitly reviewed selected-app preview",variable=mode,value="screen")
+        screen.pack(anchor="w",pady=3)
+        if not screen_available:
+            screen.configure(state="disabled")
+            ttk.Label(body,text="To attach a screen later, Select an app and View its local preview.",
+                      wraplength=435).pack(anchor="w",pady=(0,5))
+        else:
+            ttk.Label(body,text="Optional app-only images at most once per second. Focus/state changes stop capture. No computer actions in Live.",
+                      wraplength=435).pack(anchor="w",pady=(0,5))
+        row=ttk.Frame(body)
+        row.pack(fill="x",pady=(5,8))
+        ttk.Label(row,text="Session maximum:").pack(side="left")
+        durations=ttk.Combobox(row,textvariable=duration,values=("30","60","120","180","300"),
+                                state="readonly",width=7)
+        durations.pack(side="left",padx=7)
+        ttk.Label(row,text="seconds (Stop earlier anytime)").pack(side="left")
+        def update(*_):
+            values=("30","60","120") if mode.get()=="screen" else ("30","60","120","180","300")
+            durations.configure(values=values)
+            if duration.get() not in values:
+                duration.set("120")
+        mode.trace_add("write",update)
+        picked=[]
+        def accept():
+            selected=mode.get()
+            allowed=screen_available or selected=="audio"
+            limits=(30,60,120) if selected=="screen" else (30,60,120,180,300)
+            if not allowed or selected not in {"audio","screen"} or int(duration.get()) not in limits:
+                return
+            picked.append((selected,int(duration.get())))
+            dialog.destroy()
+        buttons=ttk.Frame(body)
+        buttons.pack(fill="x",pady=(8,0))
+        ttk.Button(buttons,text="Start Live (consent)",command=accept).pack(side="left")
+        ttk.Button(buttons,text="Cancel",command=dialog.destroy).pack(side="right")
+        dialog.bind("<Escape>",lambda _event:dialog.destroy())
+        dialog.grab_set()
+        self.root.wait_window(dialog)
+        return picked[0] if picked else None
+
     def live(self):
         if self._busy():
             self.stop()
             return False
-        if self.target is None or self.preview_frame is None:
-            self._display("error","Select a supported app and capture its local preview first.")
+        if not os.environ.get("GEMINI_API_KEY","").strip():
+            self._show_error("LIVE-KEY: No Gemini API key configured. Open Settings, enter your own key, then start Live. No microphone or network was opened.")
             return False
-        if not os.environ.get("GEMINI_API_KEY"):
-            self._display("error","Configure Gemini before Live guidance.")
+        available=(self.target is not None and self.preview_frame is not None
+                   and self.preview_frame.identity==self.target.identity)
+        choice=self._choose_live_mode(available)
+        if choice is None:
             return False
-        if not messagebox.askyesno("Live voice + selected-app guidance?",
-             "For up to 30 seconds, send live microphone audio and approved selected-app screenshots "
-             "at most once per second to Gemini and play spoken replies. No desktop actions in Live guidance. "
-             "Use headphones and only synthetic non-sensitive content. Stop at any time; provider quota/data policies apply.",
-             parent=self._dialog_parent()):
+        mode,seconds=choice
+        attached=mode=="screen"
+        if attached and not available:
+            self._show_error("LIVE-SCREEN: No current approved selected-app preview. Use voice only or capture an app first.")
             return False
-        target=self.target
-        snapshot=self.preview_frame
+        if mode not in {"audio","screen"} or type(seconds) is not int or not 1<=seconds<=(120 if attached else 300):
+            self._show_error("LIVE-SESSION: Invalid session duration or sharing mode. Try again.")
+            return False
+        # Voice-only is the default and never touches a desktop target.
+        target=self.target if attached else None
+        snapshot=self.preview_frame if attached else None
         self.meter=AudioMeter()
         meter=self.meter
         def run(cancel,generation):
             try:
-                self._foreground(target,cancel)
-                current=target.capture()
-                if not _same_state(snapshot,current):
-                    raise Rejected("App changed after Live consent. Capture a fresh preview.")
-                def frame_source():
-                    if cancel.is_set():
-                        raise Rejected("Live stopped.")
-                    frame=target.capture()
-                    if frame.identity!=snapshot.identity:
-                        raise Rejected("Live selected app changed.")
-                    self._emit(generation,"listening","Live selected-app frame refreshed.",frame)
-                    return frame.png
-                run_live(LIVE_MODEL,current.png,cancel,
-                         lambda msg:self._emit(generation,"connecting",msg),
-                         seconds=30,frame_source=frame_source,meter=meter)
+                if cancel.is_set():
+                    return
+                frame_png=None
+                frame_source=None
+                if attached:
+                    try:
+                        self._foreground(target,cancel)
+                        current=target.capture()
+                        if not _same_state(snapshot,current):
+                            raise Rejected("Selected app changed after consent.")
+                    except Rejected:
+                        raise Rejected("LIVE-SCREEN: Approved app changed or lost foreground. Recapture or choose voice only.") from None
+                    frame_png=current.png
+                    def source():
+                        if cancel.is_set():
+                            raise Rejected("Live stopped.")
+                        frame=target.capture()
+                        if frame.identity!=snapshot.identity:
+                            raise Rejected("Live selected app changed.")
+                        self._emit(generation,"listening","Live selected-app frame refreshed.",frame)
+                        return frame.png
+                    frame_source=source
+                def status(msg):
+                    # Protocol stage messages are sanitized by run_live.
+                    lower=msg.lower()
+                    phase=("idle" if ("stopped" in lower or "session ended" in lower
+                                    or "time limit reached" in lower or "guidance reached" in lower)
+                           else "listening" if "microphone active" in lower or "guidance active" in lower or "audio active" in lower
+                                                or "voice reply received" in lower or "microphone pcm sent" in lower
+                           else "connecting")
+                    self._emit(generation,phase,msg)
+                run_live(LIVE_MODEL,frame_png,cancel,status,
+                         seconds=seconds,frame_source=frame_source,meter=meter)
             finally:
                 meter.close()
-        return self._start("live",run,"connecting","Focus selected app. Starting consented Live guidance.",
-                           "Mic + app → Gemini")
+        return self._start("live",run,"connecting",
+                           "Focus selected app. Starting consented Live." if attached else "Starting Gemini Live voice only; no screen attached.",
+                           "Mic + app → Gemini" if attached else "Mic only → Gemini")
 
     def emergency_stop(self):
         """Safe from registered hotkey thread; no Tk or waiting on active OS calls."""
@@ -607,9 +701,27 @@ class DesktopController:
                 self.bar.set_input(message)
                 self._display("idle","Transcript ready. Review/edit it before authorizing a task.")
             else:
-                self._display(phase,message)
-                if phase in {"idle","paused","error"} or "independently verified" in message:
+                if phase in {"idle","error"} and self.kind in {"dictation","live"}:
+                    # Keep a specific duration/no-response diagnosis rather
+                    # than replacing it with a generic final "stopped" event.
+                    if (phase=="idle" and message=="Live guidance stopped."
+                            and self._terminal_media_status is not None):
+                        phase,message=self._terminal_media_status
+                    self._terminal_media_status=(phase,message)
+                    if self._busy():
+                        self._display("stopping","Finishing media cleanup. "+message,
+                                      "Media cleanup • no new stream")
+                    else:
+                        self._display(phase,message,"No screen / mic shared")
                     self._remember(message)
+                    if phase=="error":
+                        self.bar.show_activity()
+                else:
+                    self._display(phase,message)
+                    if phase in {"idle","paused","error"} or "independently verified" in message:
+                        self._remember(message)
+                    if phase=="error":
+                        self.bar.show_activity()
         if stopped:
             self.preview_frame=None
             self.pending_guide=None
@@ -627,17 +739,23 @@ class DesktopController:
             self._display("stopping","Local selected-app capture is still completing; no transmission.","Local cleanup • no upload")
         elif self._busy() and self.kind in {"dictation","live"} and self.meter is not None:
             phase,level=self.meter.reading()
-            if phase in {"listening","speaking"}:
-                self._display(phase,"Actual voice activity on the consented session.")
-            self.bar.set_audio_level(level)
+            if self._terminal_media_status is None and phase in {"listening","speaking"}:
+                # Meter changes never overwrite the real stage diagnostic.
+                self._display(phase,self.status.get())
+            self.bar.set_audio_level(level if self._terminal_media_status is None else 0.)
         elif not self._busy() and self.kind:
+            terminal=self._terminal_media_status
+            self._terminal_media_status=None
             self.kind=None
             self.bar.set_audio_level(0.)
             self.privacy="Local preview • no transfer" if self.preview_frame else "No screen / mic shared"
             self.bar.set_privacy(self.privacy)
-            if self.phase in {"capturing","connecting","thinking","acting","listening","speaking","stopping"}:
-                self._display("idle","Operation ended. Review actual status; no further actions are queued.",
-                              "Local preview • no transfer" if self.preview_frame else "No screen / mic shared")
+            if terminal:
+                self._display(terminal[0],terminal[1],self.privacy)
+                if terminal[0]=="error":
+                    self.bar.show_activity()
+            elif self.phase in {"capturing","connecting","thinking","acting","listening","speaking","stopping"}:
+                self._display("idle","Operation ended. Review actual status; no further actions are queued.",self.privacy)
         self.root.after(45,self.poll)
 
     def close(self):

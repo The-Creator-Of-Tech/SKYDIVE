@@ -463,6 +463,12 @@ class FloatingBar:
         else:
             self.expand()
 
+    def show_activity(self):
+        """Reveal full sanitized activity/diagnostics without changing consent."""
+        if not self._closed:
+            self._set_tab("history")
+            self.expand()
+
     def set_input(self, text):
         if not self._closed:
             self.input_var.set(text if isinstance(text,str) else "")

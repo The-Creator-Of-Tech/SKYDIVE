@@ -127,6 +127,21 @@ def run_selftest(directory_value):
         if os.environ.get("GEMINI_API_KEY"):
             raise Rejected("Unexpected provider key.")
         report["checks"].append("actual settings wizard accepts offline close without provider call")
+        # User reported Live rejected a missing target. Audio-only now checks
+        # its own key prerequisite first and exposes the full diagnostic.
+        controller.bar._buttons["live"].invoke()
+        root.update()
+        if ("LIVE-KEY" not in controller.status.get() or controller.target is not None
+                or controller._busy() or not controller.bar._expanded):
+            raise Rejected("Standalone Live missing-key route or expanded diagnosis was not verified.")
+        report["checks"].append("actual Live button without a target reaches explicit key diagnostic; no microphone/provider opened")
+        try:
+            data=own_bar_png(controller)
+            with (directory/"floating-live-diagnostic.png").open("xb") as stream:
+                stream.write(data)
+            report["live_missing_key_image_sha256"]=hashlib.sha256(data).hexdigest()
+        except Rejected:
+            report["live_missing_key_image_available"]=False
         controller.bar._buttons["stop"].invoke()
         root.update()
         if not controller.cancel.is_set():

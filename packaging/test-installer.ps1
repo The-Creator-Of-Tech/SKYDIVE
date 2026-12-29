@@ -62,7 +62,7 @@ try {
         Wait-OwnProcess $verified 90000 'Installed GUI self-test'
     } finally {
         # Preserve exact diagnostics even if the real installed test fails.
-        foreach ($name in @('report.json','floating-evidence.png')) {
+        foreach ($name in @('report.json','floating-evidence.png','floating-live-diagnostic.png')) {
             $available=Join-Path $selftest $name
             if (Test-Path -LiteralPath $available -PathType Leaf) {
                 Copy-Item -LiteralPath $available -Destination (Join-Path $evidence $name)
@@ -81,6 +81,11 @@ try {
         $image=Join-Path $selftest 'floating-evidence.png'
         Assert-True ((Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash.ToLowerInvariant() -eq $report.floating_image_sha256) 'Floating evidence hash mismatch.'
         $checks.Add('actual app-only floating controller screenshot hash verified')
+    }
+    if ($report.live_missing_key_image_sha256) {
+        $liveImage=Join-Path $selftest 'floating-live-diagnostic.png'
+        Assert-True ((Get-FileHash -LiteralPath $liveImage -Algorithm SHA256).Hash.ToLowerInvariant() -eq $report.live_missing_key_image_sha256) 'Live diagnostic evidence hash mismatch.'
+        $checks.Add('actual standalone Live missing-key diagnostic screenshot hash verified')
     }
     $doc=Join-Path $testRoot 'unrelated-outside-file.txt'
     [IO.File]::WriteAllText($doc,'preserve outside user file')

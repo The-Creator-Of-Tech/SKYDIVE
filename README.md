@@ -96,3 +96,12 @@ not the practice workspace, as the default installed and source entrypoint.
 See the [real desktop task scope, consent, verification and limitations](docs/REAL-DESKTOP-CANDIDATE.md).
 The earlier 0.2 proof is historical; this candidate requires its own exact
 native, package and physical workflow results. Do not claim full Skydive parity.
+
+### P0 standalone Gemini Live repair (0.3.1 candidate)
+
+The Live button now defaults to a separately consented **voice-only** session:
+no selected app or screenshot prerequisite. Optional screen attachment needs
+an explicitly reviewed local preview. See [Live setup, diagnostics and test
+boundaries](docs/GEMINI-LIVE-P0.md). This removes the earlier local gate, but
+real two-way speech on Windows with the user's own key is required before
+declaring P0 resolved.
