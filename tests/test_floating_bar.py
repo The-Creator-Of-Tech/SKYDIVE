@@ -182,3 +182,21 @@ class NativeFloatingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ConcurrentMeterTests(unittest.TestCase):
+    def test_real_media_samples_while_actual_action_phase(self):
+        now=[0.]
+        state=f._BarState(lambda:now[0])
+        state.status_update("Applying native task","acting")
+        state.add_level(.7)
+        self.assertEqual(state.levels(),())
+        state.set_media_phase("listening")
+        state.add_level(.3)
+        self.assertEqual(state.levels(),(.3,))
+        state.status_update("Checking native result","thinking")
+        self.assertEqual(state.levels(),(.3,))
+        now[0]=1.
+        self.assertEqual(state.levels(),())
+        state.set_media_phase(None)
+        state.add_level(.9)
+        self.assertEqual(state.levels(),())

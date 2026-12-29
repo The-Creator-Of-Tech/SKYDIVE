@@ -50,7 +50,8 @@ class DesktopController:
         self.status=tk.StringVar(value="Open a supported app and select it.")
         self.bar=FloatingBar(root,self.submit,self.dictate,self.stop,self.settings,
                              self.show_panel,self.capture,self.live,
-                             on_select=self.select_app,on_guide=self.show_guide)
+                             on_select=self.select_app,on_guide=self.show_guide,
+                             on_use_heard=getattr(self,"use_heard",None))
         self.hotkey=EmergencyHotkey(self.emergency_stop)
         hotkey_ok=self.hotkey.start()
         pane=ttk.Frame(root,padding=18)
@@ -241,6 +242,9 @@ class DesktopController:
                 self.latest=(generation,frame)
             self.events.put_nowait((generation,phase,str(message)[:800]))
 
+    def _new_cancel(self):
+        return threading.Event()
+
     def _start(self,kind,fn,phase,message,privacy):
         if self.closing or self._busy():
             return False
@@ -249,7 +253,7 @@ class DesktopController:
         with self.lock:
             self.generation+=1
             generation=self.generation
-            self.cancel=threading.Event()
+            self.cancel=self._new_cancel()
             cancel=self.cancel
             self.stop_requested=False
             self.latest=None
@@ -276,6 +280,17 @@ class DesktopController:
         self.worker.start()
         self._display(phase,message,privacy)
         return True
+
+    def _bind_broker(self,broker,cancel,generation):
+        with self.lock:
+            if cancel.is_set() or generation!=self.generation:
+                broker.stop()
+                return False
+            self.broker=broker
+            return True
+
+    def _manual_takeover(self):
+        self.emergency_stop()
 
     def capture(self):
         if self._busy():
@@ -378,13 +393,10 @@ class DesktopController:
         shown_preview=self.preview_frame
         def run(cancel,generation):
             broker=DesktopBroker(auth,target)
-            with self.lock:
-                if cancel.is_set() or generation!=self.generation:
-                    broker.stop()
-                    return
-                self.broker=broker
+            if not self._bind_broker(broker,cancel,generation):
+                return
             self._foreground(target,cancel)
-            activity=ManualActivityGuard(self.emergency_stop)
+            activity=ManualActivityGuard(self._manual_takeover)
             try:
                 if not activity.start():
                     broker.stop()
@@ -448,13 +460,10 @@ class DesktopController:
                                max_actions=2,ttl_seconds=120)
         def run(cancel,generation):
             broker=DesktopBroker(auth,target)
-            with self.lock:
-                if cancel.is_set() or generation!=self.generation:
-                    broker.stop()
-                    return
-                self.broker=broker
+            if not self._bind_broker(broker,cancel,generation):
+                return
             self._foreground(target,cancel)
-            activity=ManualActivityGuard(self.emergency_stop)
+            activity=ManualActivityGuard(self._manual_takeover)
             try:
                 if not activity.start():
                     broker.stop()
@@ -542,7 +551,7 @@ class DesktopController:
         ttk.Label(body,text="Gemini Live",font=("Segoe UI",14,"bold")).pack(anchor="w")
         ttk.Label(body,text="Talk naturally and hear spoken replies. Voice only works without any app or screen capture. "
                   "Google receives microphone audio during the session; eligible free usage depends on your project quota "
-                  "and data-use terms. Use non-sensitive content and headphones.",
+                  "and data-use terms. Use non-sensitive content and headphones. Speech fragments are shown for review; actual input transcription may stop a running task. Review and authorize any new objective.",
                   wraplength=440).pack(anchor="w",pady=(6,10))
         mode=tk.StringVar(master=dialog,value="audio")
         duration=tk.StringVar(master=dialog,value="120")
@@ -554,7 +563,7 @@ class DesktopController:
             ttk.Label(body,text="To attach a screen later, Select an app and View its local preview.",
                       wraplength=435).pack(anchor="w",pady=(0,5))
         else:
-            ttk.Label(body,text="Optional app-only images at most once per second. Focus/state changes stop capture. No computer actions in Live.",
+            ttk.Label(body,text="Optional app-only images at most once per second. Focus/state changes stop capture. Separately authorized desktop tasks may share verified frames while running.",
                       wraplength=435).pack(anchor="w",pady=(0,5))
         row=ttk.Frame(body)
         row.pack(fill="x",pady=(5,8))
@@ -775,5 +784,6 @@ class DesktopController:
 def main():
     set_dpi_awareness()
     root=tk.Tk()
-    DesktopController(root)
+    from .concurrent_controller import ConcurrentDesktopController
+    ConcurrentDesktopController(root)
     root.mainloop()

@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - windows-desktop-agent-candidate-20261230
+      - windows-live-concurrent-candidate-20261230
   workflow_dispatch:
 permissions:
   contents: read

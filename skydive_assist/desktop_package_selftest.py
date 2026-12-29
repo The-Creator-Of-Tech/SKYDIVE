@@ -14,7 +14,7 @@ from pathlib import Path
 import sys
 import tkinter as tk
 from PIL import Image
-from .desktop_app import DesktopController
+from .concurrent_controller import ConcurrentDesktopController as DesktopController
 from .document_workflow import _selected_path
 from .session import Rejected
 from .win32 import set_dpi_awareness

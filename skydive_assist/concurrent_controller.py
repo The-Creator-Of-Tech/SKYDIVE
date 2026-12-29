@@ -1,0 +1,442 @@
+"""Independent consented voice and desktop task lanes.
+
+A transcript can revoke a task, not authorize one. The broker is the only
+source of task frames; no independent capture races native execution.
+"""
+import os
+import queue
+import threading
+import time
+from tkinter import messagebox
+
+from .desktop_app import DesktopController
+from .desktop_broker import _same_state, _validate_frame
+from .session import Rejected
+from .session_coordinator import ConcurrentSessionCoordinator
+from .live_guidance import run_live, LiveFailure, MODEL as LIVE_MODEL, capture_callback_pending
+from .audio_meter import AudioMeter
+
+
+class ConcurrentDesktopController(DesktopController):
+    def __init__(self, root):
+        self.coordinator=ConcurrentSessionCoordinator()
+        self.action_lease=None
+        self.media_lease=None
+        self.media_worker=None
+        self.media_events=queue.Queue()
+        self.media_meter=None
+        self.media_phase="idle"
+        self.media_message=""
+        self.media_terminal=None
+        self.media_target=None
+        self.vision=None
+        self.media_cache=None
+        self.media_revision=None
+        self.media_task=False
+        self.screen_revoked=False
+        self.screen_lock=threading.RLock()
+        self.screen_epoch=0
+        self.screen_ticket=None
+        self.correction=False
+        self.heard=None
+        self.voice_revision=0
+        self.scope_voice_revision=None
+        super().__init__(root)
+
+    def _media_busy(self):
+        return bool(self.media_worker and self.media_worker.is_alive())
+
+    def _busy(self):
+        # During global stop/exit do not detach a target before media cleanup.
+        return (super()._busy() or (getattr(self,"stop_requested",False)
+                                   or getattr(self,"closing",False)) and self._media_busy()
+                or self._media_busy() and self.media_target is not None and self.media_phase=="connecting")
+
+    def _display(self,phase,message,privacy=None):
+        if not self._media_busy():
+            return super()._display(phase,message,privacy)
+        self.phase=phase
+        if privacy is not None:
+            self.privacy=privacy
+        self.status.set(str(message))
+        self._compose()
+
+    def settings(self):
+        if self._media_busy():
+            self._display(self.phase,"Stop Live before changing provider setup.")
+            return False
+        return super().settings()
+
+    def dictate(self):
+        if self._media_busy():
+            self.bar.show_activity()
+            return False
+        return super().dictate()
+
+    def _revoke_screen(self):
+        with self.screen_lock:
+            self.screen_epoch+=1
+            self.screen_ticket=None
+            self.screen_revoked=True
+            self.media_cache=None
+            self.media_task=False
+            vision=self.vision
+        if vision:
+            vision.stop()
+
+    def _renew_screen(self, *, task=False):
+        """Called only after explicit screen consent on main UI thread."""
+        with self.screen_lock:
+            self.screen_epoch+=1
+            self.screen_ticket=None
+            self.media_cache=None
+            self.screen_revoked=False
+            self.media_task=task
+
+    def _offer_screen(self,lease,target,frame,epoch):
+        with self.screen_lock:
+            if (epoch!=self.screen_epoch or self.screen_revoked
+                    or lease is not self.media_lease or lease.cancel.is_set()
+                    or target is not self.media_target or target is not self.target
+                    or frame.identity!=target.identity or frame.saved_path):
+                return None
+            self.screen_ticket=(epoch,lease,target,frame,self.media_task)
+            self.media_revision=frame.revision
+            return frame.png
+
+    def _screen_delivery(self,lease,png):
+        """One-use scope token rechecked at actual WebSocket video dispatch."""
+        from . import win32 as native
+        with self.screen_lock:
+            ticket=self.screen_ticket
+            self.screen_ticket=None
+            if ticket is None:
+                return False
+            epoch,owner,target,frame,task=ticket
+            if (png is not frame.png or epoch!=self.screen_epoch or self.screen_revoked
+                    or owner is not lease or lease is not self.media_lease or lease.cancel.is_set()
+                    or target is not self.media_target or target is not self.target
+                    or target.identity!=frame.identity or frame.saved_path
+                    or time.monotonic()-frame.captured_at> (1.5 if task else 10)
+                    or task and (not self.media_task or not self.action_lease or self.action_lease.cancel.is_set())
+                    or native.GetForegroundWindow()!=target.identity.hwnd):
+                return False
+            return True
+
+    def _detach(self):
+        self._revoke_screen()
+        super()._detach()
+
+    def submit(self,objective):
+        # A speech correction arriving during the modal task-authorization
+        # flow invalidates that proposed objective before any lease is opened.
+        self.scope_voice_revision=self.voice_revision
+        try:
+            return super().submit(objective)
+        finally:
+            self.scope_voice_revision=None
+
+    def _new_cancel(self):
+        return self.action_lease.cancel
+
+    def _start(self,kind,fn,phase,message,privacy):
+        if self._busy() or self.closing:
+            return False
+        if (self.scope_voice_revision is not None
+                and self.scope_voice_revision!=self.voice_revision):
+            self._display("paused","Voice input changed while authorizing. Review the heard text and authorize again.")
+            return False
+        if self.vision:
+            self.vision.stop()
+            if self.vision.pending:
+                self._revoke_screen()
+                self._display("paused","Waiting for local capture cleanup; retry the task.")
+                return False
+        # Invalidate prior preview delivery even if the same app is used.
+        # Sharing actual broker frames in Live requires separate renewed consent.
+        self._revoke_screen()
+        same_screen=(kind=="task" and self.target is not None and self.media_target is self.target
+                     and self._media_busy() and self.media_lease and not self.media_lease.cancel.is_set())
+        if same_screen and messagebox.askyesno("Share this task with Live?",
+            "In addition to the authorized Gemini task, share fresh verified frames from this selected app "
+            "with the active Live conversation? No saved filename or unrelated screen. "
+            "Decline to keep Live audio-only.",parent=self._dialog_parent()):
+            if self.media_lease and not self.media_lease.cancel.is_set() and self.media_target is self.target:
+                self._renew_screen(task=True)
+        lease=self.coordinator.start("action")
+        self.action_lease=lease
+        if (self.scope_voice_revision is not None
+                and self.scope_voice_revision!=self.voice_revision):
+            self.coordinator.cancel_action()
+            self._revoke_screen()
+        def wrapped(cancel,generation):
+            # Base cancellation event is also checked; coordinator separately
+            # stops the actual bound broker immediately.
+            try:
+                if lease.cancel.is_set():
+                    return
+                fn(cancel,generation)
+            finally:
+                self.coordinator.finish(lease)
+                self._revoke_screen()
+        accepted=super()._start(kind,wrapped,phase,message,privacy)
+        if not accepted:
+            self.coordinator.finish(lease)
+            self._revoke_screen()
+        return accepted
+
+    def _bind_broker(self,broker,cancel,generation):
+        if not self.coordinator.bind_broker(self.action_lease,broker):
+            return False
+        return super()._bind_broker(broker,cancel,generation)
+
+    def _emit(self,generation,phase,message,frame=None):
+        super()._emit(generation,phase,message,frame)
+        if frame is not None and self.media_task:
+            with self.lock:
+                if (generation==self.generation and not self.cancel.is_set()
+                        and self.media_target is self.target and frame.identity==self.target.identity
+                        and not frame.saved_path and not self.screen_revoked):
+                    self.media_cache=frame
+                elif frame.saved_path:
+                    self._revoke_screen()
+
+    def _invalidate_action(self):
+        with self.lock:
+            self.cancel.set()
+            self.generation+=1
+            self.latest=None
+            self.correction=True
+            self._revoke_screen()
+
+    def _manual_takeover(self):
+        if self.coordinator.cancel_action():
+            self._invalidate_action()
+
+    def emergency_stop(self):
+        self.coordinator.stop_all()
+        self._revoke_screen()
+        super().emergency_stop()
+
+    def _on_user_event(self,lease,event):
+        from .live_guidance import LiveUserEvent
+        if type(event) is LiveUserEvent and self.coordinator.current(lease) and event.kind=="onset":
+            self.voice_revision+=1
+        disarmed,review=self.coordinator.on_input_event(lease,event)
+        if disarmed:
+            self._invalidate_action()
+        if review:
+            self.media_events.put((lease,"heard",review))
+
+    def use_heard(self):
+        if not self.heard or not self.media_lease:
+            return False
+        try:
+            value=self.coordinator.reviewed_text(self.media_lease,self.heard.revision)
+        except Rejected:
+            return False
+        self.heard=None
+        self.bar.set_heard_review(None)
+        self.bar.set_input(value)
+        # This click is an explicit user request to review the exact heard
+        # objective. Normal task scope dialog remains mandatory; no automatic
+        # dispatch merely from receiving a transcript.
+        return self.submit(value)
+
+    def _frame_source(self,lease):
+        if not self.coordinator.current(lease) or self.screen_revoked:
+            return None
+        with self.screen_lock:
+            target=self.media_target
+            epoch=self.screen_epoch
+        if target is None or target is not self.target:
+            self._revoke_screen()
+            return None
+        from . import win32 as native
+        if native.GetForegroundWindow()!=target.identity.hwnd:
+            if self.media_task and self.media_cache is None:
+                # Explicit renewed task is waiting for its first foreground
+                # observation. No frame exists to send.
+                return None
+            # Losing foreground ends this exact screen scope. The microphone
+            # lane stays open; another task requires renewed screen consent.
+            self._revoke_screen()
+            return None
+        try:
+            if self.media_task:
+                frame=self.media_cache
+                if not frame or frame.revision==self.media_revision or time.monotonic()-frame.captured_at>1.5:
+                    return None
+                _validate_frame(frame,target.identity,time.monotonic())
+                if frame.saved_path:
+                    self._revoke_screen()
+                    return None
+            else:
+                if not self.vision or not self.vision.active:
+                    self._revoke_screen()
+                    return None
+                frame=self.vision.next_frame()
+                if frame is None:
+                    return None
+                self.vision.check_delivery(frame)
+                self.media_events.put((lease,"frame",frame))
+            if (self.screen_revoked or not self.coordinator.current(lease)
+                    or self.media_target is not self.target
+                    or native.GetForegroundWindow()!=target.identity.hwnd):
+                return None
+            return self._offer_screen(lease,target,frame,epoch)
+        except Rejected:
+            self._revoke_screen()
+            return None
+
+    def live(self):
+        if self._media_busy():
+            self.coordinator.cancel_media()
+            self._revoke_screen()
+            return False
+        if self.kind=="dictation" and self._busy():
+            return False
+        if not os.environ.get("GEMINI_API_KEY","").strip():
+            self._show_error("LIVE-KEY: No Gemini API key configured. Open Settings, enter your own key, then start Live. No microphone or network was opened.")
+            return False
+        available=(not self._busy() and self.target is not None and self.preview_frame is not None
+                   and self.preview_frame.identity==self.target.identity and not self.preview_frame.saved_path)
+        choice=self._choose_live_mode(available)
+        if choice is None:
+            return False
+        mode,seconds=choice
+        attached=mode=="screen"
+        if (mode not in {"audio","screen"} or type(seconds) is not int
+                or not 1<=seconds<=(120 if attached else 300) or attached and not available):
+            self._show_error("LIVE-SESSION: Invalid session duration or sharing mode.")
+            return False
+        # Separate explicit consent for input transcripts and any task sharing.
+        if not messagebox.askyesno("Consent to reviewed voice corrections?",
+            "Gemini input speech fragments may stop any active desktop task. They are held only in memory for you to review. "
+            "They never grant new task authority. If a screen is attached, later separately authorized tasks in that exact app "
+            "may share their verified current frames. Voice remains active if screen sharing pauses. Continue?",
+            parent=self._dialog_parent()):
+            return False
+        lease=self.coordinator.start("media")
+        self.media_lease=lease
+        self.media_target=self.target if attached else None
+        snapshot=self.preview_frame if attached else None
+        target=self.media_target
+        self._revoke_screen()
+        if attached:
+            self._renew_screen()
+        initial_epoch=self.screen_epoch
+        self.media_revision=None
+        self.media_terminal=None
+        self.vision=None
+        self.heard=None
+        meter=AudioMeter()
+        self.media_meter=meter
+        self.media_phase="connecting"
+        self.media_message="Starting Gemini Live."
+        def run():
+            try:
+                initial=None
+                if attached:
+                    from .vision_session import VisionSession
+                    self._foreground(target,lease.cancel)
+                    current=target.capture()
+                    if not _same_state(snapshot,current):
+                        raise Rejected("LIVE-SCREEN: Approved app changed. Review another capture.")
+                    self.vision=VisionSession(target,current,ttl_seconds=seconds)
+                    initial=self._offer_screen(lease,target,current,initial_epoch)
+                    if initial is None:
+                        raise Rejected("LIVE-SCREEN: Screen scope ended during capture.")
+                def status(msg):
+                    lower=msg.lower()
+                    phase=("idle" if any(x in lower for x in ("stopped","session ended","time limit reached","guidance reached"))
+                           else "listening" if any(x in lower for x in ("microphone active","guidance active","audio active","voice reply received","microphone pcm sent"))
+                           else "connecting")
+                    self.media_events.put((lease,phase,msg))
+                run_live(LIVE_MODEL,initial,lease.cancel,status,seconds=seconds,
+                         frame_source=(lambda:self._frame_source(lease)) if attached else None,
+                         meter=meter,user_event=lambda event:self._on_user_event(lease,event),
+                         allow_paused_frames=attached,
+                         screen_guard=(lambda png:self._screen_delivery(lease,png)) if attached else None)
+            except Exception as exc:
+                if not lease.cancel.is_set():
+                    detail=(f"LIVE-{exc.stage.upper()}/{exc.category.upper()}: {exc}" if isinstance(exc,LiveFailure)
+                            else str(exc) if isinstance(exc,Rejected)
+                            else "LIVE-INTERNAL: unexpected local Live failure.")
+                    self.media_events.put((lease,"error",detail))
+            finally:
+                self._revoke_screen()
+                meter.close()
+                self.coordinator.finish(lease)
+        self.media_worker=threading.Thread(target=run,name="aero-independent-live",daemon=True)
+        self.media_worker.start()
+        self._compose()
+        return True
+
+    def _compose(self):
+        busy=self._media_busy()
+        if not busy:
+            if self.kind!="dictation":
+                self.bar.set_media_activity(None,0.)
+            self.bar.set_interaction_allowed(None)
+            return
+        action=bool(self.worker and self.worker.is_alive())
+        canceled=self.media_lease.cancel.is_set()
+        phase,level=self.media_meter.reading() if self.media_meter else ("connecting",0.)
+        if canceled:
+            self.bar.set_status("Stopping Live; waiting for cleanup.","stopping")
+        elif action:
+            action_phase=self.phase if self.phase in {"capturing","acting","thinking","connecting","stopping"} else "acting"
+            self.bar.set_status(self.status.get(),action_phase)
+        else:
+            media_phase=self.media_phase if self.media_phase in {"listening","speaking","connecting"} else "stopping"
+            self.bar.set_status(self.media_message,media_phase)
+        self.bar.set_privacy("Live cleanup • no new input" if canceled else
+                             "Mic + app → Gemini" if not self.screen_revoked else
+                             "Mic → Gemini • screen paused" if self.media_target else "Mic only → Gemini")
+        actual_phase=phase if not canceled and phase in {"listening","speaking"} else None
+        self.bar.set_media_activity(actual_phase,level if actual_phase else None)
+        ready=not self._busy() and not canceled
+        self.bar.set_interaction_allowed({"submit":ready,"capture":ready,"select":ready,
+                                          "mic":True,"live":True,"guide":ready})
+
+    def poll(self):
+        if self.correction:
+            self.correction=False
+            self.preview_frame=None
+            self.pending_guide=None
+            self.bar.set_preview(None)
+            self.bar.set_guide_available(False)
+            self._display("paused","User input stopped the desktop task. Review a fresh preview and authorize a new task.")
+        while True:
+            try:
+                lease,kind,value=self.media_events.get_nowait()
+            except queue.Empty:
+                break
+            if lease is not self.media_lease or lease.cancel.is_set() or self.stop_requested:
+                continue
+            if kind=="heard":
+                self.heard=value
+                self.bar.set_heard_review(value.text)
+            elif kind=="frame":
+                if not self.screen_revoked:
+                    self.bar.set_preview(value.png)
+            else:
+                if kind=="idle" and value=="Live guidance stopped." and self.media_terminal:
+                    kind,value=self.media_terminal
+                if kind in {"idle","error"}:
+                    self.media_terminal=(kind,value)
+                    self._remember(value)
+                    if kind=="error":
+                        self.bar.show_activity()
+                self.media_phase,self.media_message=kind,value
+        if self.media_worker and not self._media_busy():
+            self.media_worker=None
+            self.heard=None
+            self.bar.set_heard_review(None)
+            if self.media_terminal and not self._busy() and not self.stop_requested:
+                self._display(*self.media_terminal,"No screen / mic shared")
+            self.media_terminal=None
+        super().poll()
+        if not self.closing:
+            self._compose()

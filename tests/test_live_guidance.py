@@ -115,12 +115,13 @@ class Transport:
 
 
 class LiveGuidanceTests(unittest.TestCase):
-    def invoke(self, transport, sd, stop, emit, seconds=1, frame_source=None, frame=FRAME):
+    def invoke(self, transport, sd, stop, emit, seconds=1, frame_source=None, frame=FRAME, user_event=None, allow_paused_frames=False, screen_guard=None):
         with patch.dict("os.environ", {"GEMINI_API_KEY": KEY}, clear=True), \
                 patch.object(live, "_audio_module", return_value=sd), \
                 patch.object(live, "_connect", return_value=transport) as connect:
             live.run_live(live.MODEL, frame, stop, emit.append, seconds=seconds,
-                          frame_source=frame_source)
+                          frame_source=frame_source, user_event=user_event,
+                          allow_paused_frames=allow_paused_frames, screen_guard=screen_guard)
         connect.assert_called_once_with(KEY)
 
     def test_success_uses_one_approved_png_real_pcm_protocol_and_closes(self):
@@ -163,6 +164,89 @@ class LiveGuidanceTests(unittest.TestCase):
                 self.assertEqual(events.count("Gemini voice reply received."), 1)
                 self.assertTrue(any("No screen shared." in e for e in events))
                 self.assertTrue(all(s.started and s.aborted and s.closed for s in sd.streams))
+
+    def test_only_input_transcription_is_untrusted_review_event(self):
+        stop, sd, events, user = threading.Event(), FakeSD(), [], []
+        class InputEvents(Transport):
+            async def recv(self):
+                if not self.ack_sent:
+                    return await super().recv()
+                while not any("audio" in m.get("realtimeInput", {}) for m in self.sent):
+                    await asyncio.sleep(.005)
+                if not getattr(self, "input_sent", False):
+                    self.input_sent = True
+                    return json.dumps({"serverContent": {
+                        "inputTranscription": {"text": "Stop please"},
+                        "outputTranscription": {"text": "delete output text"},
+                        "modelTurn": {"parts": [{"text": "untrusted model text"}]}}})
+                return await super().recv()
+        transport = InputEvents(stop, sd)
+        self.invoke(transport, sd, stop, events, frame=None, user_event=user.append)
+        self.assertEqual(transport.sent[0]["setup"]["inputAudioTranscription"], {})
+        self.assertNotIn("outputAudioTranscription", transport.sent[0]["setup"])
+        self.assertEqual(user, [live.LiveUserEvent("onset"),
+                                live.LiveUserEvent("transcript_partial", "Stop please")])
+        self.assertNotIn("Stop please", repr(events))
+        self.assertEqual(transport.played, PLAY)
+
+    def test_transcription_is_opt_in_and_cannot_use_unconfirmed_finality(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = Transport(stop, sd)
+        self.invoke(transport, sd, stop, events, frame=None)
+        self.assertNotIn("inputAudioTranscription", transport.sent[0]["setup"])
+        user = []
+        progress = live._Progress(sent_pcm=True)
+        content = {"inputTranscription": {"text": "one", "finished": True}}
+        live._input_event(content, threading.Event(), progress, user.append)
+        self.assertEqual(user, [live.LiveUserEvent("onset"),
+                                live.LiveUserEvent("transcript_partial", "one")])
+
+    def test_review_rejects_non_input_stale_and_oversized_fragments(self):
+        user, stop = [], threading.Event()
+        progress = live._Progress()
+        valid = {"inputTranscription": {"text": "hello"}}
+        live._input_event(valid, stop, progress, user.append)
+        self.assertEqual(user, [])
+        progress.sent_pcm = True
+        for content in (
+            {"outputTranscription": {"text": "do it"}},
+            {"interrupted": True}, {"voiceActivity": {"type": "ACTIVITY_START"}},
+            {"inputTranscription": {"text": None}},
+            {"inputTranscription": {"text": " "}},
+        ):
+            live._input_event(content, stop, progress, user.append)
+        self.assertEqual(user, [])
+        for text in ("x" * (live.MAX_TRANSCRIPT_CHARS + 1), "bad\x00text"):
+            live._input_event({"inputTranscription": {"text": text}}, stop, progress, user.append)
+        self.assertEqual(user, [live.LiveUserEvent("onset")] * 2)
+        stop.set()
+        live._input_event(valid, stop, progress, user.append)
+        self.assertEqual(len(user), 2)
+
+    def test_input_revoke_may_stop_before_publishing_transcript(self):
+        user, stop = [], threading.Event()
+        def callback(event):
+            user.append(event)
+            stop.set()
+        live._input_event({"inputTranscription": {"text": "cancel"}},
+                          stop, live._Progress(sent_pcm=True), callback)
+        self.assertEqual(user, [live.LiveUserEvent("onset")])
+
+    def test_input_event_bound_and_callback_failure_stop_sanitized(self):
+        stop, user = threading.Event(), []
+        progress = live._Progress(sent_pcm=True, transcript_events=live.MAX_TRANSCRIPT_EVENTS)
+        with self.assertRaises(live.LiveFailure) as raised:
+            live._input_event({"inputTranscription": {"text": KEY}}, stop, progress, user.append)
+        self.assertEqual(raised.exception.category, "transcript_limit")
+        self.assertNotIn(KEY, str(raised.exception))
+        self.assertEqual(user, [live.LiveUserEvent("onset")])
+        def rejected(_):
+            raise Rejected(KEY)
+        with self.assertRaises(live.LiveFailure) as raised:
+            live._input_event({"inputTranscription": {"text": KEY}}, stop,
+                              live._Progress(sent_pcm=True), rejected)
+        self.assertEqual(raised.exception.category, "user_event_sink")
+        self.assertNotIn(KEY, str(raised.exception))
 
     def test_audio_only_refuses_capture_source_before_connect(self):
         with patch.dict("os.environ", {"GEMINI_API_KEY": KEY}, clear=True), \
@@ -432,6 +516,105 @@ class ContinuousScreenTests(unittest.TestCase):
         for first, second in zip(transport.timestamps, transport.timestamps[1:]):
             self.assertGreaterEqual(second - first, 1.0)
         self.assertTrue(transport.exited and all(s.closed for s in sd.streams))
+
+    def test_explicit_pause_sends_no_stale_frames_and_keeps_audio_active(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = StreamingTransport(stop, sd, limit=2)
+        updated = png("green")
+        source = Mock(side_effect=[None, None, updated])
+        with patch.object(live, "FRAME_INTERVAL", .05):
+            self.invoke(transport, sd, stop, events, seconds=2, frame_source=source,
+                        allow_paused_frames=True)
+        self.assertEqual(source.call_count, 3)
+        self.assertEqual(transport.frames, [FRAME, updated])
+        self.assertTrue(any("audio" in m.get("realtimeInput", {}) for m in transport.sent))
+        self.assertTrue(all(s.closed and s.aborted for s in sd.streams))
+
+    def test_initial_revoked_before_send_does_not_interrupt_voice(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = Transport(stop, sd)
+        guard = Mock(return_value=False)
+        self.invoke(transport, sd, stop, events, screen_guard=guard)
+        guard.assert_called_once_with(FRAME)
+        self.assertFalse(any("video" in m.get("realtimeInput", {}) for m in transport.sent))
+        self.assertEqual(transport.played, PLAY)
+        self.assertTrue(any("screen paused, no image sent" in e for e in events))
+        self.assertFalse(any("one approved app image sent" in e for e in events))
+
+    def test_dynamic_frame_revoked_after_capture_skips_at_actual_send(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = StreamingTransport(stop, sd, limit=2)
+        revoked, approved = png("green"), png("blue")
+        current = {"allowed": True}
+        source_calls = []
+        def source():
+            source_calls.append(True)
+            current["allowed"] = len(source_calls) > 1
+            return revoked if len(source_calls) == 1 else approved
+        checked = []
+        def guard(frame):
+            checked.append(frame)
+            return current["allowed"]
+        with patch.object(live, "FRAME_INTERVAL", .02):
+            self.invoke(transport, sd, stop, events, seconds=2, frame_source=source,
+                        allow_paused_frames=True, screen_guard=guard)
+        self.assertEqual(checked, [FRAME, revoked, approved])
+        self.assertEqual(transport.frames, [FRAME, approved])
+        self.assertTrue(any("audio" in m.get("realtimeInput", {}) for m in transport.sent))
+
+    def test_paused_timeout_holds_slot_drops_late_result_keeps_audio(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = StreamingTransport(stop, sd, limit=2)
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        approved = png("blue")
+        def source():
+            calls.append(True)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(2)
+                return png("green")
+            return approved
+        timer = threading.Timer(.18, release.set)
+        timer.start()
+        try:
+            with patch.object(live, "FRAME_INTERVAL", .02), patch.object(live, "FRAME_CALLBACK_TIMEOUT", .03):
+                self.invoke(transport, sd, stop, events, seconds=2, frame_source=source,
+                            allow_paused_frames=True)
+        finally:
+            release.set()
+            timer.cancel()
+            self.wait_for_worker_exit()
+        self.assertTrue(entered.is_set())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(transport.frames, [FRAME, approved])
+        self.assertTrue(any("audio" in m.get("realtimeInput", {}) for m in transport.sent))
+
+    def test_guard_exception_fails_closed_and_is_sanitized(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = Transport(stop, sd)
+        def guard(_):
+            raise Rejected(KEY)
+        with self.assertRaises(live.LiveFailure) as exc:
+            self.invoke(transport, sd, stop, events, screen_guard=guard)
+        self.assertNotIn(KEY, str(exc.exception))
+        self.assertFalse(any("video" in m.get("realtimeInput", {}) for m in transport.sent))
+        self.assertTrue(all(s.closed and s.aborted for s in sd.streams))
+
+    def test_none_without_pause_opt_in_still_fails_closed(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = StreamingTransport(stop, sd)
+        with patch.object(live, "FRAME_INTERVAL", .01), self.assertRaises(Rejected):
+            self.invoke(transport, sd, stop, events, seconds=2, frame_source=lambda: None)
+        self.assertEqual(transport.frames, [FRAME])
+
+    def test_pause_cannot_enable_audio_only_screen(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = StreamingTransport(stop, sd)
+        with patch.object(live, "_connect") as connect, self.assertRaises(Rejected):
+            live.run_live(live.MODEL, None, stop, events.append,
+                          frame_source=lambda: None, allow_paused_frames=True)
+        connect.assert_not_called()
 
     def test_static_opt_out_never_starts_frame_worker(self):
         stop, sd, events = threading.Event(), FakeSD(), []

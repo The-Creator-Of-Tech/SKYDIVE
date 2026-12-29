@@ -96,27 +96,36 @@ class _BarState:
         self.status = "Select a target to start."
         self.privacy = "App-only · consent required"
         self._levels = deque(maxlen=14)
+        self.media_phase=None
 
     def status_update(self, text, phase):
         if phase not in PHASES:
             raise ValueError("Unknown floating bar phase.")
         if phase != self.phase:
             self.started = self.clock()
-            self._levels.clear()
+            if self.media_phase is None:
+                self._levels.clear()
         self.phase = phase
         self.status = _single_line(text, 240)
+
+    def set_media_phase(self,phase):
+        if phase is not None and phase not in VOICE_PHASES:
+            raise ValueError("Unknown voice activity phase.")
+        if phase!=self.media_phase:
+            self._levels.clear()
+        self.media_phase=phase
 
     def add_level(self, level):
         if level is None:
             self._levels.clear()
             return
-        if (self.phase not in VOICE_PHASES or type(level) not in (int, float)
+        if ((self.media_phase or self.phase) not in VOICE_PHASES or type(level) not in (int, float)
                 or not math.isfinite(level) or not 0.0 <= level <= 1.0):
             return
         self._levels.append((self.clock(), float(level)))
 
     def levels(self):
-        if self.phase not in VOICE_PHASES:
+        if (self.media_phase or self.phase) not in VOICE_PHASES:
             return ()
         cutoff = self.clock() - METER_FRESH_SECONDS
         return tuple(level for timestamp, level in self._levels if timestamp >= cutoff)
@@ -133,19 +142,21 @@ class FloatingBar:
 
     def __init__(self, root, on_submit, on_mic, on_stop, on_settings, on_restore,
                  on_capture, on_live, *, on_approve=None, on_reject=None,
-                 on_select=None, on_guide=None):
+                 on_select=None, on_guide=None, on_use_heard=None):
         self.root = root
         self._callbacks = {
             "submit": on_submit, "mic": on_mic, "stop": on_stop,
             "settings": on_settings, "restore": on_restore, "capture": on_capture,
             "live": on_live, "approve": on_approve, "reject": on_reject,
-            "select": on_select, "guide": on_guide,
+            "select": on_select, "guide": on_guide, "heard": on_use_heard,
         }
         self._state = _BarState()
         self._history = ()
         self._exact_proposal = None
         self._proposal_present = False
         self._guide_available = False
+        self._interaction_override=None
+        self._heard_available=False
         self._preview = None
         self._closed = False
         self._hide_pending = False
@@ -291,6 +302,11 @@ class FloatingBar:
         self.review_tab = self._button(nav, "Preview & review",
                                        command=lambda: self._set_tab("review"))
         self.review_tab.pack(side="left")
+        self.heard_button=self._button(nav,"Review heard task",key="heard")
+        self.heard_button.pack(side="right")
+        self.heard_button.configure(state="disabled")
+        self.heard_label=tk.Label(self.panel,text="",bg=SHELL,fg=AMBER,anchor="w",wraplength=600,font=("Segoe UI",9))
+        self.heard_label.pack(fill="x",pady=(0,4))
         self.history_pane = tk.Frame(self.panel, bg=FIELD)
         self.review_pane = tk.Frame(self.panel, bg=SHELL)
         history_scroll = tk.Scrollbar(self.history_pane)
@@ -364,7 +380,7 @@ class FloatingBar:
         if action == "reject" and not self._proposal_present:
             return False
         if action == "guide":
-            if not self._guide_available or self._state.phase in BUSY_PHASES:
+            if not self._guide_available or not self._control_allowed("guide"):
                 return False
             self.set_guide_available(False)
         try:
@@ -386,7 +402,7 @@ class FloatingBar:
         if len(value) > 1000:
             self.set_status("Request must be 1–1000 characters.", "error")
             return
-        if self._state.phase in BUSY_PHASES:
+        if not self._control_allowed("submit"):
             self._render_state()
             return
         if self._invoke("submit", value) is not False:
@@ -462,6 +478,29 @@ class FloatingBar:
             self.collapse()
         else:
             self.expand()
+
+    def set_heard_review(self,text):
+        """Only actual provider-input fragments, never a submitted command."""
+        self._heard_available=isinstance(text,str) and bool(text.strip())
+        self.heard_label.configure(text=("Heard (review, not sent): "+_single_line(text,220)) if self._heard_available else "")
+        self.heard_button.configure(state="normal" if self._heard_available and self._callbacks.get("heard") else "disabled")
+        if self._heard_available and not self._expanded:
+            self.show_activity()
+
+    def set_interaction_allowed(self,allowed=None):
+        self._interaction_override=None if allowed is None else dict(allowed)
+        self._render_state()
+
+    def _control_allowed(self,key):
+        if self._callbacks.get(key) is None:
+            return False
+        if self._interaction_override is not None and key in self._interaction_override:
+            return bool(self._interaction_override[key])
+        return self._state.phase not in BUSY_PHASES
+
+    def set_media_activity(self,phase,level):
+        self._state.set_media_phase(phase)
+        self.set_audio_level(level)
 
     def show_activity(self):
         """Reveal full sanitized activity/diagnostics without changing consent."""
@@ -567,27 +606,27 @@ class FloatingBar:
         # Labels remain visible regardless of whether Details is collapsed.
         self.status_label.configure(text=self._state.status)
         self.privacy_label.configure(text=self._state.privacy,
-                                     fg=AMBER if self._state.phase in VOICE_PHASES
+                                     fg=AMBER if self._state.media_phase in VOICE_PHASES or self._state.phase in VOICE_PHASES
                                      or self._state.phase in {"connecting", "capturing",
                                                               "stopping"} else MUTED)
         busy = self._state.phase in BUSY_PHASES
         for key in ("submit", "capture", "mic", "live", "select"):
-            self._buttons[key].configure(state="disabled" if busy or
-                                         self._callbacks.get(key) is None else "normal")
+            self._buttons[key].configure(state="normal" if self._control_allowed(key) else "disabled")
         # Review buttons preserve exact-proposal validity and are never
         # enabled merely because an animation or model returned.
         self.approve_button.configure(state="normal" if not busy and
                                       self._exact_proposal is not None and
                                       self._callbacks["approve"] else "disabled")
-        self.guide_button.configure(state="normal" if not busy and
-                                    self._guide_available and self._callbacks["guide"]
+        self.guide_button.configure(state="normal" if self._control_allowed("guide") and
+                                    self._guide_available
                                     else "disabled")
         self._render_meter()
 
     def _render_meter(self):
         self.indicator.delete("all")
         phase = self._state.phase
-        color = PHASES[phase][1]
+        voice_phase=self._state.media_phase or phase
+        color = PHASES[voice_phase][1]
         levels = self._state.levels()
         if levels:
             # Draw actual recent RMS measurements only. No clock-driven audio
@@ -597,7 +636,7 @@ class FloatingBar:
                 half = max(0.5, level * 9)
                 self.indicator.create_line(x, 11-half, x, 11+half,
                                            fill=color, width=2, capstyle="round")
-        elif phase in VOICE_PHASES:
+        elif voice_phase in VOICE_PHASES:
             # Static privacy indicator when no real meter samples arrive.
             self.indicator.create_oval(12, 7, 20, 15, fill=color, outline="")
         elif phase in BUSY_PHASES:

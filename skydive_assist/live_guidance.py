@@ -34,6 +34,8 @@ FRAME_CALLBACK_TIMEOUT = 0.5
 # process-wide slot until its worker actually exits; never release on timeout.
 _FRAME_SLOT = threading.Lock()
 MAX_MESSAGE_BYTES = 1_048_576
+MAX_TRANSCRIPT_CHARS = 1024
+MAX_TRANSCRIPT_EVENTS = 512
 # Gemini output can arrive faster than real-time playback. Bound the queue
 # while allowing an ordinary short spoken answer to finish.
 MAX_PLAYBACK_BYTES = 24_000 * 2 * 15
@@ -69,12 +71,24 @@ class LiveFailure(Rejected):
         super().__init__(message)
 
 
+@dataclass(frozen=True)
+class LiveUserEvent:
+    """Untrusted provider input; no speaker authentication or task authority.
+
+    'onset' means conservative revoke signal, NOT measured speech onset.
+    'transcript_partial' is review-only; no undocumented finality is inferred.
+    """
+    kind: str
+    text: str = ""
+
+
 @dataclass
 class _Progress:
     setup: bool = False
     audio_ready: bool = False
     sent_pcm: bool = False
     reply_received: bool = False
+    transcript_events: int = 0
 
 
 def _failure(category, stage, message):
@@ -377,7 +391,28 @@ async def _send(ws, payload, stop):
     return False
 
 
-async def _capture_frame(frame_source, stop):
+async def _send_video(ws, frame, stop, screen_guard=None):
+    # Do the expensive serialization before the last scope check. There is
+    # no await between the check and submission to the socket. A transfer
+    # already in flight cannot be recalled; never promise otherwise.
+    if stop.is_set():
+        return False
+    encoded = json.dumps({"realtimeInput": {"video": _blob(frame, "image/png")}},
+                         separators=(",", ":"))
+    if screen_guard is not None:
+        try:
+            allowed = screen_guard(frame)
+        except Exception:
+            raise _failure("screen_scope", "stream", "Live screen authorization could not be verified. Session stopped.") from None
+        if allowed is not True:
+            return False
+    if stop.is_set():
+        return False
+    await ws.send(encoded)
+    return True
+
+
+async def _capture_frame(frame_source, stop, allow_paused_frames=False):
     """Run one caller-owned capture outside asyncio; abandon late results.
 
     No executor is used, because asyncio.run() waits on its executor at shutdown.
@@ -397,7 +432,8 @@ async def _capture_frame(frame_source, stop):
             try:
                 frame = frame_source()
                 # Validate off the event loop as well; do not trust arbitrary bytes.
-                _validate_png(frame)
+                if frame is not None or not allow_paused_frames:
+                    _validate_png(frame)
                 outcome = (True, frame)
             except Exception:
                 # No raw exception text may escape the capture boundary.
@@ -414,6 +450,8 @@ async def _capture_frame(frame_source, stop):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + FRAME_CALLBACK_TIMEOUT
     if not _FRAME_SLOT.acquire(blocking=False):
+        if allow_paused_frames:
+            return None
         raise Rejected("A previous live screen capture is still running. Session stopped.")
     try:
         threading.Thread(target=capture, name="aero-live-frame", daemon=True).start()
@@ -433,14 +471,14 @@ async def _capture_frame(frame_source, stop):
             if not ok:
                 raise Rejected("Live screen source became invalid, changed identity, or failed. Session stopped.")
             return frame
-        if stop.is_set():
+        if stop.is_set() or allow_paused_frames:
             return None
         raise Rejected("Live screen source did not respond in time. Session stopped.")
     finally:
         abandoned.set()
 
 
-async def _frames(ws, frame_source, stop):
+async def _frames(ws, frame_source, stop, allow_paused_frames=False, screen_guard=None):
     """Send only fresh results, never overlap captures or exceed one frame/s."""
     while not stop.is_set():
         # Windows asyncio timers may wake one scheduler tick early. Enforce
@@ -454,10 +492,16 @@ async def _frames(ws, frame_source, stop):
             await asyncio.sleep(max(0.002, remaining))
         if stop.is_set():
             break
-        frame = await _capture_frame(frame_source, stop)
-        if frame is None or stop.is_set():
+        frame = await _capture_frame(frame_source, stop, allow_paused_frames)
+        if stop.is_set():
             break
-        await _send(ws, {"realtimeInput": {"video": _blob(frame, "image/png")}}, stop)
+        if frame is None:
+            # Explicitly paused cache: no video, no stale resend. Audio stays
+            # independent; the caller must reject scope/identity changes.
+            if allow_paused_frames:
+                continue
+            break
+        await _send_video(ws, frame, stop, screen_guard)
 
 
 async def _microphone(ws, audio, stop, progress, emit):
@@ -483,7 +527,50 @@ async def _microphone(ws, audio, stop, progress, emit):
         await asyncio.sleep(0)
 
 
-async def _speaker(ws, audio, stop, emit, progress):
+def _input_event(content, stop, progress, user_event):
+    """Use only documented inputTranscription, never model/output text.
+
+    A provider transcript after mic PCM has been sent is a conservative
+    interruption signal. It may be delayed, include ambient audio or
+    speaker echo: it cannot identify the person or authorize a new task.
+    """
+    if user_event is None or stop.is_set() or not progress.sent_pcm:
+        return
+    item = content.get("inputTranscription")
+    if item is None:
+        return
+    if not isinstance(item, dict) or type(item.get("text")) is not str:
+        return
+    text = item["text"].strip()
+    if not text:
+        return
+    try:
+        # Revocation is independent of content validity and intent. Each
+        # subsequent input signal also revokes any action newly queued while
+        # the conversation remains unresolved. Callback must be nonblocking.
+        user_event(LiveUserEvent("onset"))
+        if stop.is_set():
+            return
+        progress.transcript_events += 1
+        if progress.transcript_events > MAX_TRANSCRIPT_EVENTS:
+            raise _failure("transcript_limit", "stream",
+                           "Live input events exceeded the session review limit. Session stopped.")
+        if len(text) > MAX_TRANSCRIPT_CHARS or not text.isprintable():
+            return  # revoke only; never pass malformed/control text for review
+        user_event(LiveUserEvent("transcript_partial", text))
+    except LiveFailure as exc:
+        # Only our local event bound is a trusted categorized diagnostic.
+        if exc.category == "transcript_limit":
+            raise _failure("transcript_limit", "stream",
+                           "Live input events exceeded the session review limit. Session stopped.") from None
+        raise _failure("user_event_sink", "local",
+                       "Live input review failed. Session stopped.") from None
+    except Exception:
+        raise _failure("user_event_sink", "local",
+                       "Live input review failed. Session stopped.") from None
+
+
+async def _speaker(ws, audio, stop, emit, progress, user_event=None):
     while not stop.is_set():
         obj = _message(await ws.recv())
         if stop.is_set():
@@ -499,6 +586,9 @@ async def _speaker(ws, audio, stop, emit, progress):
             continue  # e.g. usageMetadata, voiceActivity
         if not isinstance(content, dict):
             raise Rejected("Live guidance received invalid response.")
+        _input_event(content, stop, progress, user_event)
+        if stop.is_set():
+            break
         if content.get("interrupted"):
             audio.clear_playback()
             continue
@@ -531,7 +621,7 @@ async def _speaker(ws, audio, stop, emit, progress):
                     _emit(emit, "Gemini voice reply received.")
 
 
-async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progress):
+async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event=None, allow_paused_frames=False, screen_guard=None):
     if stop.is_set():
         return
     stage = "connect"
@@ -548,6 +638,8 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                     AUDIO_SYSTEM if frame is None else
                     STREAM_SYSTEM if frame_source is not None else STATIC_SYSTEM}]},
             }
+            if user_event is not None:
+                setup["inputAudioTranscription"] = {}
             if frame is not None:
                 # Relevant only to approved screen input. Audio-only uses
                 # the provider's documented default activity detection.
@@ -573,12 +665,15 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                     return
                 progress.audio_ready = True
                 stage = "stream"
+                image_sent = False
                 if frame is not None:
-                    await _send(ws, {"realtimeInput": {"video": _blob(frame, "image/png")}}, stop)
+                    image_sent = await _send_video(ws, frame, stop, screen_guard)
                 if stop.is_set():
                     return
                 if frame is None:
                     _emit(emit, "Live guidance active: microphone opened for audio-only Gemini. No screen shared.")
+                elif not image_sent:
+                    _emit(emit, "Live guidance active: microphone opened; screen paused, no image sent.")
                 elif frame_source is not None:
                     _emit(emit, "Live guidance active: microphone opened; approved app screen attached.")
                 else:
@@ -586,9 +681,9 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                 if stop.is_set():
                     return
                 workers = [asyncio.create_task(_microphone(ws, audio, stop, progress, emit)),
-                           asyncio.create_task(_speaker(ws, audio, stop, emit, progress))]
+                           asyncio.create_task(_speaker(ws, audio, stop, emit, progress, user_event))]
                 if frame_source is not None:
-                    workers.append(asyncio.create_task(_frames(ws, frame_source, stop)))
+                    workers.append(asyncio.create_task(_frames(ws, frame_source, stop, allow_paused_frames, screen_guard)))
                 done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
                 for worker in done:
                     worker.result()
@@ -612,9 +707,9 @@ async def _stopper(stop, seconds):
         await asyncio.sleep(0.02)
 
 
-async def _run(model, frame, key, stop, emit, seconds, sd, frame_source, meter=None):
+async def _run(model, frame, key, stop, emit, seconds, sd, frame_source, meter=None, user_event=None, allow_paused_frames=False, screen_guard=None):
     progress = _Progress()
-    session = asyncio.create_task(_session(model, frame, key, stop, emit, sd, frame_source, meter, progress))
+    session = asyncio.create_task(_session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event, allow_paused_frames, screen_guard))
     watcher = asyncio.create_task(_stopper(stop, seconds))
     try:
         done, _ = await asyncio.wait((session, watcher),
@@ -643,19 +738,35 @@ def capture_callback_pending():
 
 def run_live(model: str, frame: bytes | None, stop: threading.Event,
              emit: Callable[[str], None], seconds: int = DEFAULT_SECONDS,
-             frame_source: Callable[[], bytes] | None = None, meter=None) -> None:
+             frame_source: Callable[[], bytes | None] | None = None, meter=None,
+             user_event: Callable[[LiveUserEvent], None] | None = None,
+             allow_paused_frames: bool = False,
+             screen_guard: Callable[[bytes], bool] | None = None) -> None:
     """Run on a worker thread, after explicit one-session remote/media consent.
+
+    Optional user_event additionally requires explicit transcription consent.
+    The callback must be nonblocking and immediately invalidate any pending
+    native task on onset. Transcript fragments are untrusted, review-only,
+    may be delayed or echo playback, and must never directly initiate actions.
+    No finality or speaker attribution is inferred. No text is persisted here.
 
     frame=None means genuine audio-only: no screen data can be transmitted.
     Audio-only sessions are bounded to 300 s; image-attached sessions 120 s.
     A non-None frame_source additionally requires continuous-image consent
-    and one explicitly approved initial PNG.
+    and one explicitly approved initial PNG. With allow_paused_frames=True,
+    the callback may return None for no fresh authorized frame; nothing
+    is transmitted and voice continues. Invalid images and callback errors
+    still fail closed. A scope/identity change must never supply new pixels.
+    Optional screen_guard must be fast, nonblocking and check exact current
+    consent/frame identity/expiry immediately before socket submission. False
+    skips that frame. An already in-flight transmission cannot be recalled.
     It must return a quick PNG snapshot from the same approved app identity
     and raise on any capture/identity failure. No overlap or auto-resume.
     A timed-out callback result is dropped; new dynamic sessions fail until
     its outstanding worker exits. Python cannot forcibly stop a blocked
     native capture, so callers must ensure it
-    is short and side-effect free. Duration includes connect/setup. Stop
+    is short and side-effect free. Paused mode instead skips while the
+    single outstanding callback is busy. Duration includes connect/setup. Stop
     cancels queued playback and network work. A driver that blocks during
     stream opening may delay worker exit; an in-flight message cannot be
     recalled. Free-tier provider policies apply; no local recordings or logs.
@@ -663,6 +774,12 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
     if stop.is_set():
         _emit(emit, "Live guidance stopped.")
         return
+    if user_event is not None and not callable(user_event):
+        raise _failure("user_event_sink", "local", "A valid input review callback is required.")
+    if screen_guard is not None and (frame is None or not callable(screen_guard)):
+        raise _failure("screen_scope", "local", "Screen authorization guard requires an approved image.")
+    if type(allow_paused_frames) is not bool or (allow_paused_frames and (frame is None or not callable(frame_source))):
+        raise _failure("screen_scope", "local", "Paused screen updates require an approved app image and source.")
     cap = MAX_AUDIO_SECONDS if frame is None else MAX_SCREEN_SECONDS
     if type(seconds) is not int or not 1 <= seconds <= cap:
         raise _failure("duration", "local", f"Live guidance duration must be 1–{cap} seconds for this mode.")
@@ -674,7 +791,7 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
         # Fast preflight prevents an unnecessary provider connection while a
         # previous capture is blocked. _capture_frame additionally acquires
         # the slot atomically to close a race between concurrent sessions.
-        if _FRAME_SLOT.locked():
+        if _FRAME_SLOT.locked() and not allow_paused_frames:
             raise Rejected("A previous live screen capture is still running. Session stopped.")
     if frame is not None:
         _validate_png(frame)
@@ -695,7 +812,7 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
                        "Live audio support is unavailable. Reinstall Aero and check Windows audio support.") from None
     _emit(emit, "Connecting to Gemini Live. Stop cancels this session.")
     try:
-        asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source, meter))
+        asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source, meter, user_event, allow_paused_frames, screen_guard))
     except Rejected:
         raise
     except Exception:
