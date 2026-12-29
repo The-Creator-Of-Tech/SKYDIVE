@@ -1,0 +1,60 @@
+# Aero Workbench — independent desktop-assistant candidate
+
+A Windows-first, local-first exploration of publicly documented computer-assistance workflows. This is **original, unaffiliated software**, not OpenAI Skydive, a fork, a copy of its model, or an official OpenAI product. The repository name reflects the research subject.
+
+**Scope:** An actual native, app-owned practice workspace with an editable non-sensitive multiline scratch document (up to 8,000 characters) and counter. This deliberately does not control your general Windows desktop, web browser, arbitrary files, email, settings, payment flows or any other application. You can still use the scratch workspace manually. The native actions are delivered directly to verified Windows controls (button activation and note replacement), not global mouse/keyboard injection. Nothing is automatically executed by a model.
+
+## Quick start (Windows 11 / supported Windows 10)
+
+1. Install official [Python 3.12 for Windows](https://www.python.org/downloads/) with the Windows Python launcher. No administrator rights are needed for this project.
+2. Clone or download this repository and open PowerShell in its folder.
+3. Run:
+
+    .\install.ps1
+    .\start.ps1
+
+   The installer creates a local virtual environment, installs core dependencies and runs actual tests. If PowerShell policy prevents launching scripts, review the scripts and run the equivalent commands yourself rather than disabling policy:
+
+    py -3.12 -m venv .venv
+    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+    .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+    .\.venv\Scripts\python.exe -m skydive_assist
+
+4. Select workspace. A separate visible native Windows app opens.
+5. Capture preview. Only that app's client surface is captured. Inspect it.
+6. In offline mode type "click count", "click reset", or "type hello".
+7. Request a suggestion. The highlighted control and precise action are shown; nothing happens yet.
+8. Approve the action, then Capture preview again to inspect the result. Each approval is single-use, expires after 20 seconds, and is rejected if the workspace changed.
+9. Pause / take over lets you operate the workspace directly; Escape or Stop invalidates pending actions and disarms microphone capture. Re-select / resume and capture again to continue.
+10. Close the console to close its ephemeral workspace. To work with a real local document, click Open text (manual), choose a non-sensitive UTF-8 .txt file, and confirm replacement of the current note. After editing, click Save new text (manual) and choose a new .txt filename. These file operations are entirely user-initiated; the model cannot call them. Existing files will not be overwritten. The session pauses for file dialogs; resume and capture again afterwards. Without manual export, workspace content is discarded on close.
+
+## Actual AI inference (Google Gemini preferred, optional)
+
+Offline mode is deterministic and works without an account. It is not claimed to be AI or to support arbitrary natural-language requests.
+
+- **Google Gemini Developer API:** Obtain your own API key from official [Google AI Studio](https://aistudio.google.com/api-keys), configure GEMINI_API_KEY in your local environment, choose Provider = gemini, and use the suggested configurable model ID gemini-3.5-flash-lite (check model availability for your project). For eligible projects, certain models have a limited free tier; no unlimited or guaranteed-free claim is made. Check [Google pricing](https://ai.google.dev/gemini-api/docs/pricing) and [rate limits](https://ai.google.dev/gemini-api/docs/rate-limits). Google's free tier can use submitted content to improve its products. The app requires explicit consent for the single app-only screenshot and prompt before every official generateContent API request. No key is stored in this repository. This is snapshot inference with optional local speech transcription, not the Gemini Live API. Example ephemeral PowerShell setup (type the API key at the secure prompt, never paste it into a chat or code file):
+
+    $secret = Read-Host "Enter your Gemini API key" -AsSecureString
+    $env:GEMINI_API_KEY = [System.Net.NetworkCredential]::new("", $secret).Password
+    .\start.ps1
+    Remove-Item Env:\GEMINI_API_KEY
+
+- **Local Ollama:** Install Ollama separately from its official distribution, start its service on localhost and obtain a vision-capable model compatible with its documented chat endpoint. Choose Provider = ollama and enter the model's exact name. The exact app-only snapshot and request are sent to 127.0.0.1:11434. The application accepts only one JSON suggestion, validates it locally, and waits for approval. An unsupported model or connection failure is shown as an error. There is no fallback model or fabricated output.
+- **OpenAI public API:** Set your own OPENAI_API_KEY environment variable outside this app and choose an image-capable, JSON-output-capable model enabled for your API account. Choose Provider = openai. A confirmation describes the exact snapshot and text being sent to api.openai.com and possible API charges. Do not send sensitive or personal content; select the isolated practice workspace only. No key is saved by this project. A ChatGPT subscription does not imply API entitlement.
+- Model output is treated as untrusted, not authority. Only the three defined practice controls can be operated, after explicit human review and approval. Guidance-only results are display text and execute nothing.
+
+See [Gemini official API reference](https://ai.google.dev/api/generate-content), [image understanding](https://ai.google.dev/gemini-api/docs/image-understanding), [public OpenAI API documentation](https://platform.openai.com/docs/guides/images-vision) and [Ollama chat API documentation](https://docs.ollama.com/api/chat). Live provider quality, response time and particular model compatibility require the user's configured service; portable tests use injected test responses explicitly identified as test doubles. No live provider credential is embedded or required for offline mode.
+
+## Optional speech
+
+Run .\install.ps1 -Voice to add local speech dependencies. Obtain an appropriate language model from the official [Vosk models list](https://alphacephei.com/vosk/models), unpack it locally, and select its directory. Enable mic, press Record 5 sec, then inspect/edit the actual local transcript. Nothing is submitted until you click Suggest action. Mute or Stop cancels pending recording; no audio files are saved or sent. Requires an available microphone, a matching model and OS audio permissions. Live microphone/model performance is not verified by the cloud suite.
+
+## Tests and limitations
+
+    python -m unittest discover -s tests -v
+
+Portable unit tests exercise immutable action proposals, cancellation, replay prevention, stale captures, provider request shape, remote consent, and strict input handling, and real local UTF-8 file roundtrip with no overwrite. Windows-only integration tests launch the actual native fixture, capture real pixels, use native Windows messages on the selected controls, and read back real state. A separate console integration test exercises the installed application entry path through its UI methods. Windows tests are skipped on Linux; a skip is not a pass.
+
+The feature comparison and acceptance gates are in [docs/COMPARISON.md](docs/COMPARISON.md). The control boundary and threat model are in [docs/SECURITY.md](docs/SECURITY.md). This is a bounded engineering candidate. It is neither a full-purpose desktop automation platform nor a parity or production-readiness claim.
+
+To uninstall, close the app and delete the cloned project folder (including its .venv). Optional speech models/Ollama are separate installations; remove them separately only if you do not use them for other work.
