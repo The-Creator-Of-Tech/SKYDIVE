@@ -75,3 +75,8 @@ jobs:
         env:
           AERO_TEST_DESKTOP_NATIVE: "1"
         run: python -m unittest tests.test_desktop_guide -v
+      - name: Actual selected ordinary Paint read-only explorer
+        if: always()
+        env:
+          AERO_TEST_SEMANTIC_NATIVE: "1"
+        run: python -m unittest tests.test_semantic_window tests.test_semantic_guide -v

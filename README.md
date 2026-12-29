@@ -7,15 +7,15 @@ current parity and physical verification are incomplete.
 
 ## Download and install
 
-**Latest hash-verified diagnostic prerelease:** [v0.3.5-diagnostic](https://github.com/The-Creator-Of-Tech/SKYDIVE/releases/tag/v0.3.5-diagnostic).
+**Latest hash-verified diagnostic prerelease:** [v0.3.6-diagnostic](https://github.com/The-Creator-Of-Tech/SKYDIVE/releases/tag/v0.3.6-diagnostic).
 
 Download the Windows x64 installer from the Assets section. It bundles the
 Python runtime and voice/native dependencies; no manual Python setup is
 needed. It is a per-user diagnostic installer, not a signed-publisher or
 production-readiness claim. Close earlier Aero instances before installing.
 
-- [Actual hosted installed lifecycle run](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52546023921)
-- [Separate candidate checks — failed native/legacy gates; portable passed](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52546023891)
+- [Actual hosted installed lifecycle run](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52550247814)
+- [Separate candidate checks — failed native/legacy gates; portable passed](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52550247879)
 - [Detailed v0.3.5 actual diagnostic and known limits](docs/LOCAL-VERIFICATION-035.md)
 - [Independent reference parity audit: exact v0.3.5 historical snapshot](docs/PARITY-AUDIT-035.md)
 
@@ -111,7 +111,7 @@ and parity reports rather than extrapolating.
 This is ongoing independent research and engineering on the dedicated
 candidate branch. The default branch is not a claim of completed parity.
 
-## Current development candidate (0.3.6)
+## Previous development candidate (0.3.6)
 
 The next isolated source candidate retains actual verified local search
 results or an unsaved draft as selected-app context, without retaining any
@@ -125,5 +125,22 @@ No draft text, pathname or raw screenshot accompanies that outcome.
 
 Actual teaching marker primitives are independent of the legacy practice
 console, with an optional explicitly approved clipped short label. These
-are source-level improvements pending exact build/native/provider evidence.
+passed the hosted owned native popup primitive test; external target and actual provider evidence remain blocked.
 See [context and follow-up scope](docs/CONTEXT-FOLLOWUP-036.md).
+
+
+## Current development candidate (0.3.7)
+
+Open **Explore ordinary app (read-only)** in the accessible Controls panel.
+Select a compatible ordinary app, explicitly consent to a local capture,
+and review the full exact image and bounded visible action-control labels.
+A separate explicit consent is required to send this one reviewed app image,
+metadata and question to Gemini. The response can explain the snapshot and
+suggest one observed control; no native action authority is attached.
+An optional reviewed click-through native marker is bounded to that exact
+control and expires after 4.5 seconds. Stop clears the local review.
+
+This is not unrestricted computer control or continuous whole-monitor capture.
+The ordinary-app selector is intentionally conservative; no general sensitivity
+classifier can guarantee that an unknown application's pixels are non-private.
+See [selected-app explorer scope and evidence](docs/SEMANTIC-GUIDANCE-037.md).

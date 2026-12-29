@@ -70,6 +70,7 @@ class DesktopController:
         self.phase="stopped"
         self.privacy="No screen / mic shared"
         self.setup=None
+        self.semantic_panel=None
         self.pending_guide=None
         self._terminal_media_status=None
         self.status=tk.StringVar(value="Open a supported app and select it.")
@@ -125,6 +126,8 @@ class DesktopController:
             ttk.Label(pane,textvariable=self.panel_heard_status,wraplength=660).pack(anchor="w",pady=(0,8))
         self.panel_native_button=ttk.Button(pane,text="Run local Notepad test (no AI)",command=self.native_check)
         self.panel_native_button.pack(anchor="w",pady=(0,8))
+        self.panel_semantic_button=ttk.Button(pane,text="Explore ordinary app (read-only)",command=self.open_semantic)
+        self.panel_semantic_button.pack(anchor="w",pady=(0,6))
         ttk.Label(pane,text="One test: choose a compatible fresh Notepad or launch a new one, choose a new .txt file, "
                   "approve exact synthetic text, then wait for actual verified readback. No prior Target/View required.",
                   wraplength=620).pack(anchor="w")
@@ -180,6 +183,17 @@ class DesktopController:
     def show_bar(self):
         self.root.withdraw()
         self.bar.show()
+
+    def open_semantic(self):
+        if self._busy():
+            self._display("paused","SEMANTIC-BUSY: Wait for active native work or cleanup.")
+            return False
+        if self.semantic_panel and not self.semantic_panel.closed:
+            self.semantic_panel.window.lift()
+            return True
+        from .semantic_panel import SemanticPanel
+        self.semantic_panel=SemanticPanel(self)
+        return True
 
     def settings(self):
         if self._busy():
@@ -241,6 +255,10 @@ class DesktopController:
             picked.append("launch_notepad")
             dialog.destroy()
         ttk.Button(dialog,text="Launch fresh Notepad",command=launch_note).pack(pady=(0,6))
+        def semantic():
+            picked.append("semantic")
+            dialog.destroy()
+        ttk.Button(dialog,text="Explore another ordinary app (read-only)",command=semantic).pack(pady=(0,6))
         ttk.Button(dialog,text="Cancel",command=dialog.destroy).pack(pady=(0,8))
         dialog.grab_set()
         self.root.wait_window(dialog)
@@ -250,6 +268,8 @@ class DesktopController:
             return self._confirm_launch_chrome()
         if picked[0]=="launch_notepad":
             return self._confirm_launch_notepad()
+        if picked[0]=="semantic":
+            return self.open_semantic()
         return self._install_target(picked[0])
 
     def _confirm_launch_chrome(self,pending_query=None,*,consent_guard=lambda:True):
@@ -1034,12 +1054,18 @@ class DesktopController:
 
     def stop(self):
         self.emergency_stop()
+        self._invalidate_semantic_scope()
         self.preview_frame=None
         self.pending_guide=None
         self.bar.set_guide_available(False)
         self.bar.set_preview(None)
         self._display("stopping" if self._busy() else "stopped","Stopped; no new input authorized. Waiting for any in-flight cleanup.",
                       "Stopping • no new input" if self._busy() else "No screen / mic shared")
+
+    def _invalidate_semantic_scope(self):
+        panel=getattr(self,"semantic_panel",None)
+        if panel and not panel.closed:
+            panel.invalidate_scope()
 
     def poll(self):
         if getattr(self,"panel_requested",None) is not None and self.panel_requested.is_set() and not self.closing:
@@ -1110,6 +1136,7 @@ class DesktopController:
                     if phase=="error":
                         self.bar.show_activity()
         if stopped:
+            self._invalidate_semantic_scope()
             self.preview_frame=None
             self.pending_guide=None
             self.bar.set_guide_available(False)
@@ -1153,6 +1180,8 @@ class DesktopController:
             self._finish_close()
 
     def _finish_close(self):
+        if getattr(self,"semantic_panel",None) and not self.semantic_panel.closed:
+            self.semantic_panel.close(parent_closing=True)
         self._detach()
         self.hotkey.close()
         self.panel_hotkey.close()

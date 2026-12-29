@@ -108,6 +108,17 @@ def run_selftest(directory_value):
         if not root.winfo_viewable() or not controller.panel_native_button.winfo_viewable():
             raise Rejected("Regular accessible controls and local task test button did not become visible.")
         report["checks"].append("actual regular accessible controls and local diagnostic button visible")
+        if not controller.panel_semantic_button.winfo_viewable():
+            raise Rejected("Actual read-only explorer entry is not visible.")
+        controller.panel_semantic_button.invoke()
+        root.update()
+        explorer=controller.semantic_panel
+        if (not explorer or not explorer.window.winfo_viewable() or explorer.target is not None
+                or explorer.frame is not None or not explorer.ask_button.instate(["disabled"])):
+            raise Rejected("Actual explorer did not open in a no-capture/no-upload state.")
+        explorer.close()
+        root.update()
+        report["checks"].append("actual ordinary read-only explorer opens locally with no selected image and provider submission disabled")
         controller.show_bar()
         root.update()
         if root.winfo_viewable() or not controller.bar.visible:

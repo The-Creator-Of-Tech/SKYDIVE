@@ -639,6 +639,7 @@ class ConcurrentDesktopController(DesktopController):
     def poll(self):
         if self.correction:
             self.correction=False
+            self._invalidate_semantic_scope()
             self.preview_frame=None
             self.pending_guide=None
             self.bar.set_preview(None)
