@@ -25,6 +25,8 @@ jobs:
         shell: pwsh
         run: ./packaging/build-windows.ps1 -Compiler $env:AERO_ISCC -OutputDirectory (Join-Path $PWD 'dist/installer')
       - name: Actual fresh installation, installed native GUI workflow and scoped uninstall
+        env:
+          AERO_DISPOSABLE_INSTALL_TEST: "1"
         shell: pwsh
         run: ./packaging/test-installer.ps1 -Installer (Join-Path $PWD 'dist/installer/Aero-Workbench-Windows-Setup.exe') -EvidenceDirectory (Join-Path $PWD 'dist/installer/evidence')
       - name: Upload verified installer and actual validation evidence

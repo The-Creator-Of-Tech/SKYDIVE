@@ -3,6 +3,16 @@ param(
     [Parameter(Mandatory=$true)][string]$EvidenceDirectory
 )
 $ErrorActionPreference='Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:AERO_DISPOSABLE_INSTALL_TEST -ne '1') {
+    throw 'This destructive synthetic install/uninstall test runs only on an explicitly disposable GitHub-hosted runner.'
+}
+$knownApp=Join-Path $env:LOCALAPPDATA 'Programs\AeroWorkbench'
+$knownShortcut=Join-Path ([Environment]::GetFolderPath('Programs')) 'Aero Workbench'
+$knownDesktop=Join-Path ([Environment]::GetFolderPath('Desktop')) 'Aero Workbench.lnk'
+$registered=@(Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object {$_.DisplayName -eq 'Aero Workbench' -or $_.PSChildName -like '*AB6D0832-FD6A-4E26-9064-5C2D7705D12C*'})
+if ($registered.Count -or (Test-Path -LiteralPath $knownApp) -or (Test-Path -LiteralPath $knownShortcut) -or (Test-Path -LiteralPath $knownDesktop)) {
+    throw 'Existing Aero Workbench product registration, directory or shortcut detected. Refusing test installation.'
+}
 $installer=(Resolve-Path -LiteralPath $Installer).ProviderPath
 $evidence=[IO.Path]::GetFullPath($EvidenceDirectory)
 New-Item -ItemType Directory -Path $evidence -Force | Out-Null

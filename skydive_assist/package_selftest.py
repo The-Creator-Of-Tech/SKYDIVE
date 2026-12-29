@@ -13,6 +13,7 @@ import sys
 import tkinter as tk
 from .__main__ import Console
 from .session import Rejected
+from .document_workflow import _selected_path, _parent_snapshot
 from .win32 import set_dpi_awareness
 
 def _test_directory(value):
@@ -27,6 +28,8 @@ def _test_directory(value):
         drive,_=ntpath.splitdrive(str(directory))
         if not re.fullmatch(r"[A-Za-z]:",drive):
             raise Rejected("Self-test directory must be a normal local path.")
+    # Verify every ancestor, actual local drive type and ordinary path.
+    _parent_snapshot(_selected_path(directory/"document.txt"))
     return directory
 
 def _write_report(directory, report):

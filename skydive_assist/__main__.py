@@ -12,7 +12,7 @@ from .read_only_window import ReadOnlyWindowTarget, list_guidance_windows
 from .providers import plan, compose_request, VisualGuidance
 from .speech import listen
 from .notes import load_note, save_note
-from .document_workflow import DocumentWorkflow
+from .document_workflow import DocumentWorkflow, _selected_path, _parent_snapshot, _verify_saved_bytes
 from .setup_ui import ProviderSetup
 from .guide_overlay import GuideOverlay
 from .live_guidance import run_live, capture_callback_pending, MODEL as LIVE_MODEL
@@ -633,8 +633,14 @@ class Console:
             self.report("Document saved and independently read back: "+str(result.bytes_written)
                         +" bytes, SHA-256 "+result.sha256[:16]+"…")
             return result
-        save_note(path,self.target.state()["note"])
-        self.report("Workspace note saved. Resume if paused, or select the workspace again if stopped.")
+        selected=_selected_path(path)
+        parents=_parent_snapshot(selected)
+        text=self.target.state()["note"]
+        if _parent_snapshot(selected)!=parents:
+            raise Rejected("Output directory changed before creation.")
+        save_note(selected,text)
+        _verify_saved_bytes(selected,text.encode("utf-8"),parents)
+        self.report("Workspace note saved and read back. Resume if paused, or select the workspace again if stopped.")
         return None
 
     def start_live(self):
