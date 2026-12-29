@@ -6,7 +6,7 @@ $ProgressPreference = 'SilentlyContinue'
 $receipt = Join-Path $PWD 'standard-user-native-evidence.json'
 $result = [ordered]@{
     environment = 'BLOCKED: not explicit disposable hosted runner'
-    source_commit = 'e0c972e5c87ead94a52354160d9cde88f41da03a'
+    source_commit = '622d421975a18edf791e52979343ecf87df01c0c'
     test_kind = 'native source integration only; not installed GUI or physical PC'
     status = 'NOT_RUN'
     child = $null
@@ -27,7 +27,7 @@ Save-Receipt
 $work = $null; $user = $null; $secret = $null; $process = $null; $credential = $null
 $stage = 'prepare-work'
 try {
-    & git diff --quiet e0c972e5c87ead94a52354160d9cde88f41da03a -- skydive_assist tests requirements.txt
+    & git diff --quiet 622d421975a18edf791e52979343ecf87df01c0c -- skydive_assist tests requirements.txt
     if ($LASTEXITCODE -ne 0) { throw 'Source tree differs from exact approved base.' }
     $python = (Get-Command python.exe -CommandType Application).Source
     $work = Join-Path $env:SystemDrive ('AeroStandardCI-' + [guid]::NewGuid().ToString('N'))
@@ -70,7 +70,7 @@ try {
     $manifest = [ordered]@{
         repository = 'The-Creator-Of-Tech/SKYDIVE'
         branch = 'refs/heads/windows-standard-user-native-preflight-20261229'
-        source_commit = 'e0c972e5c87ead94a52354160d9cde88f41da03a'
+        source_commit = '622d421975a18edf791e52979343ecf87df01c0c'
         expected_sid = $user.SID.Value
         synthetic_name = $name
     }

@@ -145,7 +145,7 @@ def manifest_matches(root):
         return manifest == {
             "repository": "The-Creator-Of-Tech/SKYDIVE",
             "branch": "refs/heads/windows-standard-user-native-preflight-20261229",
-            "source_commit": "e0c972e5c87ead94a52354160d9cde88f41da03a",
+            "source_commit": "622d421975a18edf791e52979343ecf87df01c0c",
             "expected_sid": os.environ.get("AERO_SYNTHETIC_EXPECTED_SID", ""),
             "synthetic_name": os.environ.get("AERO_SYNTHETIC_USER_NAME", ""),
         }
