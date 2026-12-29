@@ -2,17 +2,25 @@
 import asyncio
 import base64
 import json
+from io import BytesIO
 import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from skydive_assist import live_guidance as live
 from skydive_assist.session import Rejected
 
-# The transport is exercised with fixture bytes, never real screen data.
-FRAME = live.PNG_MAGIC + b"test fixture"
+# The transport is exercised with synthetic images, never real screen data.
+def png(color):
+    from PIL import Image
+    output = BytesIO()
+    Image.new("RGB", (4, 4), color).save(output, format="PNG")
+    return output.getvalue()
+
+
+FRAME = png("red")
 MIC = b"\x01\x00" * 320
 PLAY = b"\x02\x00" * 480
 KEY = "unit-test-only"
@@ -106,11 +114,12 @@ class Transport:
 
 
 class LiveGuidanceTests(unittest.TestCase):
-    def invoke(self, transport, sd, stop, emit, seconds=1):
+    def invoke(self, transport, sd, stop, emit, seconds=1, frame_source=None):
         with patch.dict("os.environ", {"GEMINI_API_KEY": KEY}, clear=True), \
                 patch.object(live, "_audio_module", return_value=sd), \
                 patch.object(live, "_connect", return_value=transport) as connect:
-            live.run_live(live.MODEL, FRAME, stop, emit.append, seconds=seconds)
+            live.run_live(live.MODEL, FRAME, stop, emit.append, seconds=seconds,
+                          frame_source=frame_source)
         connect.assert_called_once_with(KEY)
 
     def test_success_uses_one_approved_png_real_pcm_protocol_and_closes(self):
@@ -152,6 +161,7 @@ class LiveGuidanceTests(unittest.TestCase):
             for model, frame, seconds in [
                 ("https://evil.invalid", FRAME, 1),
                 (live.MODEL, b"not png", 1),
+                (live.MODEL, live.PNG_MAGIC + b"broken chunks", 1),
                 (live.MODEL, live.PNG_MAGIC + bytes(live.MAX_IMAGE_BYTES), 1),
                 (live.MODEL, FRAME, 31),
                 (live.MODEL, FRAME, True),
@@ -276,6 +286,238 @@ class LiveGuidanceTests(unittest.TestCase):
         # A redirect exception would ordinarily be followed by websockets.
         probe = RuntimeError("redirect")
         self.assertIs(ws.process_redirect(probe), probe)
+
+
+class StreamingTransport(Transport):
+    def __init__(self, stop, sd, limit=None, mode="stream"):
+        super().__init__(stop, sd, mode)
+        self.limit = limit
+        self.frames = []
+        self.timestamps = []
+
+    async def send(self, raw):
+        await super().send(raw)
+        if "video" in self.sent[-1].get("realtimeInput", {}):
+            video = self.sent[-1]["realtimeInput"]["video"]
+            self.frames.append(base64.b64decode(video["data"], validate=True))
+            self.timestamps.append(time.monotonic())
+            if self.limit is not None and len(self.frames) >= self.limit:
+                self.stop.set()
+
+    async def recv(self):
+        if not self.ack_sent:
+            return await super().recv()
+        await asyncio.sleep(100)
+
+
+class ContinuousScreenTests(unittest.TestCase):
+    invoke = LiveGuidanceTests.invoke
+
+    def wait_for_worker_exit(self):
+        deadline = time.monotonic() + 1.0
+        while live._FRAME_SLOT.locked() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(live._FRAME_SLOT.locked())
+    def test_cadence_actual_one_frame_per_second_and_only_new_results(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = StreamingTransport(stop, sd, limit=3)
+        expected = [png("green"), png("blue")]
+        callback_times = []
+
+        def source():
+            callback_times.append(time.monotonic())
+            return expected[len(callback_times) - 1]
+
+        self.invoke(transport, sd, stop, events, seconds=4, frame_source=source)
+        self.assertEqual(transport.frames, [FRAME] + expected)
+        self.assertEqual(len(callback_times), 2)
+        self.assertGreaterEqual(callback_times[0] - transport.timestamps[0], 1.0)
+        for first, second in zip(transport.timestamps, transport.timestamps[1:]):
+            self.assertGreaterEqual(second - first, 1.0)
+        self.assertTrue(transport.exited and all(s.closed for s in sd.streams))
+
+    def test_static_opt_out_never_starts_frame_worker(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = Transport(stop, sd)
+        with patch.object(live, "_capture_frame") as capture:
+            self.invoke(transport, sd, stop, events)
+        capture.assert_not_called()
+        self.assertIn("Only one snapshot", transport.sent[0]["setup"]["systemInstruction"]["parts"][0]["text"])
+
+    def test_stream_callback_not_called_before_setup(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = StreamingTransport(stop, sd, mode="bad_ack")
+        callback = Mock()
+        with self.assertRaises(Rejected):
+            self.invoke(transport, sd, stop, events, frame_source=callback)
+        callback.assert_not_called()
+        self.assertEqual(transport.frames, [])
+        self.assertEqual(sd.streams, [])
+
+    def test_stop_while_capture_is_stalled_releases_audio_and_discards_late_frame(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = StreamingTransport(stop, sd)
+        release = threading.Event()
+        returned = threading.Event()
+        calls = []
+
+        def source():
+            calls.append(time.monotonic())
+            stop.set()
+            release.wait(3)
+            returned.set()
+            return png("green")
+
+        start = time.monotonic()
+        with patch.object(live, "FRAME_INTERVAL", 0.01):
+            try:
+                self.invoke(transport, sd, stop, events, seconds=3, frame_source=source)
+                self.assertLess(time.monotonic() - start, 0.5)
+                self.assertEqual(len(calls), 1)
+                self.assertFalse(returned.is_set())
+                self.assertEqual(transport.frames, [FRAME])
+                self.assertTrue(all(s.closed and s.aborted for s in sd.streams))
+                self.assertTrue(transport.exited)
+            finally:
+                release.set()
+                self.assertTrue(returned.wait(1))
+                self.wait_for_worker_exit()
+        self.assertEqual(transport.frames, [FRAME])
+
+    def test_capture_timeout_abandons_and_does_not_overlap_or_retry(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = StreamingTransport(stop, sd)
+        release = threading.Event()
+        returned = threading.Event()
+        calls = []
+
+        def source():
+            calls.append(1)
+            release.wait(3)
+            returned.set()
+            return png("blue")
+
+        with patch.object(live, "FRAME_INTERVAL", 0.01), patch.object(live, "FRAME_CALLBACK_TIMEOUT", 0.12):
+            try:
+                with self.assertRaisesRegex(Rejected, "did not respond"):
+                    self.invoke(transport, sd, stop, events, seconds=3, frame_source=source)
+                self.assertFalse(returned.is_set())
+                self.assertEqual(calls, [1])
+                self.assertEqual(transport.frames, [FRAME])
+                self.assertTrue(transport.exited)
+                self.assertTrue(all(s.closed and s.aborted for s in sd.streams))
+            finally:
+                release.set()
+                self.assertTrue(returned.wait(1))
+                self.wait_for_worker_exit()
+        self.assertEqual(transport.frames, [FRAME])
+
+    def test_timed_out_callback_blocks_new_session_until_actual_worker_return(self):
+        release = threading.Event()
+        started = threading.Event()
+        calls = []
+        first_stop, first_sd, events = threading.Event(), FakeSD(), []
+        first_transport = StreamingTransport(first_stop, first_sd)
+
+        def blocked():
+            calls.append(1)
+            started.set()
+            release.wait(3)
+            return png("green")
+
+        with patch.object(live, "FRAME_INTERVAL", 0.01), patch.object(live, "FRAME_CALLBACK_TIMEOUT", 0.12):
+            try:
+                with self.assertRaisesRegex(Rejected, "did not respond"):
+                    self.invoke(first_transport, first_sd, first_stop, events,
+                                seconds=2, frame_source=blocked)
+                self.assertTrue(started.is_set() and live._FRAME_SLOT.locked())
+                self.assertTrue(first_transport.exited)
+                self.assertTrue(all(s.closed for s in first_sd.streams))
+                # Repeated new sessions cannot accumulate workers or transmit
+                # media while the timed-out daemon is genuinely still active.
+                new_source = Mock(return_value=png("blue"))
+                for _ in range(4):
+                    with self.subTest(attempt=_), \
+                            patch.object(live, "_connect") as connect, \
+                            patch.object(live, "_audio_module") as audio, \
+                            self.assertRaisesRegex(Rejected, "previous live screen capture"):
+                        live.run_live(live.MODEL, FRAME, threading.Event(),
+                                      lambda s: None, seconds=1, frame_source=new_source)
+                    connect.assert_not_called()
+                    audio.assert_not_called()
+                new_source.assert_not_called()
+                self.assertEqual(calls, [1])
+                self.assertEqual(first_transport.frames, [FRAME])
+            finally:
+                release.set()
+                self.wait_for_worker_exit()
+            # A genuinely new session works again only after old worker exit,
+            # not by replaying/consuming the abandoned worker's result.
+            next_stop, next_sd = threading.Event(), FakeSD()
+            next_transport = StreamingTransport(next_stop, next_sd, limit=2)
+            self.invoke(next_transport, next_sd, next_stop, [],
+                        seconds=2, frame_source=lambda: png("blue"))
+            self.assertEqual(next_transport.frames, [FRAME, png("blue")])
+        self.assertEqual(first_transport.frames, [FRAME])
+        self.assertTrue(next_transport.exited)
+
+    def test_concurrent_capture_slot_is_acquired_atomically(self):
+        async def probe():
+            first_stop = threading.Event()
+            second_stop = threading.Event()
+            started = threading.Event()
+            release = threading.Event()
+            second = Mock(return_value=png("blue"))
+
+            def blocked():
+                started.set()
+                release.wait(2)
+                return png("green")
+
+            first = asyncio.create_task(live._capture_frame(blocked, first_stop))
+            try:
+                for _ in range(50):
+                    if started.is_set():
+                        break
+                    await asyncio.sleep(0.005)
+                self.assertTrue(started.is_set())
+                with self.assertRaisesRegex(Rejected, "previous live screen capture"):
+                    await live._capture_frame(second, second_stop)
+                second.assert_not_called()
+            finally:
+                first_stop.set()
+                await first
+                release.set()
+
+        with patch.object(live, "FRAME_CALLBACK_TIMEOUT", 1.5):
+            asyncio.run(probe())
+        self.wait_for_worker_exit()
+
+    def test_invalid_or_changed_identity_frame_fails_closed(self):
+        def changed():
+            raise RuntimeError("internal capture metadata and " + KEY)
+
+        for callback in (changed, lambda: b"not png",
+                         lambda: live.PNG_MAGIC + b"malformed",
+                         lambda: live.PNG_MAGIC + bytes(live.MAX_IMAGE_BYTES)):
+            with self.subTest(callback=callback):
+                stop, sd, events = threading.Event(), FakeSD(), []
+                transport = StreamingTransport(stop, sd)
+                with patch.object(live, "FRAME_INTERVAL", 0.01), self.assertRaises(Rejected) as exc:
+                    self.invoke(transport, sd, stop, events, seconds=2, frame_source=callback)
+                self.assertNotIn(KEY, str(exc.exception))
+                self.assertEqual(transport.frames, [FRAME])
+                self.assertTrue(transport.exited)
+                self.assertTrue(all(s.closed and s.aborted for s in sd.streams))
+
+    def test_stop_while_waiting_first_update_never_calls_source(self):
+        stop, sd, events = threading.Event(), FakeSD(), []
+        transport = StreamingTransport(stop, sd, limit=1)
+        callback = Mock()
+        self.invoke(transport, sd, stop, events, seconds=3, frame_source=callback)
+        callback.assert_not_called()
+        self.assertEqual(transport.frames, [FRAME])
+
 
 
 if __name__ == "__main__":

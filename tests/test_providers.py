@@ -1,7 +1,7 @@
 import json
 import unittest
 from unittest.mock import patch
-from skydive_assist.providers import decode_action, plan
+from skydive_assist.providers import decode_action, plan, compose_request, VisualGuidance
 from skydive_assist.session import Action, Frame, Rejected
 
 class ProviderTests(unittest.TestCase):
@@ -85,3 +85,51 @@ class GeminiTests(unittest.TestCase):
             with self.subTest(body=body),patch.dict("os.environ",{"GEMINI_API_KEY":"unit-test-only"}),self.assertRaises(Rejected):
                 plan("gemini","gemini-test","count",self.frame,remote_consent=True,
                      transport=lambda *args:body)
+
+class ReadOnlyProviderTests(unittest.TestCase):
+    def test_read_only_result_never_becomes_action(self):
+        frame=Frame("read-only",b"png",20,20,())
+        def response(action):
+            return lambda *args:{"message":{"content":action}}
+        result=plan("ollama","vision","explain calculator",frame,
+                    transport=response('{"kind":"guide","message":"Use plus to add."}'))
+        self.assertEqual(result,"Use plus to add.")
+        with self.assertRaises(Rejected):
+            plan("ollama","vision","click",frame,
+                 transport=response('{"kind":"click","control":"count","text":""}'))
+
+
+class VisualGuidanceTests(unittest.TestCase):
+    def test_point_is_guidance_and_never_action(self):
+        result=decode_action('{"kind":"guide","message":"Look here.","point":[0.2,0.7]}')
+        self.assertEqual(result,VisualGuidance("Look here.",(0.2,0.7)))
+        self.assertNotIsInstance(result,Action)
+    def test_bad_points_fail_closed(self):
+        for point in ("[-1,0.5]","[0.1,2]","[NaN,0.2]","[true,0.5]","[0.5]","[0.2,0.5,0.1]"):
+            with self.subTest(point=point),self.assertRaises(Rejected):
+                decode_action('{"kind":"guide","message":"Look here.","point":'+point+'}')
+    def test_explicit_user_preferences_bound(self):
+        self.assertEqual(compose_request("hello"),"hello")
+        self.assertIn("explain simply",compose_request("hello","explain simply"))
+        with self.assertRaises(Rejected):
+            compose_request("hello","x"*301)
+
+class TransportBoundaryTests(unittest.TestCase):
+    def test_gemini_api_key_header_never_in_url_or_bearer(self):
+        from unittest.mock import MagicMock
+        from skydive_assist.providers import request_json, GEMINI_URL
+        opener=MagicMock()
+        opener.open.return_value.__enter__.return_value.read.return_value=b'{"ok":true}'
+        with patch("skydive_assist.providers.build_opener",return_value=opener):
+            result=request_json(GEMINI_URL+"gemini-test:generateContent",{"x":1},"unit-test-only")
+        self.assertEqual(result,{"ok":True})
+        request=opener.open.call_args.args[0]
+        self.assertEqual(request.get_header("X-goog-api-key"),"unit-test-only")
+        self.assertIsNone(request.get_header("Authorization"))
+        self.assertNotIn("unit-test-only",request.full_url)
+    def test_invalid_destination_rejects_key_before_network(self):
+        from skydive_assist.providers import request_json
+        with patch("skydive_assist.providers.build_opener") as opener:
+            with self.assertRaises(Rejected):
+                request_json("https://example.org",{},"unit-test-only")
+            opener.assert_not_called()

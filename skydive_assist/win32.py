@@ -36,6 +36,8 @@ if sys.platform == "win32":
     IsWindow = bind(u, "IsWindow", W.BOOL, HWND)
     IsWindowVisible = bind(u, "IsWindowVisible", W.BOOL, HWND)
     IsIconic = bind(u, "IsIconic", W.BOOL, HWND)
+    GetForegroundWindow = bind(u, "GetForegroundWindow", HWND)
+    GetAncestor = bind(u, "GetAncestor", HWND, HWND, W.UINT)
     GetPid = bind(u, "GetWindowThreadProcessId", W.DWORD, HWND, C.POINTER(W.DWORD))
     GetClientRect = bind(u, "GetClientRect", W.BOOL, HWND, C.POINTER(W.RECT))
     GetDlgItem = bind(u, "GetDlgItem", HWND, HWND, C.c_int)
@@ -65,6 +67,7 @@ if sys.platform == "win32":
 
 CONTROL_IDS = {"note": 100, "count": 101, "reset": 102}
 WINDOW_CLASS = "IndependentPracticeWorkspaceWindow"
+_NATIVE_CAPTURE_SLOT = threading.Lock()  # all native captures, until the actual call returns
 
 def ensure_windows():
     if sys.platform != "win32":
@@ -166,6 +169,15 @@ class WorkspaceTarget:
         return control
 
     def capture(self):
+        """Reject overlapping native captures, including an abandoned Live callback."""
+        if not _NATIVE_CAPTURE_SLOT.acquire(blocking=False):
+            raise Rejected("Another native capture is still completing.")
+        try:
+            return WorkspaceTarget._capture_client(self)
+        finally:
+            _NATIVE_CAPTURE_SLOT.release()
+
+    def _capture_client(self):
         """Capture only the app client surface through GDI; never desktop pixels."""
         from PIL import Image
         hwnd = self._window()
@@ -225,6 +237,36 @@ class WorkspaceTarget:
             if mem:
                 DeleteDC(mem)
             ReleaseDC(hwnd, hdc)
+
+    def live_source(self, approved_frame, controller_hwnd):
+        """One fixed app-only source; capture only while target or console has focus."""
+        if type(self) is not WorkspaceTarget:
+            raise Rejected("Live screen updates are limited to the app-owned workspace.")
+        target_hwnd = self._window()
+        root = GetAncestor(controller_hwnd, 2)
+        if not root or not IsWindow(root) or owner(root) != os.getpid():
+            raise Rejected("Controller window identity could not be verified.")
+        if approved_frame.target != self.nonce:
+            raise Rejected("Live screen source is not the approved app instance.")
+
+        def check_focus():
+            if self._window()!=target_hwnd or not IsWindow(root) or owner(root)!=os.getpid():
+                raise Rejected("Approved Live window identity changed.")
+            focused=GetForegroundWindow()
+            focused_root=GetAncestor(focused,2) if focused else None
+            if focused_root not in {target_hwnd,root}:
+                raise Rejected("Focus left the approved workspace/controller. Live screen stopped.")
+
+        def source():
+            check_focus()
+            frame=self.capture()
+            check_focus()
+            if (frame.target!=approved_frame.target or frame.width!=approved_frame.width
+                    or frame.height!=approved_frame.height or frame.controls!=approved_frame.controls
+                    or frame.regions!=approved_frame.regions):
+                raise Rejected("Live screen scope or layout changed.")
+            return frame.png
+        return source
 
     @staticmethod
     def _text(control):

@@ -110,6 +110,7 @@ class LiveUIBoundaryTests(unittest.TestCase):
             c.resume()
             c.select()
             c.select_notepad()
+            c.select_guidance()
             c.open_text()
             c.save_text()
         c.session.resume.assert_not_called()
@@ -136,3 +137,26 @@ class LiveUIBoundaryTests(unittest.TestCase):
         self.assertFalse(c.worker_cancel_pending)
         self.assertIsNone(c.worker)
         self.assertIn("worker has closed",c.report.call_args.args[0])
+
+
+    def test_dynamic_screen_decline_never_constructs_source(self):
+        from unittest.mock import patch
+        c=self.console
+        c.stream_screen=Mock()
+        c.stream_screen.get.return_value=True
+        c.target.live_source=Mock()
+        with patch("skydive_assist.__main__.messagebox.askyesno",return_value=False), \
+             patch("skydive_assist.__main__.run_live") as live:
+            c.start_live()
+        c.target.live_source.assert_not_called()
+        live.assert_not_called()
+    def test_outstanding_callback_blocks_capture_and_new_live(self):
+        from unittest.mock import patch
+        c=self.console
+        with patch("skydive_assist.__main__.capture_callback_pending",return_value=True), \
+             patch("skydive_assist.__main__.run_live") as live:
+            c.capture()
+            c.start_live()
+        c.session.capture.assert_not_called()
+        live.assert_not_called()
+        self.assertIn("still completing",c.report.call_args.args[0])

@@ -8,10 +8,11 @@ from PIL import Image, ImageTk, ImageDraw
 from .session import Session, Rejected, RequestEpoch, parse_direct
 from .win32 import WorkspaceTarget, set_dpi_awareness
 from .classic_notepad import ClassicNotepadTarget
-from .providers import plan
+from .read_only_window import ReadOnlyWindowTarget, list_guidance_windows
+from .providers import plan, compose_request, VisualGuidance
 from .speech import listen
 from .notes import load_note, save_note
-from .live_guidance import run_live, MODEL as LIVE_MODEL
+from .live_guidance import run_live, capture_callback_pending, MODEL as LIVE_MODEL
 
 class Console:
     def __init__(self, root):
@@ -21,11 +22,14 @@ class Console:
         root.minsize(820, 720)
         self.session = Session()
         self.target = self.frame = self.revision = self.proposal = None
-        self.workspace_target = self.notepad_target = None
+        self.workspace_target = self.notepad_target = self.guidance_target = None
         self.worker = None
         self.worker_kind = None
         self.worker_cancel_pending = False
         self.closing = False
+        self.live_streaming = False
+        self.live_preview_lock = threading.Lock()
+        self.live_preview = None
         self.cancel = threading.Event()
         self.task_epoch = RequestEpoch()
         self.results = queue.Queue()
@@ -37,7 +41,9 @@ class Console:
         self.model = tk.StringVar(value="gemini-3.5-flash-lite")
         self.voice_model = tk.StringVar()
         self.mic = tk.BooleanVar(value=False)
+        self.stream_screen = tk.BooleanVar(value=False)
         self.prompt = tk.StringVar()
+        self.preferences = tk.StringVar()
         shell = ttk.Frame(root, padding=14)
         shell.pack(fill="both", expand=True)
         ttk.Label(shell, text="Aero Workbench", font=("Segoe UI", 18, "bold")).pack(anchor="w")
@@ -51,9 +57,10 @@ class Console:
         files = ttk.Frame(shell)
         files.pack(fill="x", pady=(5,0))
         ttk.Button(files, text="New classic Notepad", command=self.select_notepad).pack(side="left", padx=(0,6))
+        ttk.Button(files, text="Guide selected app", command=self.select_guidance).pack(side="left", padx=(0,6))
         ttk.Button(files, text="Open text (manual)", command=self.open_text).pack(side="left", padx=(0,6))
         ttk.Button(files, text="Save new text (manual)", command=self.save_text).pack(side="left")
-        ttk.Label(files, text="Only you can select files. Never model actions.").pack(side="left", padx=8)
+        ttk.Label(files, text="Manual targets/files only.").pack(side="left", padx=8)
         ttk.Label(shell, textvariable=self.status, wraplength=910).pack(anchor="w", pady=7)
         frame = ttk.LabelFrame(shell, text="Selected application capture — no full-screen recording")
         frame.pack(fill="both", expand=True)
@@ -75,6 +82,10 @@ class Console:
         ttk.Button(promptrow,text="Suggest action",command=self.request).pack(side="left",padx=(8,0))
         self.entry.bind("<Return>",lambda event:self.request())
         ttk.Label(shell,text="Offline: ‘click count’, ‘click reset’, or ‘type hello’. AI mode accepts natural language.").pack(anchor="w")
+        pref_row=ttk.Frame(shell)
+        pref_row.pack(fill="x",pady=3)
+        ttk.Label(pref_row,text="Session guidance preferences (optional)").pack(side="left",padx=(0,8))
+        ttk.Entry(pref_row,textvariable=self.preferences).pack(side="left",fill="x",expand=True)
         vrow = ttk.Frame(shell)
         vrow.pack(fill="x",pady=6)
         ttk.Checkbutton(vrow,text="Enable mic",variable=self.mic,command=self.mic_changed).pack(side="left")
@@ -82,7 +93,12 @@ class Console:
         ttk.Button(vrow,text="Record 5 sec",command=self.record).pack(side="left")
         ttk.Button(vrow,text="Mute / cancel mic",command=self.mute).pack(side="left",padx=8)
         ttk.Button(vrow,text="Gemini Live guidance (30 sec)",command=self.start_live).pack(side="left")
-        ttk.Label(shell,textvariable=self.media_status,foreground="#975400").pack(anchor="w")
+        media_row=ttk.Frame(shell)
+        media_row.pack(fill="x",pady=(0,3))
+        ttk.Label(media_row,textvariable=self.media_status,foreground="#975400").pack(side="left")
+        self.stream_toggle=ttk.Checkbutton(media_row,text="Live app screen updates (~1 FPS)",
+                                          variable=self.stream_screen)
+        self.stream_toggle.pack(side="right")
         confirm=ttk.LabelFrame(shell,text="Review one proposed action")
         confirm.pack(fill="x",pady=(4,0))
         self.details=tk.StringVar(value="No proposal. Nothing is executed without approval.")
@@ -115,6 +131,9 @@ class Console:
 
     def clear(self):
         self.task_epoch.invalidate()
+        if getattr(self,"live_preview_lock",None) is not None:
+            with self.live_preview_lock:
+                self.live_preview=None
         self.frame=self.revision=self.proposal=None
         self.image=None
         self.preview.config(image="",text="No screen shared.")
@@ -151,6 +170,9 @@ class Console:
         if self._block_conflict():
             return
         self.stop()
+        if self.guidance_target:
+            self.guidance_target.close()
+            self.guidance_target=None
         try:
             if self.workspace_target is None or self.workspace_target.proc.poll() is not None:
                 self.workspace_target=WorkspaceTarget()
@@ -171,6 +193,9 @@ class Console:
             "Stop or select the workspace first. No existing document is attached."):
             return
         self.stop()
+        if self.guidance_target:
+            self.guidance_target.close()
+            self.guidance_target=None
         if self.notepad_target:
             self.notepad_target.close()
         try:
@@ -183,8 +208,56 @@ class Console:
             self.notepad_target=None
             self.report(str(exc))
 
+    def select_guidance(self):
+        if self._block_conflict():
+            return
+        try:
+            candidates=list_guidance_windows()
+        except Rejected as exc:
+            self.report(str(exc))
+            return
+        if not candidates:
+            self.report("No compatible visible classic Paint/Calculator window. Modern packaged or other apps are unsupported.")
+            return
+        dialog=tk.Toplevel(self.root)
+        dialog.title("Select one read-only guidance window")
+        dialog.transient(self.root)
+        ttk.Label(dialog,text="Select only a non-sensitive compatible blank Paint or Calculator window. "
+                  "No screenshot is taken by selection.",wraplength=420).pack(padx=12,pady=8)
+        choices=tk.Listbox(dialog,height=min(6,len(candidates)),exportselection=False)
+        for candidate in candidates:
+            choices.insert("end",candidate.label)
+        choices.pack(fill="x",padx=12)
+        selected=[]
+        def choose():
+            index=choices.curselection()
+            if index:
+                selected.append(candidates[index[0]])
+                dialog.destroy()
+        ttk.Button(dialog,text="Select read-only window",command=choose).pack(pady=8)
+        dialog.grab_set()
+        self.root.wait_window(dialog)
+        if not selected:
+            self.report("Read-only selection cancelled.")
+            return
+        self.stop()
+        if self.guidance_target:
+            self.guidance_target.close()
+        try:
+            self.guidance_target=ReadOnlyWindowTarget(selected[0])
+            self.target=self.guidance_target
+            self.session.select(self.target)
+            self.report("Read-only "+selected[0].label+" selected. Capture preview explicitly; no actions are available.")
+        except Rejected as exc:
+            self.target=None
+            self.guidance_target=None
+            self.report(str(exc))
+
     def capture(self):
         if self._block_conflict():
+            return
+        if capture_callback_pending():
+            self.report("Previous screen capture is still completing; no new capture started.")
             return
         self.clear()
         try:
@@ -195,13 +268,22 @@ class Console:
             self.report(str(exc))
 
     def render(self, control=None):
-        image=Image.open(io.BytesIO(self.frame.png)).convert("RGB")
+        self.render_png(self.frame.png,control,self.frame.regions)
+
+    def render_png(self,png,control=None,regions=(),point=None):
+        image=Image.open(io.BytesIO(png)).convert("RGB")
         if control:
-            for name, box in self.frame.regions:
+            for name, box in regions:
                 if name == control:
                     draw=ImageDraw.Draw(image)
                     draw.rectangle(box,outline="#e85d04",width=5)
                     break
+        if point is not None:
+            x=round(point[0]*(image.width-1))
+            y=round(point[1]*(image.height-1))
+            radius=max(14,min(image.width,image.height)//20)
+            ImageDraw.Draw(image).ellipse((x-radius,y-radius,x+radius,y+radius),
+                                          outline="#e85d04",width=5)
         image.thumbnail((790,300))
         self.image=ImageTk.PhotoImage(image)
         self.preview.configure(image=self.image,text="")
@@ -244,9 +326,13 @@ class Console:
     def publish(self,result,revision,generation):
         if generation != self.session.generation or revision != self.revision:
             return
-        if isinstance(result,str):
+        if isinstance(result,(str,VisualGuidance)):
             self.reject()
-            self.details.set("Guidance only: "+result)
+            if isinstance(result,VisualGuidance):
+                self.render_png(self.frame.png,point=result.point)
+                self.details.set("AI guidance point (unverified, preview only): "+result.message)
+            else:
+                self.details.set("Guidance only: "+result)
             self.report("Guidance displayed; nothing executed.")
             return
         self.proposal=self.session.propose(result,revision,generation)
@@ -270,12 +356,20 @@ class Console:
         revision,generation=self.revision,self.session.generation
         provider=self.provider.get()
         if provider=="offline":
+            if not self.frame.controls:
+                self.report("Offline commands do not understand read-only images. Choose Gemini or another vision provider for guidance.")
+                return
             try:
                 self.publish(parse_direct(prompt),revision,generation)
             except Rejected as exc:
                 self.report(str(exc))
             return
         model=self.model.get().strip()
+        try:
+            prompt=compose_request(prompt,self.preferences.get())
+        except Rejected as exc:
+            self.report(str(exc))
+            return
         consent=False
         if provider in {"openai", "gemini"}:
             destination = ("generativelanguage.googleapis.com" if provider=="gemini"
@@ -283,7 +377,7 @@ class Console:
             privacy = (" Google's free tier may use submitted content to improve products; "
                        "check Google's eligible free model and quota." if provider=="gemini" else "")
             consent=messagebox.askyesno("Share one screenshot?",
-                "Send this exact workspace capture and your request to "+destination+"? "
+                 "Send this exact selected app capture, request and optional session preferences to "+destination+"? "
                 "API charges may apply depending on your account. No full-screen image or audio is sent. "
                 "Use non-sensitive practice data only."+privacy)
             if not consent:
@@ -326,8 +420,8 @@ class Console:
     def open_text(self):
         if self._block_conflict():
             return
-        if not self.target or self.target.proc.poll() is not None:
-            self.report("Select the workspace before opening text.")
+        if not isinstance(self.target,WorkspaceTarget) or self.target.proc.poll() is not None:
+            self.report("Select an editable practice workspace or supported blank Notepad before opening text.")
             return
         self.pause()
         selected = filedialog.askopenfilename(title="Open non-sensitive UTF-8 text",
@@ -350,8 +444,8 @@ class Console:
     def save_text(self):
         if self._block_conflict():
             return
-        if not self.target or self.target.proc.poll() is not None:
-            self.report("Select a workspace before exporting.")
+        if not isinstance(self.target,WorkspaceTarget) or self.target.proc.poll() is not None:
+            self.report("Select an editable workspace before exporting.")
             return
         self.pause()
         selected = filedialog.asksaveasfilename(title="Save workspace as a NEW text file",
@@ -369,40 +463,70 @@ class Console:
     def start_live(self):
         if self._block_conflict():
             return
+        if capture_callback_pending():
+            self.report("Previous screen capture is still completing; no new Live session started.")
+            return
         if not self.mic.get():
             self.report("Enable mic explicitly before starting voice guidance.")
             return
-        if not self.frame or type(self.target) is not WorkspaceTarget:
-            self.report("Capture the app-owned practice workspace before starting Live guidance.")
+        if not self.frame or type(self.target) not in {WorkspaceTarget,ClassicNotepadTarget,ReadOnlyWindowTarget}:
+            self.report("Capture an approved app preview before starting Live guidance.")
             return
+        stream_var=getattr(self,"stream_screen",None)
+        continuous=bool(stream_var and stream_var.get())
+        if continuous and type(self.target) is not WorkspaceTarget:
+            self.report("Continuous screen updates are limited to the app-owned workspace. Uncheck them for static guidance.")
+            return
+        scope=("Send this initial preview and updated selected workspace images at most once per second. "
+               "Focus outside the approved workspace or console, target or layout changes stop updates. "
+               if continuous else "Send only this exact selected app image. ")
         if not messagebox.askyesno("Start Gemini Live voice guidance?",
-            "For up to 30 seconds, send this exact selected workspace image and live microphone "
-            "audio to Google Gemini Live, and play its spoken responses. Use non-sensitive practice "
-            "data only. Eligible free-tier content may be used to improve products; account charges "
-            "and limits may apply. No autonomous actions, continuous screen capture or recording "
-            "files. Use headphones to avoid speaker echo. Continue?"):
+            "For up to 30 seconds, "+scope+"Send live microphone audio to Google Gemini Live "
+            "and play its spoken responses. Use non-sensitive content only. Eligible free-tier "
+            "content may be used to improve products; account charges and limits may apply. "
+            "No autonomous actions, other-window capture or recording files. Use headphones to avoid "
+            "speaker echo. Continue?"):
             self.report("Live guidance cancelled. No media was sent.")
             return
-        frame=self.frame.png
+        snapshot=self.frame
+        frame=snapshot.png
+        try:
+            raw_source=(self.target.live_source(snapshot,self.root.winfo_id()) if continuous else None)
+        except Rejected as exc:
+            self.report(str(exc))
+            return
         # Live is guidance only: invalidate every action approval and suspend the action session.
         self.session.pause()
         self.cancel.set()
         self.clear()
         self.cancel=threading.Event()
         cancel=self.cancel
+        self.live_streaming=continuous
         epoch=self.task_epoch.invalidate()
         revision,generation=self.revision,self.session.generation
+        done=threading.Event()
+        if getattr(self,"preview",None) is not None:
+            self.render_png(frame)
+        def frame_source():
+            png=raw_source()
+            if not cancel.is_set() and not done.is_set():
+                with self.live_preview_lock:
+                    if not cancel.is_set() and not done.is_set():
+                        self.live_preview=(epoch,generation,png)
+            return png
         def emit(message):
             if not cancel.is_set():
                 self.results.put(("live_status",epoch,revision,generation,message))
         def run():
             try:
-                run_live(LIVE_MODEL,frame,cancel,emit,seconds=30)
+                run_live(LIVE_MODEL,frame,cancel,emit,seconds=30,
+                         frame_source=frame_source if continuous else None)
             except Exception as exc:
                 if not cancel.is_set():
                     self.results.put(("error",epoch,revision,generation,
                                       str(exc) if isinstance(exc,Rejected) else "Live guidance failed."))
             finally:
+                done.set()
                 if not cancel.is_set():
                     self.results.put(("live_end",epoch,revision,generation,None))
         self.worker_kind="live"
@@ -494,7 +618,18 @@ class Console:
             self.worker_kind=None
             self.worker=None
             self.mic.set(False)
+            self.live_streaming=False
             self.report("Cancelled worker has closed. Resume or select a workspace and capture again.")
+        if getattr(self,"live_preview_lock",None) is not None:
+            with self.live_preview_lock:
+                preview=self.live_preview
+                self.live_preview=None
+            if (preview and self._busy() and self.worker_kind=="live"
+                    and not self.cancel.is_set() and self.task_epoch.accepts(preview[0])
+                    and preview[1]==self.session.generation):
+                self.render_png(preview[2])
+        if getattr(self,"stream_toggle",None) is not None:
+            self.stream_toggle.configure(state="disabled" if self._busy() else "normal")
         # A persistent, separate media indicator cannot be overwritten by a
         # blocked action, file dialog, or provider status message.
         if getattr(self,"media_status",None) is not None:
@@ -502,11 +637,13 @@ class Console:
                 if self.cancel.is_set():
                     label="Stopping audio • waiting for resource cleanup"
                 elif self.worker_kind=="live":
-                    label="Gemini Live consented • microphone may be streaming"
+                    label=("Live mic + selected app screen updates consented" if self.live_streaming
+                           else "Gemini Live consented • microphone may be streaming")
                 else:
                     label="Local microphone worker active"
             else:
-                label="Microphone idle • Live inactive"
+                label=("Microphone idle • previous local capture still finishing (no transmission)"
+                       if capture_callback_pending() else "Microphone idle • Live inactive")
             self.media_status.set(label)
         self.root.after(60,self.poll)
 
@@ -520,7 +657,7 @@ class Console:
             self.root.after(100,self.close)
             return
         self.closed=True
-        for target in (self.workspace_target,self.notepad_target):
+        for target in (self.workspace_target,self.notepad_target,self.guidance_target):
             if target:
                 try:
                     target.close()

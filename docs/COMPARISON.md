@@ -16,17 +16,22 @@ The observable product workflow is a user-in-the-loop desktop session combining 
 | Publicly documented reference capability | Independent candidate | Difference / evidence |
 |---|---|---|
 | User starts and views an interactive desktop session | Native Tk console and separate isolated Win32 window | Real app-owned multiline document workspace with manual import/export; optional restricted new classic Notepad draft, not general desktop |
-| View screen context | Explicit selected-window GDI capture and preview | Snapshot, not continuous video or arbitrary screen sharing |
+| View screen context | Explicit selected-window GDI capture and preview; optional consented app-only updates at at most 1 FPS in Live guidance | No general desktop/monitor observation or continuous full-motion video |
 | User types a request | Offline grammar or Gemini/OpenAI/local vision-provider inference | Offline mode is deterministic, not AI |
-| Speak naturally | Optional local Vosk push-to-talk transcript or Gemini Live spoken guidance | Editable local transcript for action requests; separate bounded Live API voice conversation with one snapshot, no automatic actions. Live service/hardware not yet verified |
-| Switch input mode | Edit typed request or use microphone transcript | Explicit manual request after transcription |
+| Speak naturally / real-time audio | Optional local Vosk push-to-talk transcript; separate bounded Gemini Live duplex spoken guidance with microphone/speaker | Editable local transcript for approved action requests. Live guidance can use one selected image or consented sampled app updates; no automatic actions. Live service/hardware not yet verified |
+| Switch typed/voice input | Edit typed request or use microphone transcript in same console; separate Live guide | Explicit manual request after transcription; no simultaneous continuous voice-driven actions |
+| Custom instructions | Optional per-session user guidance/style preferences included with the request | No persistent account-wide custom instructions or safety override |
 | Act on applications | Approved click on Count/Reset and note replacement through native app controls | Real native message interaction in app-owned workspace; optional actual classic Notepad note replacement only. No global input or arbitrary workflows |
-| Guide visually | Highlight proposed control in preview; show text guidance | Preview overlay, not live desktop annotation |
+| Guide visually / point and text annotations | Highlight proposed control in preview, show bounded normalized AI-suggested points and text | Preview-only highlights and circles; model point accuracy is unverified, not live desktop annotation or executable coordinates |
 | Interrupt / pause / resume / stop | Visible pause, stop, resume and Escape; revocation of unapproved actions, media interlock and distinct active/cancelling indicator | Does not retroactively undo an approved action; remote request may continue until timeout |
-| User takes control | Pause disarms next actions; user can manually edit/click fixture | No shared moving global cursor or mouse-speed control |
-| Safety monitoring | Explicit one-action token, frame check, exact selected process/controls, action allowlist | Independent bounded strategy; no claim of comparable model-level safeguards |
-| High-speed continuous audio/video inference | Not equivalent | Separate snapshot action requests and bounded Live API microphone guidance; no continuous video or demonstrated comparative speed |
-| Cross-platform broad UI automation | Not implemented | Windows-only target; Linux portable tests, macOS unsupported |
+| User input priority / manual take over | Pause disarms next actions; user can manually edit/click selected app; complete native state/layout check rejects stale approvals | Does not intercept global mouse movement or guarantee the same shared-cursor semantics |
+| Configurable cursor speed | Not implemented | Uses vetted direct native control messages, not a moving global cursor; no meaningful cursor-speed slider or reference speed claim |
+| Microphone mute / active indicator | Opt-in local voice and separate Live consent, Mute/Stop, persistent media state and cross-session capture exclusion | Network/driver cleanup may take time; no live microphone verification |
+| Safety monitoring, consent and capture indicator | Explicit one-action token, complete native state/layout check, exact selected process/controls, action allowlist, separate media consent | Independent bounded strategy; no claim of comparable model-level safeguards |
+| High-speed continuous audio/video inference | Not equivalent | Separate snapshot action requests and bounded Live API audio with optional sampled selected-workspace images; no unrestricted continuous video or demonstrated comparative speed |
+| Broad application scope | Partial | Real bundled workspace and tested compatible classic Notepad; optional read-only fixed classic Paint/Calc. Modern packaged and arbitrary windows unsupported |
+| Supported platforms | Windows first | Linux portable tests only; macOS and Linux desktop builds deferred per user priority |
+| Low latency / benchmark performance | Unmeasured | Native hosted test time is not end-to-end inference latency; no equivalent user tasks or live reference access |
 | Login, arbitrary file/email actions, consequential steps | Outside automated scope | Manual user-selected .txt open/export only; no other automated file actions |
 | Product usage plans, billing, keyboard global shortcuts | Not implemented | No replica of OpenAI product/business services |
 
