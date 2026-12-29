@@ -1,6 +1,8 @@
 """A real harmless Win32 app for exercising bounded desktop actions."""
 import sys
 import re
+import json
+import os
 import ctypes as C
 from ctypes import wintypes as W
 from .win32 import ensure_windows, set_dpi_awareness, WINDOW_CLASS, CONTROL_IDS
@@ -76,6 +78,7 @@ def main(nonce):
           0,20,401,540,23)
     ShowWindow(win,5)
     UpdateWindow(win)
+    print(json.dumps({"nonce":nonce,"pid":os.getpid(),"hwnd":int(win)}),flush=True)
     message=W.MSG()
     while True:
         status=GetMessage(C.byref(message),None,0,0)

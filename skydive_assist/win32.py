@@ -4,6 +4,10 @@ import ctypes as C
 from ctypes import wintypes as W
 import io
 import os
+import json
+import queue
+import threading
+from pathlib import Path
 import subprocess
 import secrets
 import time
@@ -87,6 +91,7 @@ def send(hwnd, message, wparam=0, lparam=0):
 
 class WorkspaceTarget:
     """Only an exact child process that this instance launched is addressable."""
+    control_names = tuple(CONTROL_IDS)
     def __init__(self):
         ensure_windows()
         self.nonce = secrets.token_hex(16)
@@ -94,20 +99,46 @@ class WorkspaceTarget:
         # The workspace never needs provider credentials.
         environment={key:value for key,value in os.environ.items()
                      if key.upper() not in {"GEMINI_API_KEY","GOOGLE_API_KEY","OPENAI_API_KEY"}}
-        self.proc = subprocess.Popen([sys.executable, "-m", "skydive_assist.fixture",
-                                      self.nonce], stdin=subprocess.DEVNULL, env=environment)
+        # Windows virtual-environment redirectors may spawn a different real
+        # interpreter PID. The dependency-free Win32 workspace uses the actual
+        # base Python executable, preserving direct parent/owner identity.
+        executable=Path(getattr(sys,"_base_executable",sys.executable)).resolve()
+        if not executable.is_file() or executable.suffix.lower()!=".exe":
+            raise Rejected("Cannot identify the installed Windows Python executable.")
+        self.proc = subprocess.Popen([str(executable), "-E", "-s", "-m", "skydive_assist.fixture",
+                                      self.nonce], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, env=environment,
+                                     cwd=str(Path(__file__).resolve().parent.parent))
         self.hwnd = None
+        readiness=queue.Queue(maxsize=1)
+        def read_ready():
+            try:
+                line=self.proc.stdout.readline(512)
+                readiness.put_nowait(json.loads(line.decode("ascii")))
+            except (OSError,ValueError,UnicodeError):
+                readiness.put_nowait(None)
+        threading.Thread(target=read_ready,daemon=True).start()
         try:
             deadline = time.monotonic() + 8
+            ready = None
             while time.monotonic() < deadline:
                 if self.proc.poll() is not None:
                     raise Rejected("Native workspace exited during startup.")
-                hwnd = FindWindow(WINDOW_CLASS, self.title)
-                if hwnd and owner(hwnd) == self.proc.pid:
-                    self.hwnd = hwnd
-                    return
-                time.sleep(0.05)
-            raise Rejected("Native workspace did not become available.")
+                try:
+                    ready=readiness.get(timeout=0.05)
+                    break
+                except queue.Empty:
+                    continue
+            if not isinstance(ready,dict) or ready.get("nonce")!=self.nonce:
+                raise Rejected("Native workspace did not acknowledge the selected instance.")
+            if ready.get("pid")!=self.proc.pid:
+                raise Rejected("Native workspace launcher PID did not match its window process.")
+            hwnd=ready.get("hwnd")
+            if (type(hwnd) is not int or hwnd<=0 or not IsWindow(hwnd)
+                    or owner(hwnd)!=self.proc.pid
+                    or FindWindow(WINDOW_CLASS,self.title)!=hwnd):
+                raise Rejected("Native workspace window identity could not be verified.")
+            self.hwnd=hwnd
         except BaseException:
             self.close()
             raise
@@ -170,7 +201,7 @@ class WorkspaceTarget:
             stream = io.BytesIO()
             image.save(stream, format="PNG")
             regions = []
-            for name in CONTROL_IDS:
+            for name in self.control_names:
                 region = W.RECT()
                 if not GetWindowRect(self._control(name), C.byref(region)):
                     raise Rejected("Cannot verify control bounds.")
@@ -184,7 +215,7 @@ class WorkspaceTarget:
             if state_after != state_before:
                 raise Rejected("Workspace content changed during capture; try again.")
             return Frame(self.nonce, stream.getvalue(), width, height,
-                         tuple(CONTROL_IDS), tuple(regions),
+                         tuple(self.control_names), tuple(regions),
                          sha256(repr(state_after).encode("utf-8")).hexdigest())
         finally:
             if old and mem:
@@ -264,4 +295,6 @@ class WorkspaceTarget:
             except subprocess.TimeoutExpired:
                 self.proc.terminate()
                 self.proc.wait(timeout=3)
+        if self.proc.stdout is not None:
+            self.proc.stdout.close()
 

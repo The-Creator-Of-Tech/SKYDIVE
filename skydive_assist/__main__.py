@@ -7,9 +7,11 @@ from tkinter import ttk, messagebox, filedialog
 from PIL import Image, ImageTk, ImageDraw
 from .session import Session, Rejected, RequestEpoch, parse_direct
 from .win32 import WorkspaceTarget, set_dpi_awareness
+from .classic_notepad import ClassicNotepadTarget
 from .providers import plan
 from .speech import listen
 from .notes import load_note, save_note
+from .live_guidance import run_live, MODEL as LIVE_MODEL
 
 class Console:
     def __init__(self, root):
@@ -19,13 +21,18 @@ class Console:
         root.minsize(820, 720)
         self.session = Session()
         self.target = self.frame = self.revision = self.proposal = None
+        self.workspace_target = self.notepad_target = None
         self.worker = None
+        self.worker_kind = None
+        self.worker_cancel_pending = False
+        self.closing = False
         self.cancel = threading.Event()
         self.task_epoch = RequestEpoch()
         self.results = queue.Queue()
         self.closed = False
         self.image = None
         self.status = tk.StringVar(value="Stopped • select a harmless practice workspace to begin")
+        self.media_status = tk.StringVar(value="Microphone idle • Live inactive")
         self.provider = tk.StringVar(value="offline")
         self.model = tk.StringVar(value="gemini-3.5-flash-lite")
         self.voice_model = tk.StringVar()
@@ -34,7 +41,7 @@ class Console:
         shell = ttk.Frame(root, padding=14)
         shell.pack(fill="both", expand=True)
         ttk.Label(shell, text="Aero Workbench", font=("Segoe UI", 18, "bold")).pack(anchor="w")
-        ttk.Label(shell, text="Independent implementation • only the app-owned practice workspace can be controlled").pack(anchor="w", pady=(0,8))
+        ttk.Label(shell, text="Independent implementation • selected practice workspace or new compatible classic Notepad only").pack(anchor="w", pady=(0,8))
         bar = ttk.Frame(shell)
         bar.pack(fill="x")
         for title, command in [("Select workspace", self.select), ("Capture preview", self.capture),
@@ -43,6 +50,7 @@ class Console:
             ttk.Button(bar, text=title, command=command).pack(side="left", padx=(0,6))
         files = ttk.Frame(shell)
         files.pack(fill="x", pady=(5,0))
+        ttk.Button(files, text="New classic Notepad", command=self.select_notepad).pack(side="left", padx=(0,6))
         ttk.Button(files, text="Open text (manual)", command=self.open_text).pack(side="left", padx=(0,6))
         ttk.Button(files, text="Save new text (manual)", command=self.save_text).pack(side="left")
         ttk.Label(files, text="Only you can select files. Never model actions.").pack(side="left", padx=8)
@@ -73,6 +81,8 @@ class Console:
         ttk.Button(vrow,text="Select Vosk model",command=self.choose_model).pack(side="left",padx=8)
         ttk.Button(vrow,text="Record 5 sec",command=self.record).pack(side="left")
         ttk.Button(vrow,text="Mute / cancel mic",command=self.mute).pack(side="left",padx=8)
+        ttk.Button(vrow,text="Gemini Live guidance (30 sec)",command=self.start_live).pack(side="left")
+        ttk.Label(shell,textvariable=self.media_status,foreground="#975400").pack(anchor="w")
         confirm=ttk.LabelFrame(shell,text="Review one proposed action")
         confirm.pack(fill="x",pady=(4,0))
         self.details=tk.StringVar(value="No proposal. Nothing is executed without approval.")
@@ -115,19 +125,66 @@ class Console:
         self.cancel.set()
         self.clear()
 
+    def _busy(self):
+        return self.worker is not None and self.worker.is_alive()
+
+    def _block_conflict(self):
+        if not self._busy():
+            return False
+        if self.worker_kind == "live":
+            self.report("Live voice is active or stopping. Stop/Mute and wait for cleanup before changing the session.")
+        else:
+            self.report("A worker is active or stopping. Stop and wait before starting another operation.")
+        return True
+
+    def _cancel_status(self, message):
+        self.cancel.set()
+        self.worker_cancel_pending=self._busy()
+        if self.worker_cancel_pending:
+            if self.worker_kind in {"live","voice"}:
+                message += " Waiting for audio worker cleanup."
+            else:
+                message += " Waiting for worker cleanup."
+        self.report(message)
+
     def select(self):
+        if self._block_conflict():
+            return
         self.stop()
         try:
-            if self.target is None or self.target.proc.poll() is not None:
-                self.target=WorkspaceTarget()
+            if self.workspace_target is None or self.workspace_target.proc.poll() is not None:
+                self.workspace_target=WorkspaceTarget()
+            self.target=self.workspace_target
             self.session.select(self.target)
-            self.report("Workspace selected. Click Capture preview to explicitly share its image.")
+            self.report("Practice workspace selected. Click Capture preview to explicitly share its image.")
         except (Rejected,OSError) as exc:
+            self.target=None
+            self.report(str(exc))
+
+    def select_notepad(self):
+        if self._block_conflict():
+            return
+        if not messagebox.askyesno("Launch a new blank classic Notepad?",
+            "Only an English classic Notepad with a new blank Edit control is supported. "
+            "Modern/packaged/localized Notepad may be unavailable. The editor remains under your "
+            "control and is never automatically saved or closed. Do not use Notepad Open/New/Save while attached; "
+            "Stop or select the workspace first. No existing document is attached."):
+            return
+        self.stop()
+        if self.notepad_target:
+            self.notepad_target.close()
+        try:
+            self.notepad_target=ClassicNotepadTarget()
+            self.target=self.notepad_target
+            self.session.select(self.target)
+            self.report("New classic Notepad blank draft selected. Capture its preview before asking for a note replacement.")
+        except (Rejected,OSError) as exc:
+            self.target=None
+            self.notepad_target=None
             self.report(str(exc))
 
     def capture(self):
-        if self.worker and self.worker.is_alive():
-            self.report("Wait for the active request or pause it first.")
+        if self._block_conflict():
             return
         self.clear()
         try:
@@ -153,9 +210,12 @@ class Console:
         self.session.pause()
         self._invalidate_ui()
         self.mic.set(False)
-        self.report("Paused. You have manual control. Resume requires a fresh capture.")
+        self._cancel_status("Paused. Action approvals revoked. Resume requires a fresh capture.")
 
     def resume(self):
+        if self._block_conflict():
+            return
+        self.worker_cancel_pending=False
         try:
             self.session.resume()
             self.clear()
@@ -167,9 +227,11 @@ class Console:
         self.session.stop()
         self._invalidate_ui()
         self.mic.set(False)
-        self.report("Stopped. No actions or mic capture authorized. Workspace remains yours.")
+        self._cancel_status("Stopped. Action approvals revoked; no new microphone capture authorized.")
 
     def reject(self):
+        if self._block_conflict():
+            return
         self.task_epoch.invalidate()
         self.cancel.set()
         self.session.reject()
@@ -195,8 +257,7 @@ class Console:
         self.report("Review the highlighted native control and approve or reject.")
 
     def request(self):
-        if self.worker and self.worker.is_alive():
-            self.report("One request is already running. Pause to invalidate it.")
+        if self._block_conflict():
             return
         if not self.frame:
             self.report("Capture the selected workspace first.")
@@ -241,11 +302,15 @@ class Console:
                 if not cancel.is_set():
                     self.results.put(("error",epoch,revision,generation,
                                       str(exc) if isinstance(exc,Rejected) else "Provider failed."))
+        self.worker_kind="plan"
+        self.worker_cancel_pending=False
         self.worker=threading.Thread(target=run,daemon=True)
         self.worker.start()
         self.report("Waiting for provider response. Pause/Stop invalidates late replies.")
 
     def approve(self):
+        if self._block_conflict():
+            return
         if not self.proposal:
             return
         token=self.proposal.token
@@ -259,6 +324,8 @@ class Console:
             self.report(str(exc))
 
     def open_text(self):
+        if self._block_conflict():
+            return
         if not self.target or self.target.proc.poll() is not None:
             self.report("Select the workspace before opening text.")
             return
@@ -276,11 +343,13 @@ class Console:
                 self.report("Open cancelled; note unchanged.")
                 return
             self.target.import_note_by_user(content)
-            self.report("Selected text opened. Resume and capture again when ready.")
+            self.report("Selected text opened. Resume if paused, or select the workspace again if stopped, then capture.")
         except Rejected as exc:
             self.report(str(exc))
 
     def save_text(self):
+        if self._block_conflict():
+            return
         if not self.target or self.target.proc.poll() is not None:
             self.report("Select a workspace before exporting.")
             return
@@ -293,11 +362,58 @@ class Console:
             return
         try:
             save_note(selected,self.target.state()["note"])
-            self.report("Workspace note saved to your selected new file. Resume to continue.")
+            self.report("Workspace note saved. Resume if paused, or select the workspace again if stopped.")
         except Rejected as exc:
             self.report(str(exc))
 
+    def start_live(self):
+        if self._block_conflict():
+            return
+        if not self.mic.get():
+            self.report("Enable mic explicitly before starting voice guidance.")
+            return
+        if not self.frame or type(self.target) is not WorkspaceTarget:
+            self.report("Capture the app-owned practice workspace before starting Live guidance.")
+            return
+        if not messagebox.askyesno("Start Gemini Live voice guidance?",
+            "For up to 30 seconds, send this exact selected workspace image and live microphone "
+            "audio to Google Gemini Live, and play its spoken responses. Use non-sensitive practice "
+            "data only. Eligible free-tier content may be used to improve products; account charges "
+            "and limits may apply. No autonomous actions, continuous screen capture or recording "
+            "files. Use headphones to avoid speaker echo. Continue?"):
+            self.report("Live guidance cancelled. No media was sent.")
+            return
+        frame=self.frame.png
+        # Live is guidance only: invalidate every action approval and suspend the action session.
+        self.session.pause()
+        self.cancel.set()
+        self.clear()
+        self.cancel=threading.Event()
+        cancel=self.cancel
+        epoch=self.task_epoch.invalidate()
+        revision,generation=self.revision,self.session.generation
+        def emit(message):
+            if not cancel.is_set():
+                self.results.put(("live_status",epoch,revision,generation,message))
+        def run():
+            try:
+                run_live(LIVE_MODEL,frame,cancel,emit,seconds=30)
+            except Exception as exc:
+                if not cancel.is_set():
+                    self.results.put(("error",epoch,revision,generation,
+                                      str(exc) if isinstance(exc,Rejected) else "Live guidance failed."))
+            finally:
+                if not cancel.is_set():
+                    self.results.put(("live_end",epoch,revision,generation,None))
+        self.worker_kind="live"
+        self.worker_cancel_pending=False
+        self.worker=threading.Thread(target=run,daemon=True)
+        self.worker.start()
+        self.report("Connecting to Live guidance. Actions are paused; Stop/Mute cancels audio.")
+
     def choose_model(self):
+        if self._block_conflict():
+            return
         model=filedialog.askdirectory(title="Choose an extracted local Vosk model")
         if model:
             self.voice_model.set(model)
@@ -306,20 +422,22 @@ class Console:
         if not self.mic.get():
             self.mute()
         else:
-            self.report("Microphone enabled, not recording. Press Record 5 sec to start.")
+            if self._block_conflict():
+                self.mic.set(False)
+                return
+            self.report("Microphone enabled, not recording. Press Record 5 sec or Live guidance to start.")
 
     def mute(self):
         self.mic.set(False)
         self.cancel.set()
         self.task_epoch.invalidate()
-        self.report("Mic disabled; pending capture cancelled.")
+        self._cancel_status("Mic disabled; cancellation requested.")
 
     def record(self):
         if not self.mic.get():
             self.report("Enable mic explicitly first.")
             return
-        if self.worker and self.worker.is_alive():
-            self.report("A worker is still active.")
+        if self._block_conflict():
             return
         model=self.voice_model.get()
         if not model:
@@ -339,6 +457,8 @@ class Console:
                 if not cancel.is_set():
                     self.results.put(("error",epoch,revision,generation,
                                       str(exc) if isinstance(exc,Rejected) else "Voice failed."))
+        self.worker_kind="voice"
+        self.worker_cancel_pending=False
         self.worker=threading.Thread(target=run,daemon=True)
         self.worker.start()
         self.report("Mic active: recording up to five seconds locally (or loading the model).")
@@ -360,20 +480,52 @@ class Console:
                 elif kind=="voice":
                     self.prompt.set(payload)
                     self.report("Transcript ready for editing; click Suggest action when satisfied.")
+                elif kind=="live_status":
+                    self.report(payload)
+                elif kind=="live_end":
+                    self.mic.set(False)
+                    self.details.set("Live ended. Action session remains paused. Resume and capture again.")
                 elif kind=="error":
                     self.report(payload)
         except queue.Empty:
             pass
+        if self.worker_cancel_pending and not self._busy():
+            self.worker_cancel_pending=False
+            self.worker_kind=None
+            self.worker=None
+            self.mic.set(False)
+            self.report("Cancelled worker has closed. Resume or select a workspace and capture again.")
+        # A persistent, separate media indicator cannot be overwritten by a
+        # blocked action, file dialog, or provider status message.
+        if getattr(self,"media_status",None) is not None:
+            if self._busy() and self.worker_kind in {"live","voice"}:
+                if self.cancel.is_set():
+                    label="Stopping audio • waiting for resource cleanup"
+                elif self.worker_kind=="live":
+                    label="Gemini Live consented • microphone may be streaming"
+                else:
+                    label="Local microphone worker active"
+            else:
+                label="Microphone idle • Live inactive"
+            self.media_status.set(label)
         self.root.after(60,self.poll)
 
     def close(self):
-        self.stop()
+        # Do not hide a still-running media worker behind a closed window.
+        if not self.closing:
+            self.closing=True
+            self.stop()
+        if self._busy():
+            self.report("Closing when the cancelled worker releases its resources.")
+            self.root.after(100,self.close)
+            return
         self.closed=True
-        if self.target:
-            try:
-                self.target.close()
-            except (Rejected,OSError):
-                pass
+        for target in (self.workspace_target,self.notepad_target):
+            if target:
+                try:
+                    target.close()
+                except (Rejected,OSError):
+                    pass
         self.root.destroy()
 
 def main():
