@@ -25,9 +25,11 @@ MAX_LABEL = 60
 MAX_LABEL_WIDTH = 218
 LABEL_HEIGHT = 22
 TRANSPARENT_KEY = 0x00FF00FF
-EX_STYLES = 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000
-# WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+WS_EX_TOPMOST = 0x00000008
+EX_STYLES = 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000 | WS_EX_TOPMOST
+# WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
 SWP_NOACTIVATE = 0x0010
+SWP_NOZORDER = 0x0004
 SWP_SHOWWINDOW = 0x0040
 _OVERLAY_SLOT = threading.Lock()
 
@@ -338,9 +340,24 @@ class GuideOverlay:
                 return
             _clear_z_order(approved[0], placement.bounds, hwnd)
             foreground = native.GetForegroundWindow()
-            expiry = time.monotonic() + TTL_SECONDS
+            # Declare the topmost style at creation and establish its actual
+            # Z-order while still hidden. SetWindowPos with HWND_TOPMOST is
+            # the supported API for adding this style. A successful call
+            # alone is insufficient: check the resulting native style.
             if (not _SetWindowPos(hwnd, native.HWND(-1), left, top, right - left,
-                                  bottom - top, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+                                  bottom - top, SWP_NOACTIVATE)
+                    or _GetWindowLong(hwnd, -20) & EX_STYLES != EX_STYLES
+                    or native.GetForegroundWindow() != foreground):
+                return
+            if stop.is_set() or _snapshot(self.target, self.controller) != approved:
+                return
+            _clear_z_order(approved[0], placement.bounds, hwnd)
+            expiry = time.monotonic() + TTL_SECONDS
+            # Reveal the already-verified topmost popup without changing the
+            # Z-order again or activating it.
+            if (not _SetWindowPos(hwnd, None, left, top, right - left,
+                                  bottom - top,
+                                  SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW)
                     or not native.IsWindowVisible(hwnd)
                     or _rect(hwnd) != placement.bounds
                     or _GetWindowLong(hwnd, -20) & EX_STYLES != EX_STYLES
@@ -348,7 +365,9 @@ class GuideOverlay:
                 return
             _InvalidateRect(hwnd, None, True)
             _UpdateWindow(hwnd)
-            if paint_failed or not painted or stop.is_set():
+            if (paint_failed or not painted or stop.is_set()
+                    or _GetWindowLong(hwnd, -20) & EX_STYLES != EX_STYLES
+                    or native.GetForegroundWindow() != foreground):
                 return
             self._success = True
             ready.set()
@@ -361,6 +380,7 @@ class GuideOverlay:
                     _DispatchMessage(C.byref(msg))
                 if (stop.is_set() or not native.IsWindow(hwnd)
                         or not native.IsWindowVisible(hwnd)
+                        or _GetWindowLong(hwnd, -20) & EX_STYLES != EX_STYLES
                         or _snapshot(self.target, self.controller) != approved
                         or _rect(hwnd) != placement.bounds):
                     break

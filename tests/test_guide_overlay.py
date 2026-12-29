@@ -57,6 +57,13 @@ class PlacementTests(unittest.TestCase):
         self.assert_inside(placement, (0, 0, 16, 16))
         self.assertIsNone(placement.label)
 
+    def test_topmost_and_nonactivating_styles_required_at_creation(self):
+        # Verify the native style contract includes topmost in addition to
+        # the non-input layered popup flags; native tests separately read
+        # the actual HWND style using GetWindowLongW on Windows.
+        self.assertEqual(guide.EX_STYLES & 0x080800A8, 0x080800A8)
+        self.assertTrue(guide.EX_STYLES & guide.WS_EX_TOPMOST)
+
     def test_reject_non_owned_adapter(self):
         # No native HWND/geometry is inspected for arbitrary target objects.
         with self.assertRaises(Rejected):
