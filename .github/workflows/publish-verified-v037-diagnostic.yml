@@ -1,0 +1,114 @@
+name: Publish exact v0.3.7 diagnostic prerelease
+on:
+  push:
+    branches:
+      - windows-diagnostic-release-v037-20261229
+    paths:
+      - .github/workflows/publish-verified-v037-diagnostic.yml
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish-verified-diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify exact successful installer run and publish diagnostic only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: 861671e2f144d20c058846f19d3ac0065264a31b
+          RUN_ID: "52552776529"
+          ARTIFACT_ID: "18158541757"
+          ZIP_SHA: 76550c325fed396a76518a7a871978861de10455d6047ade6d7c6aea19e6120e
+          EXE_SHA: 8f5783f6d82e98d1eaa7af594ef39c65564b449d923cb3109def35793cf49537
+          ZIP_SIZE: "26938054"
+          EXE_SIZE: "27410068"
+          TAG: v0.3.7-diagnostic
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = The-Creator-Of-Tech/SKYDIVE
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/windows-diagnostic-release-v037-20261229
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          tmp=$(mktemp -d)
+          cd "$tmp"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > run.json
+          jq -e --arg sha "$TARGET_SHA" '
+            .head_sha == $sha and .head_branch == "windows-live-concurrent-candidate-20261230"
+            and .name == "Windows installable candidate" and .event == "push"
+            and .status == "completed" and .conclusion == "success"
+          ' run.json >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > artifact.json
+          jq -e --arg sha "$TARGET_SHA" --arg digest "sha256:$ZIP_SHA" --argjson run "$RUN_ID" --argjson size "$ZIP_SIZE" '
+            .name == "Aero-Workbench-Windows-x64-Setup" and .expired == false
+            and .digest == $digest and .size_in_bytes == $size
+            and .workflow_run.id == $run and .workflow_run.head_sha == $sha
+          ' artifact.json >/dev/null
+          zip=Aero-Workbench-v0.3.7-Semantic-Guidance-DIAGNOSTIC-861671e.zip
+          exe=Aero-Workbench-v0.3.7-DIAGNOSTIC-Setup.exe
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$zip"
+          test "$(wc -c < "$zip")" = "$ZIP_SIZE"
+          printf '%s  %s\n' "$ZIP_SHA" "$zip" | sha256sum -c -
+          python3 - "$zip" "$exe" "$EXE_SHA" "$EXE_SIZE" <<'PY'
+          import hashlib,json,sys,zipfile
+          from pathlib import Path
+          archive,output,expected_hash,size=sys.argv[1:]
+          with zipfile.ZipFile(archive) as z:
+              if z.testzip() is not None:
+                  raise SystemExit("Archive integrity check failed.")
+              data=z.read("Aero-Workbench-Windows-Setup.exe")
+              if len(data)!=int(size) or hashlib.sha256(data).hexdigest()!=expected_hash:
+                  raise SystemExit("Embedded installer integrity mismatch.")
+              report=json.loads(z.read("evidence/installer-validation.json"))
+              actual=report.get("selftest",{})
+              if (report.get("result")!="passed" or report.get("installer_sha256")!=expected_hash
+                      or actual.get("result")!="passed" or actual.get("frozen") is not True
+                      or actual.get("actual_native_external_apps_tested") is not False
+                      or actual.get("real_provider_tested") is not False
+                      or actual.get("microphone_recording_tested") is not False):
+                  raise SystemExit("Unexpected installer validation evidence.")
+              if "actual regular accessible controls and local diagnostic button visible" not in actual.get("checks",[]):
+                  raise SystemExit("Missing actual regular-controls evidence.")
+              if "actual ordinary read-only explorer opens locally with no selected image and provider submission disabled" not in actual.get("checks",[]):
+                  raise SystemExit("Missing actual read-only explorer lifecycle evidence.")
+              Path(output).write_bytes(data)
+          PY
+          cat > RELEASE-NOTES.md <<'NOTES'
+          **Diagnostic prerelease — NOT production-ready or full Skydive parity.**
+
+          Exact application source: 861671e2f144d20c058846f19d3ac0065264a31b.
+          This increment adds an explicitly selected ordinary-app read-only explorer, exact local preview review, separate Gemini consent, bounded visible action-control metadata, and an optional per-control teaching marker. No arbitrary native input, application-wide authorization, continuous whole-monitor capture, or hidden upload. Existing supported task scope is unchanged.
+          Use ordinary Aero Workbench Controls or Ctrl+Alt+Shift+O, then Explore ordinary app (read-only), or Run local Notepad test (no AI). Unknown apps may still render sensitive content: review the full exact local image before authorizing provider transfer.
+
+          **Verified remote evidence**
+          - Installed frozen Windows x64 lifecycle passed: fresh install, visible ordinary Controls/native test button, actual explorer opens with no selected image and provider submission disabled, actual shortcut, startup, emergency hotkey, no-key/no-target safety, Stop, exit, scoped uninstall and unrelated files/PATH preserved.
+          - Independent portable source QA: 314 tests, 284 passed, 30 platform-specific skips.
+          - Hosted active Windows controller suite: 282 tests, 267 passed, 15 skips, including actual owned native HWND label/paint/HTTRANSPARENT/style/nonactivation test. This is a real popup primitive, not actual external app teaching.
+          - Installer run: https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52552776529
+          - Independent candidate run: https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52552776621 — overall **failed**, portable and active Windows jobs passed.
+
+          **Failed / blocked / unverified**
+          - Historical retired practice job: 32 tests, 5 actual legacy guide display errors, 3 skips. Historical red evidence is retained, not counted as active product passes.
+          - External native Chrome search and selected-app marker failed because hosted Chrome was elevated; modern Notepad was unavailable/skipped. Actual external task completion is not verified. Actual selected Paint preview and native marker were attempted as opt-in tests and skipped because ordinary desktop/token prerequisites were unavailable. Metadata equivalence does not prove current document pixels equal the reviewed snapshot.
+          - Remote Windows 11 ARM metadata probe showed interactive desktop but an elevated admin token, no audio endpoints, and no verified modern Notepad. Final disposable standard-user x64 attempt was blocked at local dependency install before account/native action; cleaned up and no fallback.
+          - Actual provider tool completion, Gemini Live voice, physical/native task continuity, latency and full parity remain unverified for this build. No user laptop or authorized live provider credentials were used; no paid service.
+          - Exact selected-app scope, not unrestricted desktop. No broad multi-app automation or full parity claim.
+
+          The EXE is the exact independently hash-verified installer contained in the attached original Actions ZIP (including actual hosted validation report). No signing or production-readiness assertion. Configure your own key locally if using Live.
+          ZIP SHA-256: 76550c325fed396a76518a7a871978861de10455d6047ade6d7c6aea19e6120e
+          EXE SHA-256: 8f5783f6d82e98d1eaa7af594ef39c65564b449d923cb3109def35793cf49537
+          NOTES
+          # No force, replacement, or permission change. A preexisting release
+          # or repository token restriction causes an ordinary failure.
+          gh release create "$TAG" "$zip" "$exe" --repo "$GITHUB_REPOSITORY" \
+            --target "$TARGET_SHA" --prerelease --latest=false \
+            --title "Aero Workbench v0.3.7 — diagnostic prerelease" --notes-file RELEASE-NOTES.md
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,isPrerelease,isDraft,targetCommitish,assets > release.json
+          jq -e --arg sha "$TARGET_SHA" '.isPrerelease == true and .isDraft == false and .targetCommitish == $sha and (.assets|length) == 2' release.json >/dev/null
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$TARGET_SHA"
+          mkdir verified
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir verified --pattern "$zip" --pattern "$exe"
+          printf '%s  %s\n' "$ZIP_SHA" "verified/$zip" | sha256sum -c -
+          printf '%s  %s\n' "$EXE_SHA" "verified/$exe" | sha256sum -c -
+          jq -r .url release.json >> "$GITHUB_STEP_SUMMARY"
