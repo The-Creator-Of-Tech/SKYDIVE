@@ -22,6 +22,30 @@ from .live_guidance import run_live,capture_callback_pending,LiveFailure,MODEL a
 from .document_workflow import _selected_path
 from .win32 import set_dpi_awareness
 
+
+def _request_selected_activation(target,cancel,foreground,owner,activate,controller_pid):
+    """One ordinary OS activation requested by explicit local user interaction.
+
+    Do not inspect other applications or synthesize focus-bypass input.
+    Validate the exact selected native identity immediately before the request;
+    recheck the current foreground owner to respect intervening user activity.
+    The caller still verifies actual foreground+input quietness before action.
+    """
+    if cancel.is_set():
+        raise Rejected("Stopped before selected-app activation.")
+    hwnd=target.identity.hwnd
+    current=foreground()
+    if current==hwnd:
+        return True
+    if owner(current)!=controller_pid:
+        return False
+    if target._window()!=hwnd:
+        raise Rejected("Selected native window identity changed.")
+    if cancel.is_set() or foreground()!=current or owner(current)!=controller_pid:
+        return False
+    activate(hwnd)
+    return foreground()==hwnd
+
 class DesktopController:
     def __init__(self,root):
         self.root=root
@@ -221,7 +245,18 @@ class DesktopController:
             _fields_=[("cbSize",W.UINT),("dwTime",W.DWORD)]
         last=native.bind(native.u,"GetLastInputInfo",W.BOOL,C.POINTER(LastInput))
         ticks=native.bind(native.k,"GetTickCount",W.DWORD)
-        deadline=time.monotonic()+8
+        set_foreground=native.bind(native.u,"SetForegroundWindow",W.BOOL,W.HWND)
+        # This worker follows an explicit user click or task authorization.
+        # Only the assistant itself holding foreground may request activation;
+        # if the user moved to an unrelated application, never steal its focus.
+        def owner(hwnd):
+            pid=W.DWORD()
+            if hwnd and native.GetPid(hwnd,C.byref(pid)):
+                return pid.value
+            return None
+        _request_selected_activation(target,cancel,native.GetForegroundWindow,
+                                     owner,set_foreground,os.getpid())
+        deadline=time.monotonic()+12
         # Let the user finish the explicit focus gesture before arming the
         # physical-activity guard. Only inactivity elapsed time is read.
         while time.monotonic()<deadline:
@@ -232,7 +267,7 @@ class DesktopController:
                     and ((ticks()-sample.dwTime)&0xffffffff)>=300):
                 return
             cancel.wait(.04)
-        raise Rejected("Selected app did not become foreground and still. Focus it, release input and try again.")
+        raise Rejected("Windows did not activate the selected app. Click its title bar or taskbar, release mouse/keys, then retry Capture. No input sent.")
 
     def _emit(self,generation,phase,message,frame=None):
         with self.lock:
@@ -307,7 +342,7 @@ class DesktopController:
             if frame.identity!=target.identity:
                 raise Rejected("Selected app identity changed.")
             self._emit(generation,"idle","Actual selected-app preview ready. Nothing sent to a provider.",frame)
-        return self._start("capture",run,"capturing","Focus the selected app within eight seconds.",
+        return self._start("capture",run,"capturing","Activating selected app. If needed click its title bar within 12 seconds.",
                            "Local capture only")
 
     def submit(self,objective):
@@ -421,7 +456,7 @@ class DesktopController:
                     self._emit(generation,"stopping","Awaiting passive activity guard cleanup; no new actions.")
                     while activity.pending:
                         time.sleep(.1)
-        accepted=self._start("task",run,"capturing","Task authorized. Focus selected app within eight seconds.",
+        accepted=self._start("task",run,"capturing","Task authorized. Activating selected app; if needed focus it within 12 seconds.",
                              "Authorized app → Gemini")
         if accepted:
             self._remember("User task: "+objective)
