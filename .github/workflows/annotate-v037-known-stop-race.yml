@@ -1,0 +1,54 @@
+name: Annotate v0.3.7 diagnostic known Stop-modal issue
+on:
+  push:
+    branches:
+      - windows-diagnostic-release-v037-20261229
+    paths:
+      - .github/workflows/annotate-v037-known-stop-race.yml
+permissions:
+  contents: write
+jobs:
+  annotate-known-issue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Preserve assets and prepend known issue to exact diagnostic notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v0.3.7-diagnostic
+          TARGET: 861671e2f144d20c058846f19d3ac0065264a31b
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = The-Creator-Of-Tech/SKYDIVE
+          test "$GITHUB_REF" = refs/heads/windows-diagnostic-release-v037-20261229
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = push
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$TARGET"
+          tmp=$(mktemp -d)
+          cd "$tmp"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body,isPrerelease,isDraft,targetCommitish,assets > before.json
+          jq -e --arg target "$TARGET" '.isPrerelease==true and .isDraft==false and .targetCommitish==$target and (.assets|length)==2' before.json >/dev/null
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          before=json.loads(Path("before.json").read_text())
+          warning="**KNOWN STOP-MODAL AUTHORIZATION ISSUE — DO NOT USE THIS BUILD FOR DESKTOP ACTION OR LIVE TESTING.**\n\nIndependent adversarial controller testing found that clicking Yes in an already-open authorization dialog after emergency Stop could reauthorize a task. This diagnostic is retained as historical installer/UI evidence only. A corrected candidate requires fresh consent and independent verification. No physical input success is implied by the reproduction.\n\n"
+          notes=before["body"]
+          if notes.startswith(warning):
+              raise SystemExit("Warning already present; refusing duplicate edit.")
+          Path("notes.md").write_text(warning+notes,encoding="utf-8")
+          PY
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body,isPrerelease,isDraft,targetCommitish,assets > after.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          before=json.loads(Path("before.json").read_text())
+          after=json.loads(Path("after.json").read_text())
+          assert after["body"].startswith("**KNOWN STOP-MODAL AUTHORIZATION ISSUE")
+          assert after["body"].endswith(before["body"])
+          assert after["assets"]==before["assets"]
+          assert after["isPrerelease"] and not after["isDraft"] and after["targetCommitish"]==before["targetCommitish"]
+          print("Exact diagnostic warning verified; original notes, assets and target preserved.")
+          PY
