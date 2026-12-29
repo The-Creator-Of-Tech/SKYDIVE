@@ -175,7 +175,11 @@ class ConcurrentDesktopController(DesktopController):
     def _new_cancel(self):
         return self.action_lease.cancel
 
-    def _start(self,kind,fn,phase,message,privacy):
+    def _start(self,kind,fn,phase,message,privacy,*,review_generation=None):
+        if review_generation is None:
+            review_generation=self._review_generation()
+        if not self._review_valid(review_generation):
+            return False
         if self._busy() or self.closing:
             return False
         if ((self.scope_voice_revision is not None and self.scope_voice_revision!=self.voice_revision)
@@ -197,8 +201,10 @@ class ConcurrentDesktopController(DesktopController):
             "In addition to the authorized Gemini task, share fresh verified frames from this selected app "
             "with the active Live conversation? No saved filename or unrelated screen. "
             "Decline to keep Live audio-only.",parent=self._dialog_parent()):
-            if self.media_lease and not self.media_lease.cancel.is_set() and self.media_target is self.target:
+            if self._review_valid(review_generation) and self.media_lease and not self.media_lease.cancel.is_set() and self.media_target is self.target:
                 self._renew_screen(task=True)
+        if not self._review_valid(review_generation):
+            return False
         lease=self.coordinator.start("action")
         self.action_lease=lease
         if ((self.scope_voice_revision is not None and self.scope_voice_revision!=self.voice_revision)
@@ -224,7 +230,7 @@ class ConcurrentDesktopController(DesktopController):
                     self._queue_task_outcome(approved_proposal,status)
                 self.coordinator.finish(lease)
                 self._revoke_screen()
-        accepted=super()._start(kind,wrapped,phase,message,privacy)
+        accepted=super()._start(kind,wrapped,phase,message,privacy,review_generation=review_generation)
         if not accepted:
             self.coordinator.finish(lease)
             self._revoke_screen()
@@ -259,12 +265,13 @@ class ConcurrentDesktopController(DesktopController):
             self._invalidate_action()
 
     def emergency_stop(self):
+        # Invalidate modal generation before stopping lanes; no old review can restart.
+        super().emergency_stop()
         self.coordinator.stop_all()
         with self.proposal_lock:
             self.proposal=None
             self.pending_voice_task=None
         self._revoke_screen()
-        super().emergency_stop()
 
     def _on_user_event(self,lease,event):
         from .live_guidance import LiveUserEvent
@@ -502,6 +509,7 @@ class ConcurrentDesktopController(DesktopController):
             return None
 
     def live(self):
+        review_generation=self._review_generation()
         if self._media_busy():
             self.coordinator.cancel_media()
             self._revoke_screen()
@@ -533,7 +541,10 @@ class ConcurrentDesktopController(DesktopController):
             "may share their verified current frames. Voice remains active if screen sharing pauses. Continue?",
             parent=self._dialog_parent()):
             return False
-        lease=self.coordinator.start("media")
+        with self.lock:
+            if self.stop_requested or review_generation!=self.generation:
+                return False
+            lease=self.coordinator.start("media")
         self.media_lease=lease
         self.media_target=self.target if attached else None
         snapshot=self.preview_frame if attached else None
@@ -567,6 +578,8 @@ class ConcurrentDesktopController(DesktopController):
                             else "Connecting: compatibility voice only.")
         def run():
             try:
+                if lease.cancel.is_set():
+                    return
                 initial=None
                 if attached:
                     from .vision_session import VisionSession

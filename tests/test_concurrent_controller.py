@@ -15,6 +15,7 @@ class ConcurrentControllerTests(unittest.TestCase):
         c.cancel=c.action_lease.cancel
         c.lock=threading.Lock()
         c.generation=3
+        c.stop_requested=False
         c.latest=None
         c.correction=False
         c.vision=None
@@ -147,7 +148,7 @@ class ConcurrentControllerTests(unittest.TestCase):
         self.assertTrue(c._on_task_request(c.media_lease,req))
         c.scope_outcome=c.proposal
         self.assertIsNone(c._next_task_outcome(c.media_lease))
-        def actual_start(self,kind,fn,phase,message,privacy):
+        def actual_start(self,kind,fn,phase,message,privacy,**kw):
             fn(c.action_lease.cancel,1)
             return True
         with patch("skydive_assist.desktop_app.DesktopController._start",actual_start):
@@ -214,6 +215,9 @@ class LiveModeTests(unittest.TestCase):
         c=object.__new__(ConcurrentDesktopController)
         c.coordinator=ConcurrentSessionCoordinator()
         c.media_worker=None
+        c.lock=threading.Lock()
+        c.generation=1
+        c.stop_requested=False
         c.media_events=queue.Queue()
         c.kind=None
         c.target=None

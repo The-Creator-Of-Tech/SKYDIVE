@@ -18,6 +18,8 @@ class SemanticPanelBoundaryTests(unittest.TestCase):
         p=self.panel
         p.controller=Mock()
         p.controller.generation=1
+        p.controller._review_generation.side_effect=lambda:p.controller.generation
+        p.controller._review_valid.side_effect=lambda gen:gen==p.controller.generation and not p.controller.cancel.is_set()
         p.controller.cancel=threading.Event()
         p.controller._busy.return_value=False
         p.closed=False
@@ -32,7 +34,7 @@ class SemanticPanelBoundaryTests(unittest.TestCase):
         p.status=p.answer=p.controls=p.marker_button=p.ask_button=p.full_button=p.preview=Mock()
         p.question=Mock()
         p.question.get.return_value="Show next control"
-        def run(kind,fn,*args):
+        def run(kind,fn,*args,**kw):
             p.controller.generation+=1
             fn(p.controller.cancel,p.controller.generation)
             return True

@@ -221,6 +221,7 @@ class DesktopController:
         self.bar.set_preview(None)
 
     def select_app(self):
+        review_generation=self._review_generation()
         if self._busy():
             return False
         from .desktop_native import DesktopTarget,list_desktop_windows
@@ -262,7 +263,7 @@ class DesktopController:
         ttk.Button(dialog,text="Cancel",command=dialog.destroy).pack(pady=(0,8))
         dialog.grab_set()
         self.root.wait_window(dialog)
-        if not picked:
+        if not picked or not self._review_valid(review_generation):
             return False
         if picked[0]=="launch_isolated":
             return self._confirm_launch_chrome()
@@ -273,6 +274,7 @@ class DesktopController:
         return self._install_target(picked[0])
 
     def _confirm_launch_chrome(self,pending_query=None,*,consent_guard=lambda:True):
+        review_generation=self._review_generation()
         if self._busy():
             return False
         if not messagebox.askyesno("Launch new isolated Chrome?",
@@ -280,8 +282,8 @@ class DesktopController:
             "No personal browser profile or website is shared. This explicitly launched browser stays open until you close it.",
             parent=self._dialog_parent()):
             return False
-        if not consent_guard():
-            self._display("paused","LOCAL-REVIEW: Heard request changed before consent completed.")
+        if not self._review_valid(review_generation) or not consent_guard():
+            self._display("paused","LOCAL-REVIEW: Stop or changed request invalidated the approval. Review again.")
             return False
         from .desktop_native import launch_fresh_app
         def run(cancel,generation):
@@ -293,9 +295,10 @@ class DesktopController:
                         self.events.put_nowait((generation,"transcript",pending_query))
                     return True
         return self._start("launch",run,"acting","Launching verified isolated Chrome. Stop prevents any further action.",
-                           "Local app launch only")
+                           "Local app launch only",review_generation=review_generation)
 
     def _confirm_launch_notepad(self,pending_text=None,*,consent_guard=lambda:True):
+        review_generation=self._review_generation()
         if self._busy():
             return False
         if not messagebox.askyesno("Launch fresh Microsoft Notepad?",
@@ -304,8 +307,8 @@ class DesktopController:
             "No typing or upload until separate task review.",
             parent=self._dialog_parent()):
             return False
-        if not consent_guard():
-            self._display("paused","LOCAL-REVIEW: Heard request changed before consent completed.")
+        if not self._review_valid(review_generation) or not consent_guard():
+            self._display("paused","LOCAL-REVIEW: Stop or changed request invalidated the approval. Review again.")
             return False
         from .desktop_native import launch_fresh_app
         def run(cancel,generation):
@@ -317,7 +320,7 @@ class DesktopController:
                         self.events.put_nowait((generation,"transcript",pending_text))
                     return True
         return self._start("launch",run,"acting","Launching verified fresh Notepad. Stop prevents further action.",
-                           "Local app launch only")
+                           "Local app launch only",review_generation=review_generation)
 
     def _install_target(self,descriptor):
         from .desktop_native import DesktopTarget
@@ -376,12 +379,24 @@ class DesktopController:
     def _new_cancel(self):
         return threading.Event()
 
-    def _start(self,kind,fn,phase,message,privacy):
+    def _review_generation(self):
+        with self.lock:
+            return self.generation
+
+    def _review_valid(self,generation):
+        """An earlier modal can never grant authority after Stop/redirection."""
+        with self.lock:
+            return generation==self.generation and not self.stop_requested
+
+    def _start(self,kind,fn,phase,message,privacy,*,review_generation=None):
         if self.closing or self._busy():
             return False
         self.pending_guide=None
         self.bar.set_guide_available(False)
         with self.lock:
+            if (self.stop_requested or (review_generation is not None
+                    and review_generation!=self.generation)):
+                return False
             self.generation+=1
             generation=self.generation
             self.cancel=self._new_cancel()
@@ -451,6 +466,7 @@ class DesktopController:
                            "Local capture only")
 
     def submit(self,objective,*,expected_app=None):
+        review_generation=self._review_generation()
         if self._busy() or not isinstance(objective,str) or not objective.strip():
             return False
         launch=re.fullmatch(r"(?:open|launch|start)\s+(?:google\s+)?chrome(?:\s+and\s+(?:search(?:\s+for)?|find)\s+(.{1,200}))?[.!]?",objective.strip(),re.I)
@@ -539,6 +555,8 @@ class DesktopController:
             "Stop or "+HOTKEY_DESCRIPTION+" disarms new input (already-in-flight input cannot be recalled). Continue?",
             parent=parent):
             return False
+        if not self._review_valid(review_generation):
+            return False
         target=self.target
         shown_preview=self.preview_frame
         def run(cancel,generation):
@@ -572,7 +590,7 @@ class DesktopController:
                     while activity.pending:
                         time.sleep(.1)
         accepted=self._start("task",run,"capturing","Task authorized. Activating selected app; if needed focus it within 12 seconds.",
-                             "Authorized app → Gemini")
+                             "Authorized app → Gemini",review_generation=review_generation)
         if accepted:
             self._remember("User task: "+objective)
         return accepted
@@ -616,6 +634,7 @@ class DesktopController:
 
     def _review_local_exact(self,app,objective,*,diagnostic=False,save_requested=False,consent_guard=lambda:True):
         """One explicit bounded local scope. Fresh observation occurs inside the task."""
+        review_generation=self._review_generation()
         if self._busy():
             self._display("paused","LOCAL-BUSY: Another operation is still active or cleaning up. Stop or wait.")
             return False
@@ -673,8 +692,8 @@ class DesktopController:
             "No Gemini planning or screenshot upload for this task. If a voice conversation is active, its separate consent still applies. No existing file overwrite or unrelated app. "
             "Physical input or Stop disarms further actions. Continue?",parent=parent):
             return False
-        if not consent_guard():
-            self._display("paused","LOCAL-REVIEW: Heard request changed before consent completed.")
+        if not self._review_valid(review_generation) or not consent_guard():
+            self._display("paused","LOCAL-REVIEW: Stop or changed request invalidated the approval. Review again.")
             return False
         # The user has now independently authorized the exact local task.
         # A natural Live end cannot revoke it. Native lease, physical input
@@ -757,10 +776,11 @@ class DesktopController:
                 if target:
                     target.close()
         return self._start("native-check" if diagnostic else "exact-task",run,"capturing",
-                           "LOCAL-AUTHORIZED: Preparing one exact verified local task.","Local native task • no upload")
+                           "LOCAL-AUTHORIZED: Preparing one exact verified local task.","Local native task • no upload",review_generation=review_generation)
 
     def _review_retained_save(self,*,consent_guard=lambda:True):
         """Save one previously verified unsaved draft, not an existing arbitrary file."""
+        review_generation=self._review_generation()
         from .desktop_broker import DesktopReceipt
         target=self.target
         receipt=getattr(self,"retained_receipt",None)
@@ -791,7 +811,7 @@ class DesktopController:
             "\n\nFresh native verification and actual Save As only. No typing replacement, cloud upload or overwrite. Continue?",
             parent=parent):
             return False
-        if not consent_guard() or self.target is not target or self.retained_receipt is not receipt:
+        if not self._review_valid(review_generation) or not consent_guard() or self.target is not target or self.retained_receipt is not receipt:
             self._display("paused","LOCAL-SAVE-REVIEW: Current draft or user review changed.")
             return False
         def run(cancel,generation):
@@ -834,7 +854,7 @@ class DesktopController:
                 with self.lock:
                     if generation==self.generation and not cancel.is_set():
                         self.events.put_nowait((generation,"detach_verified_context",target))
-        accepted=self._start("exact-task",run,"capturing","LOCAL-SAVE: Verifying prior draft and new approved output.","Local native Save As only")
+        accepted=self._start("exact-task",run,"capturing","LOCAL-SAVE: Verifying prior draft and new approved output.","Local native Save As only",review_generation=review_generation)
         if accepted:
             # Single-use actual receipt; even a stopped attempt cannot be
             # replayed via the UI. Fresh draft authorization is required.
@@ -847,6 +867,7 @@ class DesktopController:
             diagnostic=True,save_requested=True)
 
     def show_guide(self):
+        review_generation=self._review_generation()
         if self._busy() or self.pending_guide is None or self.target is None:
             return False
         frame,action=self.pending_guide
@@ -861,6 +882,8 @@ class DesktopController:
             "No click or text input will occur. Focus the selected app after confirmation; "
             "the highlight disappears on Stop, state change, focus loss or within 4.5 seconds.",
             parent=self._dialog_parent()):
+            return False
+        if not self._review_valid(review_generation):
             return False
         from .desktop_guide import DesktopGuide
         hwnd=self.bar.window.winfo_id()
@@ -883,9 +906,10 @@ class DesktopController:
                 while guide.pending:
                     time.sleep(.05)
         return self._start("guide",run,"capturing","Focus the approved app to show the temporary guide.",
-                           "Local guide • no upload")
+                           "Local guide • no upload",review_generation=review_generation)
 
     def dictate(self):
+        review_generation=self._review_generation()
         if self._busy():
             self.stop()
             return False
@@ -896,6 +920,8 @@ class DesktopController:
             "Record up to five seconds and send only that microphone audio to Gemini for transcription. "
             "No screen or action is sent. Verify/edit the words before authorizing a desktop task.",
             parent=self._dialog_parent()):
+            return False
+        if not self._review_valid(review_generation):
             return False
         self.meter=AudioMeter()
         meter=self.meter
@@ -908,7 +934,7 @@ class DesktopController:
             finally:
                 meter.close()
         return self._start("dictation",run,"connecting","Speak your request. Stop cancels transcription.",
-                           "Mic audio → Gemini")
+                           "Mic audio → Gemini",review_generation=review_generation)
 
     def _choose_live_mode(self,screen_available,*,compatibility=False):
         """Explicit microphone consent; screen sharing is optional and off by default."""
@@ -977,6 +1003,7 @@ class DesktopController:
         return picked[0] if picked else None
 
     def live(self):
+        review_generation=self._review_generation()
         if self._busy():
             self.stop()
             return False
@@ -999,6 +1026,8 @@ class DesktopController:
         # Voice-only is the default and never touches a desktop target.
         target=self.target if attached else None
         snapshot=self.preview_frame if attached else None
+        if not self._review_valid(review_generation):
+            return False
         self.meter=AudioMeter()
         meter=self.meter
         def run(cancel,generation):
@@ -1040,7 +1069,7 @@ class DesktopController:
                 meter.close()
         return self._start("live",run,"connecting",
                            "Focus selected app. Starting consented Live." if attached else "Starting Gemini Live voice only; no screen attached.",
-                           "Mic + app → Gemini" if attached else "Mic only → Gemini")
+                           "Mic + app → Gemini" if attached else "Mic only → Gemini",review_generation=review_generation)
 
     def emergency_stop(self):
         """Safe from registered hotkey thread; no Tk or waiting on active OS calls."""

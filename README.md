@@ -144,3 +144,16 @@ This is not unrestricted computer control or continuous whole-monitor capture.
 The ordinary-app selector is intentionally conservative; no general sensitivity
 classifier can guarantee that an unknown application's pixels are non-private.
 See [selected-app explorer scope and evidence](docs/SEMANTIC-GUIDANCE-037.md).
+
+
+## Critical Stop/consent correction (0.3.8 candidate)
+
+An independent adversarial controller test identified an inherited race:
+a stale Yes response to an authorization modal that was already open when
+Stop occurred could restart a task. Do not use historical diagnostics for
+desktop-action or Live acceptance. The 0.3.8 source patch binds the review to
+the original controller generation, checks it under the same dispatch lock,
+and refuses old task, launch, Save As, guide, speech recording, Live and
+ordinary-app review approvals after Stop/redirection. A genuinely fresh
+review is required. Physical Windows acceptance and actual provider access
+are still separate gates; see [Stop/consent regression](docs/STOP-CONSENT-038.md).

@@ -16,6 +16,7 @@ class LocalTaskControllerTests(unittest.TestCase):
         c.retained_receipt=None
         c.lock=threading.Lock()
         c.generation=1
+        c.stop_requested=False
         c.events=queue.Queue()
         c._busy=Mock(return_value=False)
         c.hotkey=Mock(available=True)
@@ -27,7 +28,7 @@ class LocalTaskControllerTests(unittest.TestCase):
         c._manual_takeover=Mock()
         c._bind_broker=Mock(return_value=True)
         c._emit=Mock()
-        c._start=Mock(side_effect=lambda kind,fn,phase,msg,privacy:(fn(threading.Event(),1),True)[1])
+        c._start=Mock(side_effect=lambda kind,fn,phase,msg,privacy,**kw:(fn(threading.Event(),1),True)[1])
         return c
     def test_no_prior_target_or_preview_single_consent_real_broker_verified_receipt(self):
         c=self.controller()

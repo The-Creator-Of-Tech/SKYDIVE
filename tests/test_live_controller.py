@@ -8,6 +8,9 @@ from skydive_assist.desktop_app import DesktopController
 class LiveControllerTests(unittest.TestCase):
     def controller(self):
         c=object.__new__(DesktopController)
+        c.lock=threading.Lock()
+        c.generation=1
+        c.stop_requested=False
         c.target=None
         c.preview_frame=None
         c._busy=Mock(return_value=False)
@@ -16,7 +19,7 @@ class LiveControllerTests(unittest.TestCase):
         c._foreground=Mock()
         c._emit=Mock()
         c._start=Mock()
-        def invoke(kind,fn,phase,message,privacy):
+        def invoke(kind,fn,phase,message,privacy,**kw):
             fn(threading.Event(),1)
             return True
         c._start.side_effect=invoke

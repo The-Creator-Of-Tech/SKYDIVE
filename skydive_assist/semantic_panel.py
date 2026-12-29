@@ -153,6 +153,7 @@ class SemanticPanel:
                 and generation==self.controller.generation)
 
     def capture(self):
+        review_generation=self.controller._review_generation()
         if self.closed or self.controller._busy():
             self.status.set("SEMANTIC-BUSY: Wait for the active operation.")
             return False
@@ -167,6 +168,8 @@ class SemanticPanel:
             "No provider transfer, native input, background capture or document value/text-pattern reading. "
             "Close sensitive material first; unknown installed apps may still display private information. Continue?",
             parent=self.window):
+            return False
+        if self.closed or not self.controller._review_valid(review_generation):
             return False
         self._clear_preview()
         self.status.set("SEMANTIC-CAPTURE: Acquiring selected app; focus its title bar if requested.")
@@ -195,9 +198,10 @@ class SemanticPanel:
                 if target is not None:
                     target.close()
         return self.controller._start("semantic-capture",run,"capturing",
-                                      "Read-only selected app local capture.","Local preview • no upload")
+                                      "Read-only selected app local capture.","Local preview • no upload",review_generation=review_generation)
 
     def ask(self):
+        review_generation=self.controller._review_generation()
         if self.closed or self.controller._busy() or self.target is None or self.frame is None:
             self.status.set("SEMANTIC-REVIEW: Capture and review the current selected app first.")
             return False
@@ -216,6 +220,8 @@ class SemanticPanel:
             "No native action, file path, other windows or automatic fallback. "
             "Provider quota and data-use terms apply. Inspect full local preview if the thumbnail is too small; review for sensitive content. Continue?",
             parent=self.window):
+            return False
+        if self.closed or not self.controller._review_valid(review_generation):
             return False
         self.explanation=None
         self.marker_button.configure(state="disabled")
@@ -250,9 +256,10 @@ class SemanticPanel:
                 raise Rejected("Read-only explanation failed safely.") from None
         self.status.set("SEMANTIC-EXPLAIN: Revalidating exact reviewed selected app.")
         return self.controller._start("semantic-explain",run,"thinking",
-                                      "Read-only selected app explanation.","Consented app preview → Gemini")
+                                      "Read-only selected app explanation.","Consented app preview → Gemini",review_generation=review_generation)
 
     def show_marker(self):
+        review_generation=self.controller._review_generation()
         if self.closed or self.controller._busy() or self.target is None or self.frame is None or self.explanation is None:
             return False
         target,frame,explanation=self.target,self.frame,self.explanation
@@ -266,6 +273,8 @@ class SemanticPanel:
             ("\nExact optional label: "+label if label else "\nRing only.")+
             "\n\nFor at most 4.5 seconds, no click or input. Focus/state change or Stop hides it.",
             parent=self.window):
+            return False
+        if self.closed or not self.controller._review_valid(review_generation):
             return False
         hwnd=self.window.winfo_id()
         def run(cancel,generation):
@@ -291,7 +300,7 @@ class SemanticPanel:
                     guide.close()
                     while guide.pending:
                         time.sleep(.05)
-        return self.controller._start("semantic-guide",run,"acting","Read-only native teaching marker.","Local guide • no upload")
+        return self.controller._start("semantic-guide",run,"acting","Read-only native teaching marker.","Local guide • no upload",review_generation=review_generation)
 
     def poll(self):
         while True:
