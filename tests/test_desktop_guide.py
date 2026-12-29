@@ -1,5 +1,7 @@
 """Boundary tests plus optional actual selected Windows Chrome point marker."""
 from dataclasses import replace
+import ctypes as C
+import secrets
 from io import BytesIO
 import os
 import sys
@@ -12,7 +14,7 @@ from PIL import Image
 
 from skydive_assist import desktop_guide as guide
 from skydive_assist import desktop_native as adapter
-from skydive_assist import guide_overlay as popup
+from skydive_assist import native_popup as popup
 from skydive_assist import win32 as native
 from skydive_assist.desktop_broker import DesktopAction, DesktopIdentity, DesktopFrame, DesktopAffordance
 from skydive_assist.session import Rejected
@@ -65,6 +67,22 @@ class GuideBoundaryTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             guide._placement((0,0,160,100), (-1,0))
 
+    def test_label_clipped_to_exact_client_and_cannot_be_silently_omitted(self):
+        geom = (-200, -100, 160, 100)
+        for point in ((0,0), (1,0), (0,1), (1,1), (0.5,0.5)):
+            placement = guide._placement(geom, point, "Approved label")
+            self.assertIsNotNone(placement.label)
+            l,t,r,b = placement.bounds
+            self.assertTrue(-200 <= l < r <= -40 and -100 <= t < b <= 0)
+            lx,ly,rx,by = placement.label
+            self.assertTrue(l <= lx < rx <= r and t <= ly < by <= b)
+        with self.assertRaises(Rejected):
+            guide._placement((0,0,20,20),(0.5,0.5),"Too small")
+        with self.assertRaises(Rejected):
+            guide._placement((0,0,300,300),(0.5,0.5),"x"*61)
+        with self.assertRaises(Rejected):
+            guide._placement((0,0,300,300),(0.5,0.5),"unsafe\x00label")
+
     def test_metadata_checker_detects_change_and_releases_single_slot(self):
         frame = approved_frame()
         instance = guide.DesktopGuide.__new__(guide.DesktopGuide)
@@ -94,6 +112,63 @@ class GuideBoundaryTests(unittest.TestCase):
                                DesktopAction("guide", "chrome_address", "Point", (0.5,0.1)))
 
 
+@unittest.skipUnless(sys.platform == "win32", "Native popup primitives require Windows")
+class NativePopupPrimitiveTests(unittest.TestCase):
+    def test_real_popup_primitive_label_hit_test_styles_and_nonactivation(self):
+        """Actual owned native HWND; not external app/task or parity proof."""
+        import tkinter as tk
+        root = tk.Tk()
+        root.geometry("320x220+80+80")
+        root.update()
+        self.addCleanup(root.destroy)
+        placement = popup._placement((100, 100, 360, 280), (.5,.5), "Reviewed label")
+        state = {"painted": False, "paint_failed": False}
+        @native.WNDPROC
+        def proc(hwnd,msg,wp,lp):
+            if msg == 0x0084:
+                return -1
+            if msg == 0x0021:
+                return 3
+            if msg == 0x0014:
+                return 1
+            if msg == 0x000f:
+                try:
+                    popup._paint(hwnd, placement, "Reviewed label")
+                    state["painted"] = True
+                except Exception:
+                    state["paint_failed"] = True
+                return 0
+            return popup._DefProc(hwnd,msg,wp,lp)
+        name = "AeroPopupPrimitiveTest_" + secrets.token_hex(8)
+        instance = popup._GetModuleHandle(None)
+        klass = popup._WNDCLASS(0,proc,0,0,instance,None,None,None,None,name)
+        self.assertTrue(popup._RegisterClass(C.byref(klass)))
+        hwnd = None
+        try:
+            l,t,r,b = placement.bounds
+            foreground = native.GetForegroundWindow()
+            hwnd = popup._CreateWindow(popup.EX_STYLES,name,"Aero reviewed guide",
+                                       0x80000000,l,t,r-l,b-t,None,None,instance,None)
+            self.assertTrue(hwnd)
+            self.assertTrue(popup._Layered(hwnd,popup.TRANSPARENT_KEY,255,1))
+            self.assertTrue(popup._SetWindowPos(hwnd,native.HWND(-1),l,t,r-l,b-t,
+                                                popup.SWP_NOACTIVATE|popup.SWP_SHOWWINDOW))
+            self.assertTrue(native.IsWindowVisible(hwnd))
+            self.assertEqual(popup._rect(hwnd),placement.bounds)
+            self.assertEqual(popup._GetWindowLong(hwnd,-20)&popup.EX_STYLES,popup.EX_STYLES)
+            popup._InvalidateRect(hwnd,None,True)
+            popup._UpdateWindow(hwnd)
+            self.assertTrue(state["painted"] and not state["paint_failed"])
+            self.assertTrue(popup._hit_transparent(hwnd,placement.center))
+            self.assertEqual(native.GetForegroundWindow(),foreground)
+        finally:
+            if hwnd:
+                popup._ShowWindow(hwnd,0)
+                popup._DestroyWindow(hwnd)
+            popup._UnregisterClass(name,instance)
+        self.assertFalse(native.IsWindow(hwnd))
+
+
 @unittest.skipUnless(sys.platform == "win32" and os.environ.get("AERO_TEST_DESKTOP_NATIVE") == "1",
                      "Opt-in genuine selected-app Windows native guide")
 class NativeGuideTest(unittest.TestCase):
@@ -120,7 +195,7 @@ class NativeGuideTest(unittest.TestCase):
             l, t, r, b = region.bounds
             point = ((l+r-1)/2/(frame.width-1), (t+b-1)/2/(frame.height-1))
             action = DesktopAction("guide", region.id, "Address bar", point)
-            marker = guide.DesktopGuide(root.winfo_id(), target, frame, action, cancel=cancelled)
+            marker = guide.DesktopGuide(root.winfo_id(), target, frame, action, cancel=cancelled, label=action.text)
             foreground = native.GetForegroundWindow()
             marker.show()
             self.assertTrue(marker.visible)
@@ -131,7 +206,7 @@ class NativeGuideTest(unittest.TestCase):
             self.assertEqual(popup._GetWindowLong(hwnd, -20) & popup.EX_STYLES,
                              popup.EX_STYLES)
             self.assertEqual(popup._rect(hwnd), guide._placement(adapter._geometry(descriptor.hwnd),
-                                                                 point).bounds)
+                                                                 point, action.text).bounds)
             cancelled.set()
             deadline = time.monotonic()+1
             while marker.visible and time.monotonic() < deadline:

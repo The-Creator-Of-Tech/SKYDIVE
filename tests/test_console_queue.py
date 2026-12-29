@@ -6,7 +6,7 @@ from unittest.mock import Mock
 from skydive_assist.session import RequestEpoch, Action
 
 try:
-    from skydive_assist.__main__ import Console
+    from skydive_assist.legacy_console import Console
 except ImportError:
     Console=None
 
@@ -74,8 +74,8 @@ class LiveUIBoundaryTests(unittest.TestCase):
     def test_live_declined_does_not_start_media_or_pause(self):
         from unittest.mock import patch
         c=self.console
-        with patch("skydive_assist.__main__.messagebox.askyesno",return_value=False), \
-             patch("skydive_assist.__main__.run_live") as live:
+        with patch("skydive_assist.legacy_console.messagebox.askyesno",return_value=False), \
+             patch("skydive_assist.legacy_console.run_live") as live:
             c.start_live()
         live.assert_not_called()
         c.session.pause.assert_not_called()
@@ -84,8 +84,8 @@ class LiveUIBoundaryTests(unittest.TestCase):
         from unittest.mock import patch
         c=self.console
         old_cancel=c.cancel
-        with patch("skydive_assist.__main__.messagebox.askyesno",return_value=True), \
-             patch("skydive_assist.__main__.run_live") as live:
+        with patch("skydive_assist.legacy_console.messagebox.askyesno",return_value=True), \
+             patch("skydive_assist.legacy_console.run_live") as live:
             c.start_live()
             c.worker.join(timeout=2)
             live.assert_called_once()
@@ -104,9 +104,9 @@ class LiveUIBoundaryTests(unittest.TestCase):
         c.worker=Mock()
         c.worker.is_alive.return_value=True
         c.worker_kind="live"
-        with patch("skydive_assist.__main__.messagebox.askyesno") as confirm, \
-             patch("skydive_assist.__main__.filedialog.askopenfilename") as open_dialog, \
-             patch("skydive_assist.__main__.filedialog.asksaveasfilename") as save_dialog:
+        with patch("skydive_assist.legacy_console.messagebox.askyesno") as confirm, \
+             patch("skydive_assist.legacy_console.filedialog.askopenfilename") as open_dialog, \
+             patch("skydive_assist.legacy_console.filedialog.asksaveasfilename") as save_dialog:
             c.resume()
             c.select()
             c.select_notepad()
@@ -145,16 +145,16 @@ class LiveUIBoundaryTests(unittest.TestCase):
         c.stream_screen=Mock()
         c.stream_screen.get.return_value=True
         c.target.live_source=Mock()
-        with patch("skydive_assist.__main__.messagebox.askyesno",return_value=False), \
-             patch("skydive_assist.__main__.run_live") as live:
+        with patch("skydive_assist.legacy_console.messagebox.askyesno",return_value=False), \
+             patch("skydive_assist.legacy_console.run_live") as live:
             c.start_live()
         c.target.live_source.assert_not_called()
         live.assert_not_called()
     def test_outstanding_callback_blocks_capture_and_new_live(self):
         from unittest.mock import patch
         c=self.console
-        with patch("skydive_assist.__main__.capture_callback_pending",return_value=True), \
-             patch("skydive_assist.__main__.run_live") as live:
+        with patch("skydive_assist.legacy_console.capture_callback_pending",return_value=True), \
+             patch("skydive_assist.legacy_console.run_live") as live:
             c.capture()
             c.start_live()
         c.session.capture.assert_not_called()

@@ -115,14 +115,14 @@ class Transport:
 
 
 class LiveGuidanceTests(unittest.TestCase):
-    def invoke(self, transport, sd, stop, emit, seconds=1, frame_source=None, frame=FRAME, user_event=None, allow_paused_frames=False, screen_guard=None, task_request=None, task_cancel=None):
+    def invoke(self, transport, sd, stop, emit, seconds=1, frame_source=None, frame=FRAME, user_event=None, allow_paused_frames=False, screen_guard=None, task_request=None, task_cancel=None, task_outcome=None):
         with patch.dict("os.environ", {"GEMINI_API_KEY": KEY}, clear=True), \
                 patch.object(live, "_audio_module", return_value=sd), \
                 patch.object(live, "_connect", return_value=transport) as connect:
             live.run_live(live.MODEL, frame, stop, emit.append, seconds=seconds,
                           frame_source=frame_source, user_event=user_event,
                           allow_paused_frames=allow_paused_frames, screen_guard=screen_guard,
-                          task_request=task_request, task_cancel=task_cancel)
+                          task_request=task_request, task_cancel=task_cancel, task_outcome=task_outcome)
         connect.assert_called_once_with(KEY)
 
     def test_success_uses_one_approved_png_real_pcm_protocol_and_closes(self):
@@ -367,6 +367,92 @@ class LiveGuidanceTests(unittest.TestCase):
                                 live.LiveUserEvent("transcript_partial", "Search Google")])
         self.assertEqual(set(cancelled), {"one", "two"})
         self.assertEqual(len([m for m in transport.sent if "toolResponse" in m]), 2)
+
+    def test_verified_same_call_outcome_wire_after_pending_response(self):
+        stop, sd, events, user, proposals, cancelled = threading.Event(), FakeSD(), [], [], [], []
+        outcomes = []
+        class ReceiptTransport(Transport):
+            n = 0
+            async def recv(self):
+                if not self.ack_sent:
+                    return await super().recv()
+                while not any("audio" in m.get("realtimeInput", {}) for m in self.sent):
+                    await asyncio.sleep(.005)
+                messages = [
+                    {"serverContent": {"inputTranscription": {"text": "Save Notepad"}}},
+                    {"toolCall": {"functionCalls": [{"id": "save-1", "name": live.TASK_NAME,
+                        "args": {"intent": "save_notepad", "objective": ""}}]}},
+                ]
+                if self.n < len(messages):
+                    value = messages[self.n]
+                    self.n += 1
+                    return json.dumps(value)
+                while len([m for m in self.sent if "toolResponse" in m]) < 2:
+                    await asyncio.sleep(.005)
+                return await super().recv()
+        transport = ReceiptTransport(stop,sd)
+        def request(req):
+            proposals.append(req)
+            # Simulate trusted receipt already queued when initial response
+            # is still being submitted; wire serialization must order it.
+            outcomes.append(live.LiveTaskOutcome(req.call_id,"completed"))
+            return True
+        def outcome():
+            return outcomes.pop(0) if outcomes else None
+        self.invoke(transport,sd,stop,events,seconds=2,frame=None,user_event=user.append,
+                    task_request=request,task_cancel=cancelled.append,task_outcome=outcome)
+        self.assertEqual(proposals,[live.LiveTaskRequest("save-1","save_notepad","","Save Notepad")])
+        responses=[m["toolResponse"]["functionResponses"][0] for m in transport.sent if "toolResponse" in m]
+        self.assertEqual(responses,[
+            {"id":"save-1","name":live.TASK_NAME,"response":{"status":"awaiting_user_review"},
+             "scheduling":"WHEN_IDLE","willContinue":True},
+            {"id":"save-1","name":live.TASK_NAME,"response":{"status":"completed","verified":True},
+             "scheduling":"WHEN_IDLE","willContinue":False}])
+        self.assertEqual(cancelled,[])  # completed call consumed, not stale pending
+        self.assertEqual(transport.played,PLAY)
+
+    def test_outcomes_reject_stale_duplicate_invalid_and_cancelled(self):
+        stop, proposals, cancelled = threading.Event(), [], []
+        outcomes=[]
+        async def probe():
+            ws=Transport(stop,FakeSD())
+            lane=live._TaskLane(lambda req:proposals.append(req) or True,cancelled.append,
+                                lambda:outcomes.pop(0) if outcomes else None)
+            async def propose(id):
+                await lane.propose(ws,{"functionCalls":[{"id":id,"name":live.TASK_NAME,
+                    "args":{"intent":"open_notepad","objective":""}}]},stop,
+                    live._Progress(sent_pcm=True,latest_transcript="Open Notepad",transcript_at=time.monotonic()))
+            await propose("one")
+            outcomes.extend([{"call_id":"one","status":"completed"},
+                live.LiveTaskOutcome("one","invented "+KEY),
+                live.LiveTaskOutcome("other","completed"),
+                live.LiveTaskOutcome("one","failed")])
+            for _ in range(4):
+                await lane.flush_outcome(ws,stop)
+            self.assertEqual(len(ws.sent),2)
+            self.assertEqual(ws.sent[-1]["toolResponse"]["functionResponses"][0]["response"],
+                             {"status":"failed","verified":False})
+            await propose("two")
+            lane.cancellation({"ids":["two"]})
+            await propose("three")
+            outcomes.extend([live.LiveTaskOutcome("two","completed"),live.LiveTaskOutcome("one","completed"),
+                             live.LiveTaskOutcome("three","cancelled")])
+            for _ in range(3):
+                await lane.flush_outcome(ws,stop)
+            self.assertEqual(ws.sent[-1]["toolResponse"]["functionResponses"][0]["response"],
+                             {"status":"cancelled","verified":False})
+            self.assertEqual(len(ws.sent),5)
+            stop.set()
+            lane.close()
+            self.assertEqual(cancelled,["two"])
+            self.assertNotIn(KEY,repr(ws.sent))
+        asyncio.run(probe())
+
+    def test_outcome_callback_requires_full_review_profile(self):
+        with patch.object(live,"_connect") as connect,self.assertRaises(Rejected):
+            live.run_live(live.MODEL,None,threading.Event(),lambda _:None,
+                          task_outcome=lambda:None)
+        connect.assert_not_called()
 
     def test_task_without_review_callbacks_never_connects(self):
         with patch.object(live, "_connect") as connect, self.assertRaises(Rejected):

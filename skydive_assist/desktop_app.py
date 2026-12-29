@@ -54,6 +54,7 @@ class DesktopController:
         root.minsize(620,430)
         self.target=None
         self.preview_frame=None
+        self.retained_receipt=None
         self.worker=None
         self.kind=None
         self.broker=None
@@ -200,6 +201,7 @@ class DesktopController:
                 pass
         self.target=None
         self.preview_frame=None
+        self.retained_receipt=None
         self.pending_guide=None
         self.bar.set_guide_available(False)
         self.bar.set_preview(None)
@@ -269,6 +271,7 @@ class DesktopController:
                     self.events.put_nowait((generation,"selected",descriptor))
                     if pending_query:
                         self.events.put_nowait((generation,"transcript",pending_query))
+                    return True
         return self._start("launch",run,"acting","Launching verified isolated Chrome. Stop prevents any further action.",
                            "Local app launch only")
 
@@ -292,6 +295,7 @@ class DesktopController:
                     self.events.put_nowait((generation,"selected",descriptor))
                     if pending_text:
                         self.events.put_nowait((generation,"transcript",pending_text))
+                    return True
         return self._start("launch",run,"acting","Launching verified fresh Notepad. Stop prevents further action.",
                            "Local app launch only")
 
@@ -437,6 +441,8 @@ class DesktopController:
         if note_launch and expected_app is None:
             return (self._review_local_exact("notepad",note_launch.group(1)) if note_launch.group(1)
                     else self._confirm_launch_notepad())
+        if expected_app is None and re.fullmatch(r"(?:save|save as|save document|save to desktop|save kar do)[.!]?",objective.strip(),re.I):
+            return self._review_retained_save()
         if self.target is None or self.preview_frame is None:
             self._display("error","Select a fresh app and capture its local preview first.")
             return False
@@ -711,6 +717,14 @@ class DesktopController:
                         raise Rejected("No actual file digest verified.")
                     self._emit(generation,"idle","Native Notepad diagnostic PASSED: actual new file SHA-256 "+
                                result.frame.saved_sha256+". No Gemini request was made.")
+                elif (app=="chrome" or (app=="notepad" and path is None)) and not cancel.is_set():
+                    # Keep only verified local context, not action authority.
+                    # UI owns transferred target and exact immutable receipt.
+                    with self.lock:
+                        if generation==self.generation and not cancel.is_set():
+                            self.events.put_nowait((generation,"verified_context",(target,result)))
+                            target=None
+                return True
             except Rejected as exc:
                 raise Rejected("LOCAL-"+stage+": "+str(exc)) from None
             except Exception:
@@ -725,6 +739,88 @@ class DesktopController:
         return self._start("native-check" if diagnostic else "exact-task",run,"capturing",
                            "LOCAL-AUTHORIZED: Preparing one exact verified local task.","Local native task • no upload")
 
+    def _review_retained_save(self,*,consent_guard=lambda:True):
+        """Save one previously verified unsaved draft, not an existing arbitrary file."""
+        from .desktop_broker import DesktopReceipt
+        target=self.target
+        receipt=getattr(self,"retained_receipt",None)
+        if (self._busy() or target is None or target.identity.app!="notepad" or type(receipt) is not DesktopReceipt
+                or not receipt.completed or receipt.action.kind!="replace_text"
+                or receipt.frame.identity!=target.identity or receipt.frame.saved_path):
+            self._display("error","LOCAL-SAVE-CONTEXT: No current independently verified unsaved Notepad draft.")
+            return False
+        if not self.hotkey.available or not consent_guard():
+            self._display("paused","LOCAL-SAVE-REVIEW: Emergency shortcut unavailable or review changed.")
+            return False
+        parent=self._dialog_parent()
+        chosen=filedialog.asksaveasfilename(parent=parent,title="Choose a NEW .txt for the verified draft",
+                                            defaultextension=".txt",filetypes=[("Text files","*.txt")])
+        if not chosen:
+            return False
+        try:
+            path=str(_selected_path(chosen))
+            if Path(path).exists():
+                raise Rejected("Choose a new .txt; no overwrite.")
+        except Rejected as exc:
+            self._display("error","LOCAL-SAVE-PATH: "+str(exc))
+            return False
+        literal=receipt.frame.verified_text
+        if not messagebox.askyesno("Authorize one Save As of the verified draft?",
+            "Save the exact previously verified unsaved Notepad draft:\n"+literal+
+            "\n\nNew local .txt only:\n"+path+
+            "\n\nFresh native verification and actual Save As only. No typing replacement, cloud upload or overwrite. Continue?",
+            parent=parent):
+            return False
+        if not consent_guard() or self.target is not target or self.retained_receipt is not receipt:
+            self._display("paused","LOCAL-SAVE-REVIEW: Current draft or user review changed.")
+            return False
+        def run(cancel,generation):
+            from .desktop_runner import run_exact_scoped_task
+            activity=None
+            stage="FOCUS"
+            try:
+                self._foreground(target,cancel)
+                activity=ManualActivityGuard(self._manual_takeover)
+                stage="GUARD"
+                if not activity.start():
+                    raise Rejected("Manual input guard unavailable.")
+                if cancel.is_set():
+                    return
+                stage="CAPTURE"
+                preview=target.capture()
+                stage="BROKER"
+                auth=TaskAuthorization(target.identity,"notepad_save_draft",draft_text=literal,save_path=path,
+                                       max_actions=1,ttl_seconds=120)
+                broker=DesktopBroker(auth,target,prior_receipt=receipt)
+                if not self._bind_broker(broker,cancel,generation):
+                    return
+                stage="EXECUTE"
+                result=run_exact_scoped_task(broker,preview,
+                            lambda phase,msg,frame=None:self._emit(generation,phase,msg),
+                            guard_ok=lambda:activity.available)
+                if not result.completed or not result.frame.saved_sha256:
+                    raise Rejected("No verified actual Save As receipt.")
+                return True
+            except Rejected as exc:
+                raise Rejected("LOCAL-SAVE-"+stage+": "+str(exc)) from None
+            except Exception:
+                raise Rejected("LOCAL-SAVE-"+stage+": unexpected local failure. No further input.") from None
+            finally:
+                if activity:
+                    activity.close()
+                    while activity.pending:
+                        time.sleep(.1)
+                target.close()
+                with self.lock:
+                    if generation==self.generation and not cancel.is_set():
+                        self.events.put_nowait((generation,"detach_verified_context",target))
+        accepted=self._start("exact-task",run,"capturing","LOCAL-SAVE: Verifying prior draft and new approved output.","Local native Save As only")
+        if accepted:
+            # Single-use actual receipt; even a stopped attempt cannot be
+            # replayed via the UI. Fresh draft authorization is required.
+            self.retained_receipt=None
+        return accepted
+
     def native_check(self):
         return self._review_local_exact("notepad",
             "Aero Workbench real Notepad diagnostic.\nNative typing and Save As verification.",
@@ -738,10 +834,12 @@ class DesktopController:
         if frame.identity!=target.identity or action.point is None:
             self._display("error","Selected guide point is stale.")
             return False
+        label=action.text if len(action.text)<=60 and action.text.isprintable() else ""
+        guide_description=("Show this exact reviewed guide label (may be clipped): "+label+". " if label else "Show a ring-only marker. ")
         if not messagebox.askyesno("Show a temporary native desktop guide?",
-            "Highlight the verified suggested location in the selected app only. "
+            "Highlight the verified suggested location in the selected app only. "+guide_description+
             "No click or text input will occur. Focus the selected app after confirmation; "
-            "the highlight disappears on Stop, state change, focus loss or expiry.",
+            "the highlight disappears on Stop, state change, focus loss or within 4.5 seconds.",
             parent=self._dialog_parent()):
             return False
         from .desktop_guide import DesktopGuide
@@ -751,7 +849,7 @@ class DesktopController:
             fresh=target.capture()
             if cancel.is_set() or not _same_state(frame,fresh):
                 raise Rejected("Guide state changed. Request a fresh guide point.")
-            guide=DesktopGuide(hwnd,target,fresh,action,cancel=cancel)
+            guide=DesktopGuide(hwnd,target,fresh,action,cancel=cancel,label=label)
             try:
                 guide.show()
                 if not guide.visible:
@@ -964,8 +1062,23 @@ class DesktopController:
             except queue.Empty:
                 break
             if gen!=generation or gen!=self.generation or stopped or self.cancel.is_set():
+                if phase=="verified_context":
+                    message[0].close()
                 continue
-            if phase=="selected":
+            if phase=="verified_context":
+                retained,receipt=message
+                self._detach()
+                self.target=retained
+                self.retained_receipt=receipt
+                self.preview_frame=receipt.frame
+                self.bar.set_preview(receipt.frame.png)
+                result_name="unsaved Notepad draft" if retained.identity.app=="notepad" else "public Google search result"
+                self._display("idle","Verified "+result_name+" retained locally. New actions require new review; View refreshes current state.",
+                              "Verified local context • no upload")
+            elif phase=="detach_verified_context":
+                if self.target is message:
+                    self._detach()
+            elif phase=="selected":
                 self._install_target(message)
             elif phase=="guide_ready":
                 self.pending_guide=message

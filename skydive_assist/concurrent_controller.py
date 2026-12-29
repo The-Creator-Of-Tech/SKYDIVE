@@ -49,6 +49,8 @@ class ConcurrentDesktopController(DesktopController):
         self.proposal_ids=set()
         self.cancelled_proposals=set()
         self.pending_voice_task=None
+        self.scope_outcome=None
+        self.task_outcomes=queue.Queue(maxsize=32)
         self.live_session_number=0
         self.live_current="Stopped"
         self.task_current="No task"
@@ -203,14 +205,23 @@ class ConcurrentDesktopController(DesktopController):
                 or getattr(self,"scope_task_call",None) in self.cancelled_proposals):
             self.coordinator.cancel_action()
             self._revoke_screen()
+        approved_proposal=getattr(self,"scope_outcome",None)
         def wrapped(cancel,generation):
-            # Base cancellation event is also checked; coordinator separately
-            # stops the actual bound broker immediately.
+            # Only actual verified worker completion returns True. Neither a
+            # model proposal nor task launch/queue alone reports success.
+            status="failed"
             try:
                 if lease.cancel.is_set():
+                    status="cancelled"
                     return
-                fn(cancel,generation)
+                result=fn(cancel,generation)
+                status="cancelled" if lease.cancel.is_set() else "completed" if result is True else "failed"
+            except Exception:
+                status="cancelled" if lease.cancel.is_set() else "failed"
+                raise
             finally:
+                if approved_proposal is not None:
+                    self._queue_task_outcome(approved_proposal,status)
                 self.coordinator.finish(lease)
                 self._revoke_screen()
         accepted=super()._start(kind,wrapped,phase,message,privacy)
@@ -259,10 +270,13 @@ class ConcurrentDesktopController(DesktopController):
         from .live_guidance import LiveUserEvent
         if type(event) is LiveUserEvent and self.coordinator.current(lease) and event.kind in {"onset","reset_review"}:
             with self.proposal_lock:
+                stale_proposal=self.proposal
                 had_proposal=bool(self.proposal or self.displayed_proposal or self.pending_voice_task)
                 self.voice_revision+=1
                 self.proposal=None
                 self.pending_voice_task=None
+            if stale_proposal is not None:
+                self._queue_task_outcome(stale_proposal,"cancelled")
             if event.kind=="reset_review":
                 self.media_events.put((lease,"heard_reset",None))
             elif had_proposal:
@@ -287,6 +301,13 @@ class ConcurrentDesktopController(DesktopController):
         revision=self.voice_revision
         target=self.target
         selected=target.identity.app if target is not None else None
+        if request.intent=="save_notepad":
+            from .desktop_broker import DesktopReceipt
+            prior=getattr(self,"retained_receipt",None)
+            if (target is None or type(prior) is not DesktopReceipt or not prior.completed
+                    or prior.action.kind!="replace_text" or prior.frame.saved_path
+                    or prior.frame.identity!=target.identity):
+                return False
         if (review is None or review.text!=request.transcript or time.monotonic()-review.updated_at>20
                 or not match_task_to_transcript(request.intent,request.objective,review.text,selected)):
             return False
@@ -319,6 +340,31 @@ class ConcurrentDesktopController(DesktopController):
             self._invalidate_action()
         self.media_events.put((lease,"proposal_clear",None))
 
+    def _queue_task_outcome(self,proposal,status):
+        """Only local explicit review/worker completion creates a bounded result."""
+        from .live_guidance import LiveTaskOutcome
+        if status not in {"completed","failed","cancelled"}:
+            return
+        if (proposal.lease is not self.media_lease or not self.coordinator.current(proposal.lease)
+                or proposal.request.call_id in self.cancelled_proposals):
+            return
+        try:
+            self.task_outcomes.put_nowait((proposal.lease,LiveTaskOutcome(proposal.request.call_id,status)))
+        except queue.Full:
+            # Do not fabricate completion or block the native worker; UI
+            # still holds actual verified native status.
+            pass
+
+    def _next_task_outcome(self,lease):
+        while self.coordinator.current(lease):
+            try:
+                owner,outcome=self.task_outcomes.get_nowait()
+            except queue.Empty:
+                return None
+            if owner is lease and outcome.call_id not in self.cancelled_proposals:
+                return outcome
+        return None
+
     def _with_proposal_scope(self,proposal,fn):
         if not self._proposal_current(proposal):
             return False
@@ -346,17 +392,27 @@ class ConcurrentDesktopController(DesktopController):
         # changes this revision and disarms pending/active native work.
         self.scope_voice_revision=proposal.voice_revision
         self.scope_task_call=None
+        self.scope_outcome=proposal
+        accepted=False
         try:
+            if req.intent=="save_notepad":
+                accepted=self._review_retained_save(consent_guard=lambda:self._proposal_current(proposal))
+                return accepted
             if req.intent.startswith("open_"):
                 launch=self._confirm_launch_notepad if expected=="notepad" else self._confirm_launch_chrome
-                return launch(consent_guard=lambda:self._proposal_current(proposal))
+                accepted=launch(consent_guard=lambda:self._proposal_current(proposal))
+                return accepted
             save_requested=expected=="notepad" and any(word in req.transcript.casefold()
                                                    for word in ("save","सेव","सहेज"))
-            return self._review_local_exact(expected,req.objective,save_requested=save_requested,
+            accepted=self._review_local_exact(expected,req.objective,save_requested=save_requested,
                         consent_guard=lambda:self._proposal_current(proposal))
+            return accepted
         finally:
+            if not accepted:
+                self._queue_task_outcome(proposal,"cancelled")
             self.scope_voice_revision=None
             self.scope_task_call=None
+            self.scope_outcome=None
 
     def _show_heard(self,text,proposal=None):
         self.bar.set_heard_review(text,proposal)
@@ -382,11 +438,14 @@ class ConcurrentDesktopController(DesktopController):
             if (not self._proposal_current(proposed) or current is None
                     or current.revision!=proposed.heard_revision
                     or time.monotonic()-current.updated_at>20):
+                self._queue_task_outcome(proposed,"cancelled")
                 return False
         try:
             value=self.coordinator.reviewed_text(self.media_lease,
                        proposed.heard_revision if proposed else self.heard.revision)
         except Rejected:
+            if proposed:
+                self._queue_task_outcome(proposed,"cancelled")
             return False
         self.heard=None
         self.displayed_proposal=None
@@ -469,7 +528,7 @@ class ConcurrentDesktopController(DesktopController):
         # Separate explicit consent for input transcripts and any task sharing.
         if transcript and not messagebox.askyesno("Consent to reviewed voice corrections?",
             ("Gemini can propose supported desktop tasks for your review. Proposals are held only in memory and never grant task authority. "
-             "You must review and authorize actual work. " if task_mode else "Input transcription only; no model task requests are enabled. ")
+             "You must review and authorize actual work. Only bounded verified completed/failed/cancelled status is returned to Live, never file paths or document text. " if task_mode else "Input transcription only; no model task requests are enabled. ")
             +"Actual input speech fragments may stop an active task. If a screen is attached, later separately authorized tasks in that exact app "
             "may share their verified current frames. Voice remains active if screen sharing pauses. Continue?",
             parent=self._dialog_parent()):
@@ -493,6 +552,11 @@ class ConcurrentDesktopController(DesktopController):
             self.proposal_ids.clear()
             self.cancelled_proposals.clear()
             self.pending_voice_task=None
+        while True:
+            try:
+                self.task_outcomes.get_nowait()
+            except queue.Empty:
+                break
         self.live_session_number+=1
         self.live_current=f"#{self.live_session_number} Connecting: "+("task review" if task_mode else "transcript only" if transcript else "compatibility voice")
         self._remember(f"[Live #{self.live_session_number}] New session started; previous entries are historical.")
@@ -526,7 +590,8 @@ class ConcurrentDesktopController(DesktopController):
                          allow_paused_frames=attached,
                          screen_guard=(lambda png:self._screen_delivery(lease,png)) if attached else None,
                          task_request=(lambda req:self._on_task_request(lease,req)) if task_mode else None,
-                         task_cancel=(lambda cid:self._on_task_cancel(lease,cid)) if task_mode else None)
+                         task_cancel=(lambda cid:self._on_task_cancel(lease,cid)) if task_mode else None,
+                         task_outcome=(lambda:self._next_task_outcome(lease)) if task_mode else None)
             except Exception as exc:
                 if not lease.cancel.is_set():
                     detail=(f"LIVE-{exc.stage.upper()}/{exc.category.upper()}"

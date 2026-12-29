@@ -52,7 +52,7 @@ class NativeTests(unittest.TestCase):
 
     def test_real_console_approval_flow(self):
         import tkinter as tk
-        from skydive_assist.__main__ import Console
+        from skydive_assist.legacy_console import Console
         root = tk.Tk()
         console = Console(root)
         try:

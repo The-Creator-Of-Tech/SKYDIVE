@@ -1,107 +1,129 @@
-# Aero Workbench — independent desktop-assistant candidate
+# Aero Workbench — independent SKYDIVE desktop assistant
 
-A Windows-first, local-first exploration of publicly documented computer-assistance workflows. This is **original, unaffiliated software**, not OpenAI Skydive, a fork, a copy of its model, or an official OpenAI product. The repository name reflects the research subject.
+Original, unaffiliated Windows-first software inspired by publicly documented
+desktop-assistance workflows. It is not OpenAI Skydive, a model copy, or a
+stable production release. The objective is comparable useful interaction;
+current parity and physical verification are incomplete.
 
-**Scope:** An actual native, app-owned practice workspace with an editable non-sensitive multiline scratch document (up to 8,000 characters) and counter. It does not provide general desktop/browser automation, arbitrary files, email, settings or payment workflows. An optional restricted target supports a newly launched compatible classic Notepad blank draft, not existing documents. You can still use the scratch workspace manually. The native actions are delivered directly to verified Windows controls (button activation and note replacement), not global mouse/keyboard injection. Nothing is automatically executed by a model.
+## Download and install
 
-## Quick start (Windows 11 / supported Windows 10)
+**Latest hash-verified diagnostic prerelease:** [v0.3.5-diagnostic](https://github.com/The-Creator-Of-Tech/SKYDIVE/releases/tag/v0.3.5-diagnostic).
 
-1. Install official [Python 3.12 for Windows](https://www.python.org/downloads/) with the Windows Python launcher. No administrator rights are needed for this project.
-2. Clone or download this repository and open PowerShell in its folder.
-3. Run:
+Download the Windows x64 installer from the Assets section. It bundles the
+Python runtime and voice/native dependencies; no manual Python setup is
+needed. It is a per-user diagnostic installer, not a signed-publisher or
+production-readiness claim. Close earlier Aero instances before installing.
+
+- [Actual hosted installed lifecycle run](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52546023921)
+- [Separate candidate checks — failed native/legacy gates; portable passed](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52546023891)
+- [Detailed v0.3.5 actual diagnostic and known limits](docs/LOCAL-VERIFICATION-035.md)
+- [Independent reference parity audit: exact v0.3.5 historical snapshot](docs/PARITY-AUDIT-035.md)
+
+## First real local verification (no API key needed)
+
+Open Aero Workbench. The floating bar is the compact interface. Press
+**Ctrl+Alt+Shift+O** to expose the normal accessible Controls window, or start
+**Aero Workbench Controls** from the Start menu when no instance is running.
+
+Click **Run local Notepad test (no AI)**. Select/launch a provably fresh blank
+Notepad, choose a new .txt output file, and approve the exact synthetic
+text/app/path once. No preceding Target/View is needed. Actual selected-app
+focus, capture, typed draft, native Save As and readback/digest must succeed
+before the app reports PASSED. If a native stage fails, record its precise
+LOCAL-/NP-/VIEW- diagnostic. The actual file is never created by a hidden
+export or shadow write.
+
+For explicit known typed requests such as “Open Notepad and type hello world”
+or “Open Chrome and search Python tutorials”, review the exact local scope.
+The separate native broker verifies each action. Unknown apps, commands,
+credentials, unrelated windows, message sending, payments, overwrite and
+unapproved external actions are excluded.
+
+## Optional Gemini voice and selected-app guidance
+
+Enter your own key in the local Settings wizard. It remains process-local;
+do not paste it into code, chat, screenshots, logs or GitHub. Google's
+[Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) and project
+eligibility/quotas apply; no unlimited free claim or paid fallback.
+
+Choose Live:
+- **Voice + reviewed spoken tasks (Gemini task requests)** — genuine
+  public Gemini Live input audio and nonblocking reviewed function proposals
+  for bounded supported tasks, not unrestricted native authority.
+- **Voice + transcript only** — diagnostic without model task requests.
+- **Voice only — compatibility** — audio-only, no transcription/tools/screen.
+- Optional selected-app screen sharing requires explicit local preview
+  review; app-only frames are bounded and stop on revoked scope.
+
+Speak an exact supported request, review the heard/model proposal and
+authorize the local task scope shown. Routine exact native steps do not
+require a separate Gemini planner request or per-click confirmation.
+Provider availability and physical task success are not established by
+portable tests. Use Settings' **Check configured key access** only for a
+single explicit metadata check; HTTP 200 does not prove Live access.
+
+Stop or **Ctrl+Alt+Shift+Esc** disarms further work independently of provider.
+Physical user input has priority. In-flight OS/network operations cannot be
+recalled. No background recording, broad full-desktop upload or arbitrary
+model code. The supported scope is verified isolated Chrome public search,
+fresh blank modern Notepad literal text/new-file Save As, and bounded
+selected-app preview/guide; not arbitrary apps, unrestricted browsing or
+full cross-app autonomous parity.
+
+## Develop from source
+
+Windows 11, standard non-elevated account, Python 3.12 x64:
 
     .\install.ps1
     .\start.ps1
+    # or:
+    .\start.ps1 -Controls
 
-   The installer creates a local virtual environment, installs core dependencies and runs actual tests. If PowerShell policy prevents launching scripts, review the scripts and run the equivalent commands yourself rather than disabling policy:
+Active Live dependencies are installed by default. Optional local Vosk speech
+dependencies require `-Voice` and a user-supplied suitable model; the project
+does not automatically download one or bypass provider requirements.
 
-    py -3.12 -m venv .venv
-    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-    .\.venv\Scripts\python.exe -m unittest discover -s tests -v
-    .\.venv\Scripts\python.exe -m skydive_assist
+The active source entry is `python -m skydive_assist` (add `--controls` for
+regular controls), not the retired practice console. The installed package
+uses the same active controller. Build packaging locally only if you need
+development, or use the verified hosted installer above.
 
-4. Select workspace. A separate visible native Windows app opens.
-5. Capture preview. Only that app's client surface is captured. Inspect it.
-6. In offline mode type "click count", "click reset", or "type hello".
-7. Request a suggestion. Optional session guidance preferences (for example, language/style) are sent with AI requests, not persisted and never override the control boundary. The highlighted control and precise action are shown; guidance-only responses can include preview-only points. Nothing happens without action approval.
-8. Approve the action, then Capture preview again to inspect the result. Each approval is single-use, expires after 20 seconds, and is rejected if the target, known native note/counter state or control layout changed. Harmless caret/focus painting does not invalidate otherwise identical known native state.
-9. Pause / take over lets you operate the workspace directly; Escape or Stop invalidates pending actions and disarms microphone capture. Re-select / resume and capture again to continue.
-10. Close the console to close its ephemeral workspace. To work with a real local document, click Open text (manual), choose a non-sensitive UTF-8 .txt file, and confirm replacement of the current note. After editing, click Save new text (manual) and choose a new .txt filename. These file operations are entirely user-initiated; the model cannot call them. Existing files will not be overwritten. The session pauses for file dialogs; resume and capture again afterwards. Without manual export, workspace content is discarded on close.
+## Testing and evidence
 
-## Optional actual classic Notepad text control
+    python -m tests.suite all
+    python -m tests.suite active
+    python -m tests.suite legacy
 
-Click New classic Notepad and review the consent to launch a **new blank English classic Notepad**. This is a separate genuine Windows system application, not the bundled workspace. The app attaches only to the exact newly launched process, one plain writable native Edit control, and the original blank-document title (with at most its unsaved marker). Only approved whole-note replacement is supported, with undoable native Edit replacement, text readback and modified-state verification. Count/reset click actions do not exist in this target.
+All-suite tests, active Windows controller checks, historical fixture checks,
+and real external native desktop checks have distinct CI evidence. The
+historical practice-only marker and fixture tests remain visible as their own
+regression job. They are not shipped user workflows and their known failures
+must not be counted as passed active/native functionality. Old documentation
+is preserved only in [historical archive](docs/LEGACY-PRACTICE-0.2.md).
 
-Do not use Notepad Open, New or Save while this target is attached; Stop/detach first, then save manually in Notepad. Modern packaged Notepad, localized titles, existing or restored documents, modal dialogs and unsupported editor controls fail closed. The console never attaches arbitrary windows or closes/automatically saves Notepad; the draft remains yours. A title alone cannot fully establish document provenance if the user manually navigates inside the same app, which is why the workflow is explicitly restricted to the new blank draft and each action requires review. The app-owned workspace remains the primary supported mode.
+Actual native external tests are opt-in on compatible interactive standard-user
+Windows desktops using designated synthetic data. Hosted elevated/server or
+ARM64 environments can be genuinely blocked. A successful package lifecycle
+or mocked/portable test does not prove real provider, microphone, desktop
+actions, user task success, performance or parity. See the versioned evidence
+and parity reports rather than extrapolating.
 
-## Optional read-only visual guidance of compatible Windows apps
+This is ongoing independent research and engineering on the dedicated
+candidate branch. The default branch is not a claim of completed parity.
 
-Open a non-sensitive compatible English classic Paint blank canvas or classic Calculator window yourself, then click "Guide selected app". The selection list shows only fixed-title metadata from verified same-user, same-session, non-elevated system executable windows. Modern packaged apps, saved Paint filenames, modal/disabled/minimized/ambiguous windows and unrelated applications are not accepted. Selecting a target does not capture pixels. Click Capture preview explicitly, inspect the actual selected client-area screenshot, then choose Gemini (or another configured visual provider) and approve its separate transmission prompt. Only guidance text can result; no write, click, type, menu action or file operation is available for these windows. A blank Paint canvas may still contain user-pasted content: preview carefully and never share sensitive images. This is not full-monitor or arbitrary desktop observation.
+## Current development candidate (0.3.6)
 
-## Actual AI inference (Google Gemini preferred, optional)
+The next isolated source candidate retains actual verified local search
+results or an unsaved draft as selected-app context, without retaining any
+execution authority. A reviewed follow-up Save As can use a single genuine
+one-use prior verified-draft receipt and the exact original target, with a
+new user-chosen local .txt path and fresh native revalidation. It cannot
+open or overwrite an existing document. The opt-in Live task protocol can
+return only a bounded completed/failed/cancelled status tied to the exact
+original function call; native completion requires actual verified receipt.
+No draft text, pathname or raw screenshot accompanies that outcome.
 
-Offline mode is deterministic and works without an account. The screenshot may show only the visible portion of a long note; it is not whole-document AI analysis. It is not claimed to be AI or to support arbitrary natural-language requests.
-
-- **Google Gemini Developer API:** Obtain your own API key from official [Google AI Studio](https://aistudio.google.com/api-keys), configure GEMINI_API_KEY in your local environment, choose Provider = gemini, and use the suggested configurable model ID gemini-3.5-flash-lite (check model availability for your project). For eligible projects, certain models have a limited free tier; no unlimited or guaranteed-free claim is made. Check [Google pricing](https://ai.google.dev/gemini-api/docs/pricing) and [rate limits](https://ai.google.dev/gemini-api/docs/rate-limits). Google's free tier can use submitted content to improve its products. The app requires explicit consent for the single app-only screenshot and prompt before every official generateContent API request. No key is stored in this repository. Suggest action is snapshot inference with optional local speech transcription. The separate Gemini Live guidance mode below is for spoken guidance, not automated actions. Example ephemeral PowerShell setup (type the API key at the secure prompt, never paste it into a chat or code file):
-
-    $secret = Read-Host "Enter your Gemini API key" -AsSecureString
-    $env:GEMINI_API_KEY = [System.Net.NetworkCredential]::new("", $secret).Password
-    .\start.ps1
-    Remove-Item Env:\GEMINI_API_KEY
-
-- **Local Ollama:** Install Ollama separately from its official distribution, start its service on localhost and obtain a vision-capable model compatible with its documented chat endpoint. Choose Provider = ollama and enter the model's exact name. The exact app-only snapshot and request are sent to 127.0.0.1:11434. The application accepts only one JSON suggestion, validates it locally, and waits for approval. An unsupported model or connection failure is shown as an error. There is no fallback model or fabricated output.
-- **OpenAI public API:** Set your own OPENAI_API_KEY environment variable outside this app and choose an image-capable, JSON-output-capable model enabled for your API account. Choose Provider = openai. A confirmation describes the exact snapshot and text being sent to api.openai.com and possible API charges. Do not send sensitive or personal content; select the isolated practice workspace only. No key is saved by this project. A ChatGPT subscription does not imply API entitlement.
-- Model output is treated as untrusted, not authority. Only the three defined practice controls can be operated, after explicit human review and approval. Guidance-only results are display text and execute nothing.
-
-See [Gemini official API reference](https://ai.google.dev/api/generate-content), [image understanding](https://ai.google.dev/gemini-api/docs/image-understanding), [public OpenAI API documentation](https://platform.openai.com/docs/guides/images-vision) and [Ollama chat API documentation](https://docs.ollama.com/api/chat). Live provider quality, response time and particular model compatibility require the user's configured service; portable tests use injected test responses explicitly identified as test doubles. No live provider credential is embedded or required for offline mode.
-
-## Optional Gemini Live spoken guidance
-
-Run .\install.ps1 -LiveVoice to install local audio support (core dependencies include the WebSocket client). Set GEMINI_API_KEY as described above. Capture the app-owned practice workspace and explicitly enable mic. Click "Gemini Live guidance (30 sec)" and review the separate media consent. The application uses the official documented Gemini Live BidiGenerateContent API with model gemini-live-1, where eligible. By default it sends **one approved snapshot**, streams microphone PCM for up to 30 seconds (including connection setup), and plays the returned spoken audio. For the app-owned workspace only, explicitly check "Live app screen updates (~1 FPS)" and approve the separate continuous-media disclosure to include changing app-only snapshots, at most one per second. Every sample revalidates the exact target identity and control layout, and focus must remain within the selected workspace or console at each sample (other-window focus, changes or timeout stop streaming). The latest approved app capture can be shown in the console without enabling actions. No background, full-screen or other-window capture is available. Static Live guidance can also use an explicitly approved compatible read-only window or fresh classic Notepad draft. These sampled updates are not continuous video or a duplicate of Skydive inference.
-
-Live guidance pauses all action approvals and blocks target changes, resume, capture and file dialogs until its worker has closed. A separate persistent microphone indicator shows when a media worker is active or being cancelled. It has no tools or desktop controls. Stop, Pause or Mute cancels pending media work and playback; resume and capture again for separately reviewed action suggestions. No audio files are saved. Use headphones because there is no echo cancellation. Driver operations may delay cleanup; a native capture already in progress may finish after Stop but its late result is discarded, never transmitted, and subsequent capture/stream attempts are blocked until it returns. No data can be recalled after authorized transfer. Check model availability, microphone/speaker permissions, Google pricing and data-use terms. Real provider/account and speaker/mic testing require authorized hardware and credentials; protocol and cancellation tests use test doubles, explicitly not a live-provider pass.
-
-Official [Gemini Live API](https://aistudio.google.com/api-reference/live/bidi-generate-content).
-
-## Optional local speech-to-action input
-
-Run .\install.ps1 -Voice to add local speech dependencies. Obtain an appropriate language model from the official [Vosk models list](https://alphacephei.com/vosk/models), unpack it locally, and select its directory. Enable mic, press Record 5 sec, then inspect/edit the actual local transcript. Nothing is submitted until you click Suggest action. Mute or Stop cancels pending recording; no audio files are saved or sent. Requires an available microphone, a matching model and OS audio permissions. Live microphone/model performance is not verified by the cloud suite.
-
-## Tests and limitations
-
-    python -m unittest discover -s tests -v
-
-Portable unit tests exercise immutable action proposals, cancellation, replay prevention, stale captures, provider request shape, remote consent, and strict input handling, and real local UTF-8 file roundtrip with no overwrite. Windows-only integration tests launch the actual native fixture, capture real pixels, use native Windows messages on the selected controls, and read back real state. A separate console integration test exercises the installed application entry path through its UI methods. Windows tests are skipped on Linux; a skip is not a pass. Separate opt-in external classic Notepad and read-only Paint/Calculator native tests run in hosted Windows CI; unsupported classic UIs skip explicitly rather than passing. No support claim may rely on a skip.
-
-The feature comparison and acceptance gates are in [docs/COMPARISON.md](docs/COMPARISON.md). The control boundary and threat model are in [docs/SECURITY.md](docs/SECURITY.md). This is a bounded engineering candidate. It is neither a full-purpose desktop automation platform nor a parity or production-readiness claim.
-
-To uninstall, close the app and delete the cloned project folder (including its .venv). Optional speech models/Ollama are separate installations; remove them separately only if you do not use them for other work.
-
-### Windows packaged candidate (0.2.0)
-
-The isolated Windows packaging workflow builds an unsigned x64 per-user setup
-executable, including Python and the native workspace runtime, so a successful
-artifact needs no separately installed Python. The workflow tests fresh install,
-installed frozen GUI, verified native document revisions/export, exit, and
-scoped uninstall before uploading an artifact. **Do not assume a passing
-installer until the exact workflow run is green.** Use only the successful
-run's artifact; do not bypass SmartScreen. The setup wizard can continue offline
-or accept your own Gemini key for this process only. The Vosk model is separate.
-See [Windows acceptance matrix](docs/ACCEPTANCE-WINDOWS.md).
-
-## Real selected-desktop candidate (0.3.0)
-
-The new isolated candidate uses the actual floating desktop task controller,
-not the practice workspace, as the default installed and source entrypoint.
-See the [real desktop task scope, consent, verification and limitations](docs/REAL-DESKTOP-CANDIDATE.md).
-The earlier 0.2 proof is historical; this candidate requires its own exact
-native, package and physical workflow results. Do not claim full Skydive parity.
-
-### P0 standalone Gemini Live repair (0.3.1 candidate)
-
-The Live button now defaults to a separately consented **voice-only** session:
-no selected app or screenshot prerequisite. Optional screen attachment needs
-an explicitly reviewed local preview. See [Live setup, diagnostics and test
-boundaries](docs/GEMINI-LIVE-P0.md). This removes the earlier local gate, but
-real two-way speech on Windows with the user's own key is required before
-declaring P0 resolved.
+Actual teaching marker primitives are independent of the legacy practice
+console, with an optional explicitly approved clipped short label. These
+are source-level improvements pending exact build/native/provider evidence.
+See [context and follow-up scope](docs/CONTEXT-FOLLOWUP-036.md).

@@ -10,6 +10,8 @@ class VoiceReviewTests(unittest.TestCase):
         self.assertTrue(match("open_chrome","","Chrome kholo"))
         self.assertTrue(match("open_notepad","","Notepad kholna"))
         self.assertTrue(match("notepad_draft","hello","Notepad me hello likho"))
+        self.assertTrue(match("save_notepad","","Desktop par save kar do","notepad"))
+        self.assertFalse(match("save_notepad","","save kar do","chrome"))
     def test_reject_model_fabrication_and_unsupported(self):
         self.assertFalse(match("notepad_draft","secret invented","Type hello world","notepad"))
         self.assertFalse(match("open_notepad","","What is the weather?"))

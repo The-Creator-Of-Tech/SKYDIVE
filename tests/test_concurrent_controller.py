@@ -38,6 +38,8 @@ class ConcurrentControllerTests(unittest.TestCase):
         c.proposal_ids=set()
         c.cancelled_proposals=set()
         c.pending_voice_task=None
+        c.scope_outcome=None
+        c.task_outcomes=queue.Queue(maxsize=32)
         c.target=None
         c._busy=Mock(return_value=False)
         c.broker=Mock()
@@ -132,6 +134,33 @@ class ConcurrentControllerTests(unittest.TestCase):
         self.assertEqual(c._review_local_exact.call_args.args,("notepad","hello"))
         self.assertFalse(c._review_local_exact.call_args.kwargs["save_requested"])
         c.submit.assert_not_called()
+    def test_worker_only_reports_bounded_verified_final_outcome(self):
+        from unittest.mock import patch
+        from skydive_assist.live_guidance import LiveTaskRequest,LiveTaskOutcome
+        c=self.controller()
+        c.closing=False
+        c._revoke_screen=Mock()
+        c.media_target=None
+        c.coordinator.finish(c.action_lease)
+        req=LiveTaskRequest("call-1","notepad_draft","hello","Open Notepad and type hello")
+        c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial",req.transcript))
+        self.assertTrue(c._on_task_request(c.media_lease,req))
+        c.scope_outcome=c.proposal
+        self.assertIsNone(c._next_task_outcome(c.media_lease))
+        def actual_start(self,kind,fn,phase,message,privacy):
+            fn(c.action_lease.cancel,1)
+            return True
+        with patch("skydive_assist.desktop_app.DesktopController._start",actual_start):
+            self.assertTrue(c._start("exact-task",lambda cancel,gen:True,"acting","test","local"))
+        self.assertEqual(c._next_task_outcome(c.media_lease),LiveTaskOutcome("call-1","completed"))
+        self.assertIsNone(c._next_task_outcome(c.media_lease))
+    def test_save_proposal_without_verified_old_draft_rejected(self):
+        from skydive_assist.live_guidance import LiveTaskRequest
+        c=self.controller()
+        c.target=Mock()
+        c.target.identity.app="notepad"
+        c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial","Desktop par save kar do"))
+        self.assertFalse(c._on_task_request(c.media_lease,LiveTaskRequest("save","save_notepad","","Desktop par save kar do")))
     def test_manual_takeover_is_action_only_global_stop_both(self):
         c=self.controller()
         c._manual_takeover()
@@ -200,6 +229,8 @@ class LiveModeTests(unittest.TestCase):
         c.proposal_ids=set()
         c.cancelled_proposals=set()
         c.pending_voice_task=None
+        c.scope_outcome=None
+        c.task_outcomes=queue.Queue(maxsize=32)
         c.live_session_number=0
         c._remember=Mock()
         c._busy=Mock(return_value=False)
@@ -223,6 +254,7 @@ class LiveModeTests(unittest.TestCase):
             self.assertIsNone(run.call_args.kwargs["screen_guard"])
             self.assertIsNone(run.call_args.kwargs["task_request"])
             self.assertIsNone(run.call_args.kwargs["task_cancel"])
+            self.assertIsNone(run.call_args.kwargs["task_outcome"])
             consent.assert_not_called()
     def test_spoken_task_mode_requires_consent_and_is_not_silent_fallback(self):
         from unittest.mock import patch
@@ -242,6 +274,7 @@ class LiveModeTests(unittest.TestCase):
             self.assertTrue(callable(run.call_args.kwargs["user_event"]))
             self.assertTrue(callable(run.call_args.kwargs["task_request"]))
             self.assertTrue(callable(run.call_args.kwargs["task_cancel"]))
+            self.assertTrue(callable(run.call_args.kwargs["task_outcome"]))
             self.assertIsNone(run.call_args.args[1])
             run.assert_called_once()
     def test_transcript_diagnostic_has_no_task_tool(self):
@@ -255,3 +288,4 @@ class LiveModeTests(unittest.TestCase):
             self.assertTrue(callable(run.call_args.kwargs["user_event"]))
             self.assertIsNone(run.call_args.kwargs["task_request"])
             self.assertIsNone(run.call_args.kwargs["task_cancel"])
+            self.assertIsNone(run.call_args.kwargs["task_outcome"])

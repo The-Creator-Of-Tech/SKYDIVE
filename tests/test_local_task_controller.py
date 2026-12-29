@@ -1,6 +1,7 @@
 """Actual local controller/runner/broker routing; simulated UI/native test boundary only."""
 import threading
 import time
+import queue
 import unittest
 from unittest.mock import Mock,patch
 from skydive_assist.desktop_app import DesktopController
@@ -12,6 +13,10 @@ class LocalTaskControllerTests(unittest.TestCase):
         c=object.__new__(DesktopController)
         c.target=None
         c.preview_frame=None
+        c.retained_receipt=None
+        c.lock=threading.Lock()
+        c.generation=1
+        c.events=queue.Queue()
         c._busy=Mock(return_value=False)
         c.hotkey=Mock(available=True)
         c._dialog_parent=Mock()
@@ -43,6 +48,33 @@ class LocalTaskControllerTests(unittest.TestCase):
         self.assertTrue(target.saved_sha256)
         self.assertTrue(any("diagnostic PASSED" in call.args[2] for call in c._emit.call_args_list))
         remote.assert_not_called()
+        target.close.assert_called_once()
+    def test_actual_broker_retained_draft_then_independent_save_followup(self):
+        c=self.controller()
+        target=FakeTarget("notepad",time.monotonic)
+        target.close=Mock()
+        guard=Mock(available=True,pending=False)
+        guard.start.return_value=True
+        with patch("skydive_assist.desktop_app.messagebox.askyesno",return_value=True), \
+             patch("skydive_assist.desktop_native.DesktopTarget",return_value=target), \
+             patch("skydive_assist.desktop_app.ManualActivityGuard",return_value=guard):
+            self.assertTrue(c._review_local_exact("notepad","hello"))
+        _,kind,data=c.events.get_nowait()
+        self.assertEqual(kind,"verified_context")
+        retained,receipt=data
+        self.assertIs(retained,target)
+        self.assertTrue(receipt.completed)
+        self.assertEqual(receipt.action.kind,"replace_text")
+        target.close.assert_not_called()
+        c.target=retained
+        c.retained_receipt=receipt
+        with patch("skydive_assist.desktop_app.messagebox.askyesno",return_value=True), \
+             patch("skydive_assist.desktop_app.filedialog.asksaveasfilename",return_value=PATH), \
+             patch("skydive_assist.desktop_app._selected_path",return_value=PATH), \
+             patch("skydive_assist.desktop_app.ManualActivityGuard",return_value=guard):
+            self.assertTrue(c._review_retained_save())
+        self.assertEqual([item.kind for item in target.issued],["replace_text","save_as"])
+        self.assertIsNone(c.retained_receipt)
         target.close.assert_called_once()
     def test_declined_scope_never_starts_worker(self):
         c=self.controller()

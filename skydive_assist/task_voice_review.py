@@ -7,7 +7,7 @@ The user must still review actual text and authorize the real target scope.
 import re
 from dataclasses import dataclass
 
-_INTENTS={"open_notepad","open_chrome","notepad_draft","chrome_search"}
+_INTENTS={"open_notepad","open_chrome","notepad_draft","chrome_search","save_notepad"}
 _NOTE=("notepad","note pad","नोटपैड","नोट पैड")
 _CHROME=("chrome","क्रोम")
 _OPEN=("open","launch","start","kholo","khol","kholna","खोल","खोलो","खोलना")
@@ -35,6 +35,8 @@ def match_task_to_transcript(intent,objective,transcript,selected_app=None):
         return not literal and note and _contains_word(heard,_OPEN)
     if intent=="open_chrome":
         return not literal and chrome and _contains_word(heard,_OPEN)
+    if intent=="save_notepad":
+        return not literal and selected_app=="notepad" and _contains_word(heard,("save","सेव","सहेज","सहेजो"))
     # A proposal cannot invent unrelated typed content or a search query.
     # Require a literal substring of the current observed user transcript,
     # and a supported action indicated by those words.

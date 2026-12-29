@@ -15,6 +15,7 @@ import re
 import secrets
 import threading
 import time
+import weakref
 from typing import Protocol
 from urllib.parse import parse_qs, urlsplit
 
@@ -98,6 +99,56 @@ class DesktopReceipt:
     completed: bool
     action_count: int
     elapsed: float
+
+
+# A follow-up document save requires an actual previous broker receipt,
+# not merely a caller-created dataclass with plausible fields. Keep only weak
+# references to the exact successful receipt and its original native adapter.
+# No on-disk authority, document content storage or transferable token.
+_DRAFT_RECEIPTS = {}
+_DRAFT_RECEIPT_LOCK = threading.Lock()
+
+
+def _remember_unsaved_draft(receipt, target):
+    key = id(receipt)
+
+    def forget(ref):
+        with _DRAFT_RECEIPT_LOCK:
+            pair = _DRAFT_RECEIPTS.get(key)
+            if pair is not None and (pair[0] is ref or pair[1] is ref):
+                _DRAFT_RECEIPTS.pop(key, None)
+
+    try:
+        pair = (weakref.ref(receipt, forget), weakref.ref(target, forget))
+    except TypeError:
+        # A non-weak-referenceable adapter remains a valid one-task target,
+        # but cannot retain the exact adapter identity for a later task.
+        return
+    with _DRAFT_RECEIPT_LOCK:
+        _DRAFT_RECEIPTS[key] = pair
+
+
+def _consume_unsaved_draft(receipt, target, authorization):
+    if (type(receipt) is not DesktopReceipt or receipt.completed is not True
+            or type(receipt.action_count) is not int or receipt.action_count != 1
+            or type(receipt.frame) is not DesktopFrame
+            or receipt.frame.identity != authorization.identity
+            or type(receipt.action) is not DesktopAction
+            or receipt.action != DesktopAction("replace_text", "notepad_edit",
+                                               authorization.draft_text)
+            or receipt.frame.saved_path != "" or receipt.frame.saved_sha256 != ""
+            or receipt.frame.settled or receipt.frame.verified_url
+            or not _plain(receipt.frame.verified_text, 16000, multiline=True)
+            or _normalize_newlines(receipt.frame.verified_text)
+            != _normalize_newlines(authorization.draft_text)):
+        raise Rejected("Follow-up Save As requires the exact completed unsaved Notepad draft receipt.")
+    with _DRAFT_RECEIPT_LOCK:
+        pair = _DRAFT_RECEIPTS.get(id(receipt))
+        if pair is None or pair[0]() is not receipt or pair[1]() is not target:
+            raise Rejected("Prior draft receipt is not an unused broker-issued receipt for this exact target.")
+        # Consume when accepting the independent scope, not after dispatch:
+        # even two concurrently constructed follow-up brokers cannot reuse it.
+        _DRAFT_RECEIPTS.pop(id(receipt))
 
 
 class Target(Protocol):
@@ -199,6 +250,11 @@ def _validate_authorization(auth):
             raise Rejected("Authorize one literal blank Notepad draft and optional new local .txt path.")
         if auth.save_path is not None and auth.max_actions < 2:
             raise Rejected("A draft and Save As require at least two authorized actions.")
+    elif auth.intent == "notepad_save_draft":
+        if (auth.identity.app != "notepad" or auth.query is not None
+                or not _plain(auth.draft_text, 8000, multiline=True)
+                or not _safe_save_path(auth.save_path) or auth.max_actions != 1):
+            raise Rejected("Authorize one Save As of the verified unsaved draft to a new local .txt path.")
     else:
         raise Rejected("Unsupported desktop task authorization.")
 
@@ -283,10 +339,14 @@ class DesktopBroker:
     """
 
     def __init__(self, authorization: TaskAuthorization, target: Target,
-                 clock=time.monotonic):
+                 clock=time.monotonic, *, prior_receipt=None):
         _validate_authorization(authorization)
         if target.identity != authorization.identity:
             raise Rejected("Selected DesktopTarget does not match authorization.")
+        if authorization.intent == "notepad_save_draft":
+            _consume_unsaved_draft(prior_receipt, target, authorization)
+        elif prior_receipt is not None:
+            raise Rejected("A prior draft receipt is only valid for a follow-up Save As authorization.")
         self.authorization = authorization
         self.target = target
         self._clock = clock
@@ -297,7 +357,9 @@ class DesktopBroker:
         self._state = threading.Lock()
         self._epoch = 0
         self._current = None
-        self._seen = set()
+        # A prior verified receipt is evidence of the old task only. It
+        # must not count as this new task's fresh observation.
+        self._seen = {prior_receipt.frame.revision} if prior_receipt is not None else set()
         self._observations = self._attempts = self._action_count = self._stale = 0
         self._did_search = self._did_replace = self._did_save = False
         self._completed = False
@@ -343,6 +405,8 @@ class DesktopBroker:
             self._check(epoch, allow_complete=allow_complete)
             self._last_capture = self._clock()
             _validate_frame(observed, self.authorization.identity, self._last_capture)
+            if self.authorization.intent == "notepad_save_draft" and self._action_count == 0:
+                self._check_unsaved_draft(observed)
             if observed.revision in self._seen:
                 raise Rejected("Native desktop observation revision was reused.")
             self._seen.add(observed.revision)
@@ -396,11 +460,24 @@ class DesktopBroker:
         finally:
             self._lane.release()
 
+    def _check_unsaved_draft(self, frame):
+        if (frame.saved_path or frame.saved_sha256 or frame.settled or frame.verified_url
+                or _normalize_newlines(frame.verified_text)
+                != _normalize_newlines(self.authorization.draft_text)
+                or not any(a.id == "notepad_save" for a in frame.affordances)):
+            raise Rejected("Previously verified unsaved draft or Save As affordance changed; no input authorized.")
+
     def _authorize_action(self, action, frame):
         if (type(action) is not DesktopAction or not all(isinstance(v, str) for v in
                 (action.kind, action.target, action.text))):
             raise Rejected("Malformed model desktop proposal.")
         auth = self.authorization
+        if auth.intent == "notepad_save_draft":
+            if (action != DesktopAction("save_as", "notepad_save")
+                    or self._did_save or self._action_count != 0):
+                raise Rejected("Only one exact authorized follow-up Save As is allowed.")
+            self._check_unsaved_draft(frame)
+            return
         if action.kind == "done":
             if action.target or action.point is not None or (action.text and
                                                             not _plain(action.text, 600)):
@@ -515,8 +592,17 @@ class DesktopBroker:
                     self._completed = False
                     raise Rejected("Desktop task stopped before result delivery.")
                 self._current = result
-            return DesktopReceipt(result, action, self._completed, self._action_count,
-                                  self._clock() - self._started)
+                receipt = DesktopReceipt(result, action, self._completed, self._action_count,
+                                         self._clock() - self._started)
+                if (self.authorization.intent == "notepad_draft"
+                        and self.authorization.save_path is None
+                        and self._completed and self._action_count == 1
+                        and action == DesktopAction("replace_text", "notepad_edit",
+                                                    self.authorization.draft_text)
+                        and not result.saved_path and not result.saved_sha256
+                        and not result.settled and not result.verified_url):
+                    _remember_unsaved_draft(receipt, self.target)
+                return receipt
         except _Stale:
             self._stale += 1
             if self._stale > MAX_STALE_RETRIES:

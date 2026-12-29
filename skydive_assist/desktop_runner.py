@@ -259,6 +259,20 @@ def run_exact_scoped_task(broker, expected_preview, emit, guard_ok=lambda: True)
                  receipt.frame)
             return receipt
 
+        if auth.intent == "notepad_save_draft":
+            receipt = dispatch(DesktopAction("save_as", "notepad_save"), frame,
+                               "Previously verified draft readback checked. Performing the authorized new-file Save As.")
+            if (not receipt.completed or not broker.completed or receipt.action_count != 1
+                    or not receipt.frame.settled
+                    or not _same_path(receipt.frame.saved_path, auth.save_path)
+                    or _normalize_newlines(receipt.frame.verified_text) != _normalize_newlines(auth.draft_text)
+                    or receipt.frame.saved_sha256 not in _draft_hashes(auth.draft_text)):
+                raise Rejected("Actual follow-up Notepad Save As path and saved bytes were not verified.")
+            guard()
+            emit("idle", "Native follow-up Notepad Save As verified: exact new path and saved bytes SHA-256 " +
+                 receipt.frame.saved_sha256 + ". No Gemini request made.", receipt.frame)
+            return receipt
+
         if auth.intent != "notepad_draft":
             raise Rejected("Unsupported exact native task.")
         receipt = dispatch(DesktopAction("replace_text", "notepad_edit", auth.draft_text), frame,

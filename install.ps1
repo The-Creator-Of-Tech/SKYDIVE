@@ -1,4 +1,4 @@
-param([switch]$Voice, [switch]$LiveVoice)
+param([switch]$Voice, [switch]$LiveVoice, [switch]$LegacyRegression, [switch]$DependenciesOnly)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $hasPython = $false
@@ -21,10 +21,16 @@ if ($Voice) {
     & $python -m pip install --disable-pip-version-check -r requirements-voice.txt
     if ($LASTEXITCODE -ne 0) { throw 'Optional local speech installation failed.' }
 }
-if ($LiveVoice) {
-    & $python -m pip install --disable-pip-version-check -r requirements-live.txt
-    if ($LASTEXITCODE -ne 0) { throw 'Optional Live voice installation failed.' }
+# Active Live audio is a normal product dependency. -LiveVoice remains
+# accepted for compatibility with earlier source installation commands.
+& $python -m pip install --disable-pip-version-check -r requirements-live.txt
+if ($LASTEXITCODE -ne 0) { throw 'Live voice dependency installation failed.' }
+if (-not $DependenciesOnly) {
+    & $python -m tests.suite active
+    if ($LASTEXITCODE -ne 0) { throw 'Active product tests failed. Do not assume installation passed.' }
+    if ($LegacyRegression) {
+        & $python -m tests.suite legacy
+        if ($LASTEXITCODE -ne 0) { throw 'Historical retired practice tests failed; inspect separate regression evidence.' }
+    }
 }
-& $python -m unittest discover -s tests -v
-if ($LASTEXITCODE -ne 0) { throw 'Tests failed. Do not assume installation passed.' }
-Write-Output 'Aero Workbench installed in this folder. Start with .\start.ps1.'
+Write-Output 'Source dependencies installed. Start the active desktop controller with .\start.ps1 (or -Controls). Native/provider acceptance is separate.'
