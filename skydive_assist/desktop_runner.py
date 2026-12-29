@@ -193,3 +193,102 @@ def native_notepad_diagnostic(broker,expected_preview,emit,guard_ok=lambda:True)
         return result
     finally:
         broker.stop()
+
+
+def run_exact_scoped_task(broker, expected_preview, emit, guard_ok=lambda: True):
+    """Perform one explicitly reviewed literal task using only the real broker.
+
+    This deterministic path is not an automatic planner fallback or a remote
+    model capability. The caller must independently authorize the exact fresh
+    selected application, literal text/query, and optional new local path.
+    No provider calls are made. The trusted adapter and broker independently
+    verify actual native results; any uncertainty stops the one-task scope.
+    """
+    from .desktop_broker import (
+        DesktopFrame, DesktopReceipt, _draft_hashes, _normalize_newlines,
+        _same_path, _valid_public_search_url, _Stale,
+    )
+    if type(broker) is not DesktopBroker:
+        raise Rejected("Exact task requires the verified local desktop broker.")
+
+    def guard():
+        if broker.cancel.is_set():
+            raise Rejected("Desktop task stopped. No further actions authorized.")
+        try:
+            available = guard_ok() is True
+        except Exception:
+            available = False
+        if not available:
+            broker.stop()
+            raise Rejected("Manual activity guard unavailable. No further native input authorized.")
+
+    def dispatch(action, frame, message):
+        guard()
+        emit("acting", message, frame)
+        guard()
+        # Broker recaptures and revalidates semantic state immediately before
+        # actual native dispatch; no automatic stale retry on this path.
+        receipt = broker.step(action, frame)
+        guard()
+        if (type(receipt) is not DesktopReceipt or receipt.action != action or
+                receipt.frame.identity != broker.authorization.identity):
+            raise Rejected("Native task receipt did not match the authorized action.")
+        return receipt
+
+    try:
+        auth = broker.authorization
+        if type(expected_preview) is not DesktopFrame or expected_preview.identity != auth.identity:
+            raise Rejected("Review the exact selected app preview before authorizing a task.")
+        guard()
+        emit("capturing", "Checking the selected application's current native state.", None)
+        guard()
+        frame = broker.observe()
+        guard()
+        if not _same_state(expected_preview, frame):
+            raise Rejected("Selected app changed after consent. Review a fresh preview before any input.")
+
+        if auth.intent == "chrome_search":
+            receipt = dispatch(DesktopAction("search", "chrome_address", auth.query), frame,
+                               "Applying the exact authorized public Google search.")
+            if (not receipt.completed or not broker.completed or receipt.action_count != 1
+                    or not receipt.frame.settled
+                    or not _valid_public_search_url(receipt.frame.verified_url, auth.query)):
+                raise Rejected("Actual approved public search result was not verified.")
+            guard()
+            emit("idle", "Native Chrome search verified: exact approved query and settled result verified. No Gemini request made.",
+                 receipt.frame)
+            return receipt
+
+        if auth.intent != "notepad_draft":
+            raise Rejected("Unsupported exact native task.")
+        receipt = dispatch(DesktopAction("replace_text", "notepad_edit", auth.draft_text), frame,
+                           "Entering the exact authorized literal text in fresh Notepad.")
+        if (receipt.action_count != 1 or receipt.frame.saved_path or
+                _normalize_newlines(receipt.frame.verified_text) != _normalize_newlines(auth.draft_text)):
+            raise Rejected("Actual Notepad draft readback was not verified.")
+        if auth.save_path is None:
+            if not receipt.completed or not broker.completed:
+                raise Rejected("Native unsaved draft completion was not verified.")
+            guard()
+            emit("idle", "Native Notepad draft verified: exact text read back; unsaved as authorized. No Gemini request made.",
+                 receipt.frame)
+            return receipt
+
+        if receipt.completed or broker.completed:
+            raise Rejected("Notepad draft completed before the authorized Save As was verified.")
+        receipt = dispatch(DesktopAction("save_as", "notepad_save", ""), receipt.frame,
+                           "Draft readback verified. Performing the actual authorized new-file Save As.")
+        if (not receipt.completed or not broker.completed or receipt.action_count != 2
+                or not receipt.frame.settled
+                or not _same_path(receipt.frame.saved_path, auth.save_path)
+                or _normalize_newlines(receipt.frame.verified_text) != _normalize_newlines(auth.draft_text)
+                or receipt.frame.saved_sha256 not in _draft_hashes(auth.draft_text)):
+            raise Rejected("Actual Notepad Save As path and file bytes were not verified.")
+        guard()
+        emit("idle", "Native Notepad Save As verified: exact new path and saved bytes SHA-256 " +
+             receipt.frame.saved_sha256 + ". No Gemini request made.", receipt.frame)
+        return receipt
+    except _Stale:
+        raise Rejected("Selected app changed immediately before input. No further input authorized; review again.") from None
+    finally:
+        broker.stop()

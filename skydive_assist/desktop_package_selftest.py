@@ -103,6 +103,15 @@ def run_selftest(directory_value):
         if not controller.hotkey.available:
             raise Rejected("Global emergency stop registration unavailable; task execution disabled.")
         report["checks"].append("actual floating controller visible; global emergency shortcut registered")
+        controller.show_panel()
+        root.update()
+        if not root.winfo_viewable() or not controller.panel_native_button.winfo_viewable():
+            raise Rejected("Regular accessible controls and local task test button did not become visible.")
+        report["checks"].append("actual regular accessible controls and local diagnostic button visible")
+        controller.show_bar()
+        root.update()
+        if root.winfo_viewable() or not controller.bar.visible:
+            raise Rejected("Returning to compact controller did not restore normal primary surface.")
         try:
             data=own_bar_png(controller)
             with (directory/"floating-evidence.png").open("xb") as stream:

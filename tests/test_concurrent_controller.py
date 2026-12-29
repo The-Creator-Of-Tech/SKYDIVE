@@ -26,6 +26,7 @@ class ConcurrentControllerTests(unittest.TestCase):
         c.screen_ticket=None
         c.media_events=queue.Queue()
         c.bar=Mock()
+        c._display=Mock()
         c.submit=Mock(return_value=True)
         c.heard=None
         c.voice_revision=0
@@ -106,42 +107,31 @@ class ConcurrentControllerTests(unittest.TestCase):
         c.target=Mock()
         c.target.identity.app="notepad"
         c.preview_frame=Mock(identity=c.target.identity)
+        c._review_local_exact=Mock(return_value=True)
         req=LiveTaskRequest("one","notepad_draft","open chrome","Type open chrome in Notepad")
         c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial",req.transcript))
         self.assertTrue(c._on_task_request(c.media_lease,req))
         c.heard=c.coordinator.current_review(c.media_lease)
         c.displayed_proposal=c.proposal
-        c.submit.assert_not_called()
+        c._review_local_exact.assert_not_called()
         self.assertTrue(c.use_heard())
-        self.assertEqual(c.submit.call_args.args,("open chrome",))
-        self.assertEqual(c.submit.call_args.kwargs["expected_app"],"notepad")
-    def test_no_target_launch_then_local_capture_then_review_scope(self):
+        self.assertEqual(c._review_local_exact.call_args.args,("notepad","open chrome"))
+        c.submit.assert_not_called()
+    def test_no_target_review_once_routes_exact_local_scope_without_preview(self):
         from skydive_assist.live_guidance import LiveTaskRequest
         c=self.controller()
-        c.closing=False
-        c.phase="idle"
-        c._confirm_launch_notepad=Mock(return_value=True)
-        c._confirm_launch_chrome=Mock(return_value=True)
-        c.capture=Mock(return_value=True)
+        c._review_local_exact=Mock(return_value=True)
         req=LiveTaskRequest("one","notepad_draft","hello","Open Notepad and type hello")
         c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial",req.transcript))
         self.assertTrue(c._on_task_request(c.media_lease,req))
         c.heard=c.coordinator.current_review(c.media_lease)
         c.displayed_proposal=c.proposal
-        c._confirm_launch_notepad.assert_not_called()
+        c._review_local_exact.assert_not_called()
         self.assertTrue(c.use_heard())
-        c._confirm_launch_notepad.assert_called_once_with("hello")
+        c._review_local_exact.assert_called_once()
+        self.assertEqual(c._review_local_exact.call_args.args,("notepad","hello"))
+        self.assertFalse(c._review_local_exact.call_args.kwargs["save_requested"])
         c.submit.assert_not_called()
-        c.target=Mock()
-        c.target.identity.app="notepad"
-        c._advance_pending_voice()
-        c.capture.assert_called_once()
-        c.submit.assert_not_called()
-        c.preview_frame=Mock(identity=c.target.identity)
-        c._advance_pending_voice()
-        c.submit.assert_called_once()
-        self.assertEqual(c.submit.call_args.kwargs["expected_app"],"notepad")
-        self.assertIsNone(c.pending_voice_task)
     def test_manual_takeover_is_action_only_global_stop_both(self):
         c=self.controller()
         c._manual_takeover()

@@ -107,6 +107,38 @@ class DesktopNativeBoundaryTests(unittest.TestCase):
             readback.assert_not_called()
             capture.assert_not_called()
 
+    def test_native_editor_readback_fallback_requires_verified_handle(self):
+        edit=Mock()
+        with patch.object(adapter, "_verified_editor_handle", return_value=123), patch.object(
+                adapter, "_text_pattern", side_effect=RuntimeError("private provider error")), patch.object(
+                adapter.native.WorkspaceTarget, "_text", return_value="literal") as native_text:
+            self.assertEqual(adapter._editor_readback(edit,None,7,8), "literal")
+            native_text.assert_called_once_with(123)
+        with patch.object(adapter, "_verified_editor_handle", return_value=None), patch.object(
+                adapter, "_text_pattern", side_effect=RuntimeError("private provider error")), patch.object(
+                adapter.native.WorkspaceTarget, "_text") as native_text:
+            with self.assertRaisesRegex(Rejected, "NP-EDITOR-READ") as exc:
+                adapter._editor_readback(edit,None,7,8)
+            self.assertNotIn("private", str(exc.exception))
+            native_text.assert_not_called()
+
+    def test_ambiguous_editor_metadata_rejects_before_any_read(self):
+        first, second = Mock(), Mock()
+        with patch.object(adapter, "_visible_elements", side_effect=[[first],[second]]), patch.object(
+                adapter, "_element_safe"), patch.object(adapter, "_runtime", side_effect=[(1,),(2,)]), patch.object(
+                adapter, "_bounds", return_value=(0,0,800,600)), patch.object(
+                adapter, "_verified_editor_handle", side_effect=[123,None]), patch.object(
+                adapter, "_editor_readback") as readback:
+            with self.assertRaisesRegex(Rejected, "NP-EDITOR-AMBIGUOUS"):
+                adapter._notepad_editor_candidates(None,None,(0,0,800,600),7,8)
+            readback.assert_not_called()
+
+    def test_editor_stage_does_not_expose_provider_exception(self):
+        with patch.object(adapter, "_visible_elements", side_effect=RuntimeError("private raw data")):
+            with self.assertRaisesRegex(Rejected, "NP-EDITOR-ENUM") as exc:
+                adapter._notepad_editor_candidates(None,None,(0,0,800,600),7,8)
+            self.assertNotIn("private", str(exc.exception))
+
     def test_owned_launch_diagnostics_exclude_unrelated_roots(self):
         with patch.object(adapter.checks, "_visible_roots", return_value=[(10, 20), (11, 21)], create=True), patch.object(
                 adapter.checks, "_class", return_value=adapter._CHROME_CLASS, create=True) as cls, patch.object(

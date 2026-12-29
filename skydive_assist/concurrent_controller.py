@@ -77,8 +77,12 @@ class ConcurrentDesktopController(DesktopController):
         self._compose()
 
     def _current_labels(self):
-        self.bar.set_current_status(getattr(self,"live_current","Stopped"),
-                                    getattr(self,"task_current","No task"))
+        live=getattr(self,"live_current","Stopped")
+        task=getattr(self,"task_current","No task")
+        self.bar.set_current_status(live,task)
+        if hasattr(self,"panel_live_status"):
+            self.panel_live_status.set("Current Live: "+live)
+            self.panel_task_status.set("Current task: "+task)
 
     def _remember(self,text):
         stamp=time.strftime("%H:%M:%S")
@@ -326,54 +330,46 @@ class ConcurrentDesktopController(DesktopController):
             self.scope_voice_revision=None
             self.scope_task_call=None
 
+    def native_check(self):
+        if self._media_busy():
+            self._display("paused","LOCAL-TEST: Stop Live first to isolate the actual local Notepad diagnostic.")
+            return False
+        return super().native_check()
+
     def _begin_proposed_task(self,proposal):
         req=proposal.request
         expected="notepad" if req.intent in {"notepad_draft","open_notepad"} else "chrome"
-        literal=req.objective
-        launch=(self._confirm_launch_notepad if expected=="notepad" else self._confirm_launch_chrome)
-        if req.intent.startswith("open_"):
-            return self._with_proposal_scope(proposal,lambda:launch())
-        if self.target is not None and self.target.identity.app==expected:
-            if self.preview_frame is not None and self.preview_frame.identity==self.target.identity:
-                return self.submit(literal,expected_app=expected,reviewed_proposal=proposal)
-            # Explicit Review proposed task opens a fresh local preview before
-            # showing the ordinary exact task scope. No provider upload yet.
-            self.pending_voice_task=(proposal,"capture",self.target)
-            if not self._with_proposal_scope(proposal,self.capture):
-                self.pending_voice_task=None
-                return False
-            return True
-        old=self.target
-        self.pending_voice_task=(proposal,"launch",old)
-        if not self._with_proposal_scope(proposal,lambda:launch(literal)):
-            self.pending_voice_task=None
+        if not self._proposal_current(proposal):
             return False
-        return True
+        # Exact task authority is copied out of the voice lease only after
+        # the user's independent final local review. Any new speech still
+        # changes this revision and disarms pending/active native work.
+        self.scope_voice_revision=proposal.voice_revision
+        self.scope_task_call=None
+        try:
+            if req.intent.startswith("open_"):
+                launch=self._confirm_launch_notepad if expected=="notepad" else self._confirm_launch_chrome
+                return launch(consent_guard=lambda:self._proposal_current(proposal))
+            save_requested=expected=="notepad" and any(word in req.transcript.casefold()
+                                                   for word in ("save","सेव","सहेज"))
+            return self._review_local_exact(expected,req.objective,save_requested=save_requested,
+                        consent_guard=lambda:self._proposal_current(proposal))
+        finally:
+            self.scope_voice_revision=None
+            self.scope_task_call=None
 
-    def _advance_pending_voice(self):
-        pending=self.pending_voice_task
-        if not pending or self._busy() or self.closing:
-            return
-        proposal,stage,old=pending
-        if not self._proposal_current(proposal) or self.phase in {"error","paused","stopped","stopping"}:
-            self.pending_voice_task=None
-            return
-        expected="notepad" if proposal.request.intent=="notepad_draft" else "chrome"
-        if stage=="launch":
-            if self.target is None or self.target is old or self.target.identity.app!=expected:
-                self.pending_voice_task=None
-                return
-            self.pending_voice_task=(proposal,"capture",self.target)
-            if not self._with_proposal_scope(proposal,self.capture):
-                self.pending_voice_task=None
-        elif stage=="capture":
-            self.pending_voice_task=None
-            if (self.target is old and self.preview_frame is not None
-                    and self.preview_frame.identity==self.target.identity):
-                self.submit(proposal.request.objective,expected_app=expected,reviewed_proposal=proposal)
+    def _show_heard(self,text,proposal=None):
+        self.bar.set_heard_review(text,proposal)
+        if hasattr(self,"panel_heard_status"):
+            value="Heard: "+str(text)[:220] if text else "Heard/proposed task: none"
+            if proposal:
+                value+="\nAI proposed (not executed): "+str(proposal)[:180]
+            self.panel_heard_status.set(value)
+            self.panel_review_button.configure(state="normal" if text else "disabled")
 
     def use_heard(self):
         if not self.heard or not self.media_lease or self._busy():
+            self._display("paused","REVIEW: No current heard task is ready, or native task cleanup is active.")
             return False
         with self.proposal_lock:
             proposed=self.displayed_proposal
@@ -394,7 +390,7 @@ class ConcurrentDesktopController(DesktopController):
             return False
         self.heard=None
         self.displayed_proposal=None
-        self.bar.set_heard_review(None)
+        self._show_heard(None)
         self.bar.set_input(proposed.request.objective if proposed else value)
         if proposed:
             return self._begin_proposed_task(proposed)
@@ -593,7 +589,7 @@ class ConcurrentDesktopController(DesktopController):
             if kind=="heard":
                 self.heard=value
                 self.displayed_proposal=None
-                self.bar.set_heard_review(value.text)
+                self._show_heard(value.text)
             elif kind=="task_proposal":
                 with self.proposal_lock:
                     ready=self.proposal is value
@@ -601,15 +597,15 @@ class ConcurrentDesktopController(DesktopController):
                     self.displayed_proposal=value
                     req=value.request
                     description=req.intent.replace("_"," ") + (": "+req.objective if req.objective else "")
-                    self.bar.set_heard_review(req.transcript,description)
+                    self._show_heard(req.transcript,description)
                     self.bar.show_activity()
             elif kind=="heard_reset":
                 self.heard=None
                 self.displayed_proposal=None
-                self.bar.set_heard_review(None)
+                self._show_heard(None)
             elif kind=="proposal_clear":
                 self.displayed_proposal=None
-                self.bar.set_heard_review(self.heard.text if self.heard else None)
+                self._show_heard(self.heard.text if self.heard else None)
             elif kind=="frame":
                 if not self.screen_revoked:
                     self.bar.set_preview(value.png)
@@ -630,7 +626,7 @@ class ConcurrentDesktopController(DesktopController):
                 self.proposal=None
                 self.displayed_proposal=None
                 self.pending_voice_task=None
-            self.bar.set_heard_review(None)
+            self._show_heard(None)
             if self.media_terminal is None:
                 self.live_current=f"#{self.live_session_number} Stopped"
             if self.media_terminal and not self._busy() and not self.stop_requested:
@@ -639,4 +635,3 @@ class ConcurrentDesktopController(DesktopController):
         super().poll()
         if not self.closing:
             self._compose()
-            self._advance_pending_voice()

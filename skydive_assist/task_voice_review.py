@@ -10,8 +10,8 @@ from dataclasses import dataclass
 _INTENTS={"open_notepad","open_chrome","notepad_draft","chrome_search"}
 _NOTE=("notepad","note pad","नोटपैड","नोट पैड")
 _CHROME=("chrome","क्रोम")
-_OPEN=("open","launch","start","kholo","khol","खोल")
-_DRAFT=("write","type","draft","likh","लिख","टाइप")
+_OPEN=("open","launch","start","kholo","khol","kholna","खोल","खोलो","खोलना")
+_DRAFT=("write","type","draft","likh","likho","likhna","लिख","लिखो","लिखना","टाइप")
 _SEARCH=("search","find","google","सर्च","खोज","ढूंढ")
 
 def _normalize(value):

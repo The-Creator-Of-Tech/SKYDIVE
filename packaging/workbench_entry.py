@@ -6,6 +6,9 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
         from skydive_assist.desktop_package_selftest import run_selftest
         sys.exit(run_selftest(sys.argv[2]))
-    if len(sys.argv) != 1:
+    if len(sys.argv) == 2 and sys.argv[1] == "--controls":
+        main(controls=True)
+    elif len(sys.argv) == 1:
+        main()
+    else:
         sys.exit(2)
-    main()

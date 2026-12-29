@@ -24,6 +24,7 @@ New-Item -ItemType Directory -Path $selftest | Out-Null
 $userPath=[Environment]::GetEnvironmentVariable('Path','User')
 $machinePath=[Environment]::GetEnvironmentVariable('Path','Machine')
 $shortcut=Join-Path ([Environment]::GetFolderPath('Programs')) 'Aero Workbench\Aero Workbench.lnk'
+$controlsShortcut=Join-Path ([Environment]::GetFolderPath('Programs')) 'Aero Workbench\Aero Workbench Controls.lnk'
 $uninstaller=$null
 $checks=[System.Collections.Generic.List[string]]::new()
 function Assert-True([bool]$condition,[string]$message) {
@@ -56,6 +57,10 @@ try {
     $link=$wsh.CreateShortcut($shortcut)
     Assert-True ([IO.Path]::GetFullPath($link.TargetPath) -ieq [IO.Path]::GetFullPath($app)) 'Shortcut target mismatch.'
     $checks.Add('actual shortcut targets installed GUI')
+    Assert-True (Test-Path -LiteralPath $controlsShortcut -PathType Leaf) 'Accessible Controls shortcut missing.'
+    $controlLink=$wsh.CreateShortcut($controlsShortcut)
+    Assert-True (([IO.Path]::GetFullPath($controlLink.TargetPath) -ieq [IO.Path]::GetFullPath($app)) -and ($controlLink.Arguments -eq '--controls')) 'Controls shortcut target or arguments mismatch.'
+    $checks.Add('actual accessible Controls shortcut targets installed GUI with --controls')
     # Run the installed GUI entrypoint, not a source virtual environment.
     $verified=Start-Process -FilePath $app -ArgumentList @('--self-test',('"{0}"' -f $selftest)) -WorkingDirectory $testRoot -PassThru
     try {
@@ -101,6 +106,7 @@ try {
     Assert-True (-not (Test-Path -LiteralPath $app)) 'GUI executable remains after uninstall.'
     Assert-True (-not (Test-Path -LiteralPath $child)) 'Native child remains after uninstall.'
     Assert-True (-not (Test-Path -LiteralPath $shortcut)) 'Start menu shortcut remains after uninstall.'
+    Assert-True (-not (Test-Path -LiteralPath $controlsShortcut)) 'Controls shortcut remains after uninstall.'
     Assert-True ((Get-Content -LiteralPath $keep -Raw) -eq 'preserve unrelated user file') 'Unrelated in-folder file was deleted/changed.'
     Assert-True ((Get-FileHash -LiteralPath $doc -Algorithm SHA256).Hash.ToLowerInvariant() -eq $docHash) 'Unrelated outside file was changed.'
     Assert-True ([Environment]::GetEnvironmentVariable('Path','User') -eq $userPath) 'User PATH changed.'

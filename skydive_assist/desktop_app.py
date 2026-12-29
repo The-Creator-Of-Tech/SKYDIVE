@@ -16,7 +16,7 @@ from .floating_bar import FloatingBar
 from .setup_ui import ProviderSetup
 from .remote_dictation import transcribe
 from .audio_meter import AudioMeter
-from .emergency_stop import EmergencyHotkey,HOTKEY_DESCRIPTION
+from .emergency_stop import EmergencyHotkey,PanelHotkey,HOTKEY_DESCRIPTION,PANEL_HOTKEY_DESCRIPTION
 from .manual_activity import ManualActivityGuard
 from .live_guidance import run_live,capture_callback_pending,LiveFailure,MODEL as LIVE_MODEL
 from .document_workflow import _selected_path
@@ -50,8 +50,8 @@ class DesktopController:
     def __init__(self,root):
         self.root=root
         root.title("Aero Workbench — desktop session controls")
-        root.geometry("510x340")
-        root.minsize(460,270)
+        root.geometry("720x550")
+        root.minsize(620,430)
         self.target=None
         self.preview_frame=None
         self.worker=None
@@ -72,29 +72,61 @@ class DesktopController:
         self.pending_guide=None
         self._terminal_media_status=None
         self.status=tk.StringVar(value="Open a supported app and select it.")
+        self.panel_live_status=tk.StringVar(value="Current Live: stopped")
+        self.panel_task_status=tk.StringVar(value="Current task: none")
+        self.panel_heard_status=tk.StringVar(value="Heard/proposed task: none")
         self.bar=FloatingBar(root,self.submit,self.dictate,self.stop,self.settings,
                              self.show_panel,self.capture,self.live,
                              on_select=self.select_app,on_guide=self.show_guide,
                              on_use_heard=getattr(self,"use_heard",None))
         self.hotkey=EmergencyHotkey(self.emergency_stop)
         hotkey_ok=self.hotkey.start()
+        self.panel_requested=threading.Event()
+        self.panel_hotkey=PanelHotkey(self.panel_requested.set)
+        panel_hotkey_ok=self.panel_hotkey.start()
         pane=ttk.Frame(root,padding=18)
         pane.pack(fill="both",expand=True)
         ttk.Label(pane,text="Aero Workbench",font=("Segoe UI",18,"bold")).pack(anchor="w")
-        ttk.Label(pane,text="Select a fresh blank Chrome tab or fresh blank Notepad. "
-                  "Review a local preview, authorize one bounded task, then the assistant "
-                  "checks each step on the actual selected app.",
-                  wraplength=460).pack(anchor="w",pady=8)
-        ttk.Label(pane,textvariable=self.status,wraplength=460).pack(anchor="w",pady=6)
+        ttk.Label(pane,text="Regular accessible controls. Use the local Notepad test to verify real typing and Save As "
+                  "without Gemini or a prior preview. The floating bar is optional for this test.",
+                  wraplength=620).pack(anchor="w",pady=8)
+        ttk.Label(pane,textvariable=self.panel_live_status,wraplength=620).pack(anchor="w",pady=3)
+        ttk.Label(pane,textvariable=self.panel_task_status,wraplength=620).pack(anchor="w",pady=3)
+        ttk.Label(pane,textvariable=self.status,wraplength=620).pack(anchor="w",pady=6)
         ttk.Label(pane,text=("Emergency stop: "+HOTKEY_DESCRIPTION if hotkey_ok else
                            "Emergency global shortcut unavailable. Desktop task execution is disabled."),
-                  wraplength=460).pack(anchor="w",pady=4)
+                  wraplength=620).pack(anchor="w",pady=4)
+        ttk.Label(pane,text=("Show these controls: "+PANEL_HOTKEY_DESCRIPTION if panel_hotkey_ok else
+                           "Controls shortcut unavailable; use the Start menu Aero Workbench Controls entry when closed."),
+                  wraplength=620).pack(anchor="w",pady=2)
         row=ttk.Frame(pane)
         row.pack(fill="x",pady=12)
         for text,fn in (("Open floating bar",self.show_bar),("Gemini setup",self.settings),
                         ("Stop",self.stop),("Exit",self.close)):
             ttk.Button(row,text=text,command=fn).pack(side="left",padx=4)
-        ttk.Button(pane,text="Native Notepad self-check (no AI)",command=self.native_check).pack(anchor="w",pady=(0,8))
+        controls=ttk.Frame(pane)
+        controls.pack(fill="x",pady=(0,8))
+        for text,fn in (("Target",self.select_app),("View",self.capture),("Live",self.live),("Mic",self.dictate)):
+            ttk.Button(controls,text=text,command=fn).pack(side="left",padx=4)
+        entry_row=ttk.Frame(pane)
+        entry_row.pack(fill="x",pady=(0,8))
+        self.panel_entry=ttk.Entry(entry_row,textvariable=self.bar.input_var)
+        self.panel_entry.pack(side="left",fill="x",expand=True)
+        def submit_panel():
+            value=self.bar.input_var.get().strip()
+            if value and self.submit(value):
+                self.bar.set_input("")
+        ttk.Button(entry_row,text="Send",command=submit_panel).pack(side="right",padx=4)
+        self.panel_entry.bind("<Return>",lambda _event:submit_panel())
+        if hasattr(self,"use_heard"):
+            self.panel_review_button=ttk.Button(controls,text="Review heard/proposed task",command=self.use_heard,state="disabled")
+            self.panel_review_button.pack(side="left",padx=4)
+            ttk.Label(pane,textvariable=self.panel_heard_status,wraplength=660).pack(anchor="w",pady=(0,8))
+        self.panel_native_button=ttk.Button(pane,text="Run local Notepad test (no AI)",command=self.native_check)
+        self.panel_native_button.pack(anchor="w",pady=(0,8))
+        ttk.Label(pane,text="One test: choose a compatible fresh Notepad or launch a new one, choose a new .txt file, "
+                  "approve exact synthetic text, then wait for actual verified readback. No prior Target/View required.",
+                  wraplength=620).pack(anchor="w")
         root.protocol("WM_DELETE_WINDOW",self.show_bar)
         root.withdraw()
         self.bar.show()
@@ -112,6 +144,13 @@ class DesktopController:
                     or self._native_pending())
 
     def _dialog_parent(self):
+        # A regular visible controls window owns its dialogs; do not force
+        # the user or accessibility tooling through a floating toolwindow.
+        try:
+            if self.root.winfo_viewable():
+                return self.root
+        except tk.TclError:
+            pass
         return self.bar.window if self.bar.visible else self.root
 
     def _display(self,phase,message,privacy=None):
@@ -211,13 +250,16 @@ class DesktopController:
             return self._confirm_launch_notepad()
         return self._install_target(picked[0])
 
-    def _confirm_launch_chrome(self,pending_query=None):
+    def _confirm_launch_chrome(self,pending_query=None,*,consent_guard=lambda:True):
         if self._busy():
             return False
         if not messagebox.askyesno("Launch new isolated Chrome?",
             "Open the installed signed Google Chrome in a new temporary isolated profile with a single blank tab. "
             "No personal browser profile or website is shared. This explicitly launched browser stays open until you close it.",
             parent=self._dialog_parent()):
+            return False
+        if not consent_guard():
+            self._display("paused","LOCAL-REVIEW: Heard request changed before consent completed.")
             return False
         from .desktop_native import launch_fresh_app
         def run(cancel,generation):
@@ -230,7 +272,7 @@ class DesktopController:
         return self._start("launch",run,"acting","Launching verified isolated Chrome. Stop prevents any further action.",
                            "Local app launch only")
 
-    def _confirm_launch_notepad(self,pending_text=None):
+    def _confirm_launch_notepad(self,pending_text=None,*,consent_guard=lambda:True):
         if self._busy():
             return False
         if not messagebox.askyesno("Launch fresh Microsoft Notepad?",
@@ -238,6 +280,9 @@ class DesktopController:
             "If Windows restores older tabs, no document content will be captured or modified; you may need to open a new blank window manually. "
             "No typing or upload until separate task review.",
             parent=self._dialog_parent()):
+            return False
+        if not consent_guard():
+            self._display("paused","LOCAL-REVIEW: Heard request changed before consent completed.")
             return False
         from .desktop_native import launch_fresh_app
         def run(cancel,generation):
@@ -260,7 +305,8 @@ class DesktopController:
                           "No screen / mic shared")
             return True
         except Exception as exc:
-            self._display("error",str(exc) if isinstance(exc,Rejected) else "Window identity could not be established.")
+            self._detach()
+            self._display("error","TARGET-IDENTITY: "+(str(exc) if isinstance(exc,Rejected) else "Window identity could not be established."))
             return False
 
     def _foreground(self,target,cancel):
@@ -355,18 +401,27 @@ class DesktopController:
 
     def capture(self):
         if self._busy():
+            self._display("paused","VIEW-BUSY: Another task or native cleanup is still active.")
             return False
         if self.target is None:
-            self._display("error","Select an app before capture.")
+            self._display("error","VIEW-TARGET: Select a compatible app before capture.")
             return False
         target=self.target
         self.preview_frame=None
         self.bar.set_preview(None)
         def run(cancel,generation):
-            self._foreground(target,cancel)
-            frame=target.capture()
+            try:
+                self._foreground(target,cancel)
+            except Rejected as exc:
+                raise Rejected("VIEW-FOCUS: "+str(exc)) from None
+            if cancel.is_set():
+                return
+            try:
+                frame=target.capture()
+            except Rejected as exc:
+                raise Rejected("VIEW-CAPTURE: "+str(exc)) from None
             if frame.identity!=target.identity:
-                raise Rejected("Selected app identity changed.")
+                raise Rejected("VIEW-IDENTITY: Selected app identity changed.")
             self._emit(generation,"idle","Actual selected-app preview ready. Nothing sent to a provider.",frame)
         return self._start("capture",run,"capturing","Activating selected app. If needed click its title bar within 12 seconds.",
                            "Local capture only")
@@ -376,10 +431,12 @@ class DesktopController:
             return False
         launch=re.fullmatch(r"(?:open|launch|start)\s+(?:google\s+)?chrome(?:\s+and\s+(?:search(?:\s+for)?|find)\s+(.{1,200}))?[.!]?",objective.strip(),re.I)
         if launch and expected_app is None:
-            return self._confirm_launch_chrome(launch.group(1))
+            return (self._review_local_exact("chrome",launch.group(1)) if launch.group(1)
+                    else self._confirm_launch_chrome())
         note_launch=re.fullmatch(r"(?:open|launch|start)\s+(?:microsoft\s+)?notepad(?:\s+and\s+(?:type|write)\s+(.{1,1000}))?[.!]?",objective.strip(),re.I)
         if note_launch and expected_app is None:
-            return self._confirm_launch_notepad(note_launch.group(1))
+            return (self._review_local_exact("notepad",note_launch.group(1)) if note_launch.group(1)
+                    else self._confirm_launch_notepad())
         if self.target is None or self.preview_frame is None:
             self._display("error","Select a fresh app and capture its local preview first.")
             return False
@@ -494,56 +551,184 @@ class DesktopController:
             self._remember("User task: "+objective)
         return accepted
 
-    def native_check(self):
-        if self._busy() or self.target is None or self.preview_frame is None:
-            self._display("error","Select and capture a fresh blank Notepad before native diagnostic.")
-            return False
-        if self.target.identity.app!="notepad" or not self.hotkey.available:
-            self._display("error","Native diagnostic needs verified blank Notepad and registered emergency shortcut.")
-            return False
+    def _choose_local_task_target(self,app):
+        """Read-only compatible window metadata; final user consent names exact target."""
+        from .desktop_native import list_desktop_windows
+        options=[item for item in list_desktop_windows() if item.application==app]
+        current=getattr(self.target,"descriptor",None)
+        if current in options:
+            return current
+        if len(options)==1:
+            return options[0]
+        if not options:
+            return "launch"
         parent=self._dialog_parent()
-        selected=filedialog.asksaveasfilename(parent=parent,title="Choose NEW synthetic diagnostic .txt",
-                                              defaultextension=".txt",filetypes=[("Text files","*.txt")])
-        if not selected:
+        dialog=tk.Toplevel(parent)
+        dialog.transient(parent)
+        dialog.title("Choose exact fresh application")
+        ttk.Label(dialog,text="Choose the exact blank application to verify locally, or launch a new one. "
+                  "No screen upload or action occurs from selection alone.",wraplength=410).pack(padx=12,pady=10)
+        choices=tk.Listbox(dialog,height=min(8,len(options)),exportselection=False)
+        for item in options:
+            choices.insert("end",item.label)
+        choices.pack(fill="x",padx=12)
+        picked=[]
+        def choose():
+            indices=choices.curselection()
+            if indices:
+                picked.append(options[indices[0]])
+                dialog.destroy()
+        def launch():
+            picked.append("launch")
+            dialog.destroy()
+        ttk.Button(dialog,text="Use selected window",command=choose).pack(pady=5)
+        ttk.Button(dialog,text="Launch new verified blank application",command=launch).pack(pady=5)
+        ttk.Button(dialog,text="Cancel",command=dialog.destroy).pack(pady=(0,8))
+        dialog.grab_set()
+        self.root.wait_window(dialog)
+        return picked[0] if picked else None
+
+    def _review_local_exact(self,app,objective,*,diagnostic=False,save_requested=False,consent_guard=lambda:True):
+        """One explicit bounded local scope. Fresh observation occurs inside the task."""
+        if self._busy():
+            self._display("paused","LOCAL-BUSY: Another operation is still active or cleaning up. Stop or wait.")
+            return False
+        if not self.hotkey.available:
+            self._display("error","LOCAL-HOTKEY: Emergency shortcut unavailable. No native input authorized.")
+            return False
+        if app not in {"notepad","chrome"} or not isinstance(objective,str) or not objective.strip():
+            self._display("error","LOCAL-SCOPE: Unsupported exact task.")
             return False
         try:
-            path=str(_selected_path(selected))
-            if Path(path).exists():
-                raise Rejected("Diagnostic requires a new file; no overwrite.")
+            from .desktop_broker import _plain
+            if app=="notepad" and not _plain(objective,8000,multiline=True):
+                raise Rejected("Review a bounded printable literal draft.")
+            if app=="chrome" and (not _plain(objective,200) or objective!=objective.strip()):
+                raise Rejected("Review a bounded exact public search query.")
         except Rejected as exc:
-            self._display("error",str(exc))
+            self._display("error","LOCAL-SCOPE: "+str(exc))
             return False
-        text="Aero Workbench real Notepad diagnostic.\nNative typing and Save As verification."
-        if not messagebox.askyesno("Authorize actual Notepad native check?",
-            "This is an explicitly labeled hardware diagnostic, not an AI task. "
-            "Type this exact synthetic text in the selected fresh blank Notepad:\n"+text+
-            "\n\nUse the actual Notepad Save As dialog to create only:\n"+path+
-            "\nNo Gemini request, network or other file. Physical keyboard/mouse activity or Stop disarms new input. Continue?",
-            parent=parent):
+        try:
+            descriptor=self._choose_local_task_target(app)
+        except Rejected as exc:
+            self._display("error","LOCAL-TARGET: "+str(exc))
             return False
-        target=self.target
-        shown=self.preview_frame
-        auth=TaskAuthorization(target.identity,"notepad_draft",draft_text=text,save_path=path,
-                               max_actions=2,ttl_seconds=120)
-        def run(cancel,generation):
-            broker=DesktopBroker(auth,target)
-            if not self._bind_broker(broker,cancel,generation):
-                return
-            self._foreground(target,cancel)
-            activity=ManualActivityGuard(self._manual_takeover)
+        except Exception:
+            self._display("error","LOCAL-TARGET: Could not enumerate verified compatible apps.")
+            return False
+        if descriptor is None:
+            return False
+        if not consent_guard():
+            self._display("paused","LOCAL-REVIEW: Heard request changed before authorization.")
+            return False
+        parent=self._dialog_parent()
+        path=None
+        if app=="notepad" and (diagnostic or save_requested):
+            selected=filedialog.asksaveasfilename(parent=parent,title="Choose a NEW local .txt output",
+                                                  defaultextension=".txt",filetypes=[("Text files","*.txt")])
+            if not selected:
+                return False
             try:
+                path=str(_selected_path(selected))
+                if Path(path).exists():
+                    raise Rejected("Output must be a new file; no overwrite.")
+            except Rejected as exc:
+                self._display("error","LOCAL-PATH: "+str(exc))
+                return False
+        target_label=("Launch a new verified blank "+app if descriptor=="launch" else "Use exact selected "+descriptor.label)
+        details=("Type exactly this non-sensitive literal text:\n"+objective if app=="notepad"
+                 else "Perform this exact public Google search:\n"+objective)
+        if path:
+            details+="\n\nCreate only this new local .txt using actual Notepad Save As:\n"+path
+        if not messagebox.askyesno("Authorize one verified local task?",
+            ("Synthetic local hardware diagnostic; not an AI task.\n" if diagnostic else "Reviewed exact spoken task.\n")
+            +target_label+"\n\n"+details+
+            "\n\nVerify fresh foreground/blank state locally, use actual bounded native actions, and verify the result. "
+            "No Gemini planning or screenshot upload for this task. If a voice conversation is active, its separate consent still applies. No existing file overwrite or unrelated app. "
+            "Physical input or Stop disarms further actions. Continue?",parent=parent):
+            return False
+        if not consent_guard():
+            self._display("paused","LOCAL-REVIEW: Heard request changed before consent completed.")
+            return False
+        # The user has now independently authorized the exact local task.
+        # A natural Live end cannot revoke it. Native lease, physical input
+        # guard and independent Stop still govern every dispatch.
+        self._detach()
+        def run(cancel,generation):
+            from .desktop_native import DesktopTarget,launch_fresh_app
+            from .desktop_runner import run_exact_scoped_task
+            target=None
+            stage="TARGET"
+            activity=None
+            try:
+                if cancel.is_set():
+                    return
+                if descriptor=="launch":
+                    stage="LAUNCH"
+                    self._emit(generation,"acting","LOCAL-LAUNCH: Opening verified fresh "+app+". No input sent.")
+                    selected=launch_fresh_app(app,cancel=cancel)
+                else:
+                    selected=descriptor
+                if cancel.is_set():
+                    return
+                stage="TARGET"
+                target=DesktopTarget(selected)
+                if target.identity.app!=app:
+                    raise Rejected("Selected native app identity differs from user-approved type.")
+                stage="FOCUS"
+                self._emit(generation,"capturing","LOCAL-FOCUS: Activating selected app. If Windows refuses, click its title bar and release input within 12 seconds.")
+                self._foreground(target,cancel)
+                activity=ManualActivityGuard(self._manual_takeover)
+                stage="GUARD"
                 if not activity.start():
-                    broker.stop()
-                    raise Rejected("Manual activity guard unavailable; diagnostic disabled.")
-                native_notepad_diagnostic(broker,shown,
-                    lambda phase,msg,frame=None:self._emit(generation,phase,msg,frame),
-                    guard_ok=lambda:activity.available)
+                    raise Rejected("Manual activity guard unavailable. No native input authorized.")
+                if cancel.is_set():
+                    return
+                stage="CAPTURE"
+                self._emit(generation,"capturing","LOCAL-CAPTURE: Verifying actual fresh blank app and local screenshot. No upload.")
+                preview=target.capture()
+                if cancel.is_set() or not activity.available:
+                    return
+                if app=="notepad" and (preview.verified_text or preview.saved_path):
+                    raise Rejected("Selected Notepad is not fresh blank; no input sent.")
+                stage="BROKER"
+                auth=TaskAuthorization(target.identity,"notepad_draft" if app=="notepad" else "chrome_search",
+                    draft_text=objective if app=="notepad" else None,query=objective if app=="chrome" else None,
+                    save_path=path,max_actions=2,ttl_seconds=120)
+                broker=DesktopBroker(auth,target)
+                if not self._bind_broker(broker,cancel,generation):
+                    return
+                def progress(phase,msg,frame=None):
+                    nonlocal stage
+                    if phase=="acting":
+                        stage="EXECUTE"
+                    self._emit(generation,phase,msg)
+                result=run_exact_scoped_task(broker,preview,progress,guard_ok=lambda:activity.available)
+                if not result.completed:
+                    raise Rejected("Actual native completion was not verified.")
+                if diagnostic:
+                    if not result.frame.saved_sha256:
+                        raise Rejected("No actual file digest verified.")
+                    self._emit(generation,"idle","Native Notepad diagnostic PASSED: actual new file SHA-256 "+
+                               result.frame.saved_sha256+". No Gemini request was made.")
+            except Rejected as exc:
+                raise Rejected("LOCAL-"+stage+": "+str(exc)) from None
+            except Exception:
+                raise Rejected("LOCAL-"+stage+": unexpected local failure. No further input authorized.") from None
             finally:
-                activity.close()
-                while activity.pending:
-                    time.sleep(.1)
-        return self._start("native-check",run,"capturing","Authorized synthetic self-check. Focus selected Notepad.",
-                           "Local native test • no upload")
+                if activity:
+                    activity.close()
+                    while activity.pending:
+                        time.sleep(.1)
+                if target:
+                    target.close()
+        return self._start("native-check" if diagnostic else "exact-task",run,"capturing",
+                           "LOCAL-AUTHORIZED: Preparing one exact verified local task.","Local native task • no upload")
+
+    def native_check(self):
+        return self._review_local_exact("notepad",
+            "Aero Workbench real Notepad diagnostic.\nNative typing and Save As verification.",
+            diagnostic=True,save_requested=True)
 
     def show_guide(self):
         if self._busy() or self.pending_guide is None or self.target is None:
@@ -759,6 +944,9 @@ class DesktopController:
                       "Stopping • no new input" if self._busy() else "No screen / mic shared")
 
     def poll(self):
+        if getattr(self,"panel_requested",None) is not None and self.panel_requested.is_set() and not self.closing:
+            self.panel_requested.clear()
+            self.show_panel()
         if self.closing and not self._busy():
             self._finish_close()
             return
@@ -854,13 +1042,16 @@ class DesktopController:
     def _finish_close(self):
         self._detach()
         self.hotkey.close()
+        self.panel_hotkey.close()
         self.bar.set_status("Stopped","stopped")
         self.bar.close()
         self.root.destroy()
 
-def main():
+def main(*,controls=False):
     set_dpi_awareness()
     root=tk.Tk()
     from .concurrent_controller import ConcurrentDesktopController
-    ConcurrentDesktopController(root)
+    controller=ConcurrentDesktopController(root)
+    if controls:
+        controller.show_panel()
     root.mainloop()

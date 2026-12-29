@@ -8,6 +8,7 @@ editor, literal text, and its actual native Save As dialog to the approved new
 local .txt path. All captures target the selected application's client surface.
 If an installed app, UIA provider or graphics capture is incompatible, reject.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 import ctypes as C
 from ctypes import wintypes as W
@@ -391,7 +392,7 @@ def _root_snapshot():
     return frozenset(roots)
 
 
-def _new_notepad_candidate(before, started):
+def _new_notepad_candidate(before, started, reasons=None):
     """Never inspect a prior HWND's title, UIA tree or text."""
     previous_handles = {hwnd for hwnd, _ in before}
     candidates = []
@@ -400,10 +401,14 @@ def _new_notepad_candidate(before, started):
             continue
         try:
             item = _describe(hwnd, app="notepad")
-        except Rejected:
+        except Rejected as exc:
+            if reasons is not None:
+                reasons.add(str(exc))
             continue
         if item.pid == pid and item.creation_time >= started:
             candidates.append(item)
+        elif reasons is not None:
+            reasons.add("New Notepad window did not belong to a newly created verified process.")
     if len(candidates) > 1:
         raise Rejected("Multiple new Notepad windows appeared. Manually select a fresh blank window.")
     return candidates[0] if candidates else None
@@ -430,35 +435,15 @@ def _prove_new_notepad_blank(descriptor, cancel):
             raise Rejected("Notepad restored tabs or is not a fresh untitled window; open a new blank window manually.")
         _element_safe(tabs[0], pid)
         tab_id = _runtime(tabs[0])
-        editors = {}
-        for kind in (50004, 50030):
-            for element in _visible_elements(uia, root, kind, pid, 32):
-                try:
-                    _element_safe(element, pid)
-                    l, t, r, b = _bounds(element, geometry)
-                    if r-l < 120 or b-t < 60 or (r-l)*(b-t) < geometry[2]*geometry[3]//5:
-                        continue
-                    # Text pattern availability only; don't read the text.
-                    _text_pattern(element, module)
-                    editors[_runtime(element)] = element
-                except Exception:
-                    continue
-        if len(editors) != 1:
-            raise Rejected("Cannot prove a single new blank Notepad editor; select manually.")
-        editor = next(iter(editors.values()))
+        editor, _, handle = _notepad_editor_candidates(uia, root, geometry, pid, hwnd)
         check()
-        handle = editor.CurrentNativeWindowHandle
-        if (handle and native.IsWindow(handle) and checks._owner_pid(handle) == pid
-                and _Ancestor(handle, 2) == hwnd
-                and (checks._class(handle) or "").casefold() in
-                    {"edit", "richeditd2dpt", "richedit50w", "richedit20w"}):
-            # WM_GETTEXTLENGTH returns only a length, no restored content.
-            blank = native.send(handle, 0x000E) == 0
-        else:
-            # Exact degenerate range; if provider reports an implicit final
-            # paragraph, stop rather than reading pixels/text to guess.
-            document = _text_pattern(editor, module).DocumentRange
-            blank = document.CompareEndpoints(0, document, 1) == 0
+        with _native_stage("NP-LAUNCH-BLANK", "Notepad blank document verification failed."):
+            if handle is not None and _verified_editor_handle(editor, pid, hwnd) == handle:
+                # Native metadata length only, not actual content.
+                blank = native.send(handle, 0x000E) == 0
+            else:
+                document = _text_pattern(editor, module).DocumentRange
+                blank = document.CompareEndpoints(0, document, 1) == 0
         check()
         tabs = _elements(uia, _root(uia, hwnd, pid), 30003, 50019, 16)
         if (not blank or len(tabs) != 1 or _runtime(tabs[0]) != tab_id
@@ -493,9 +478,10 @@ def _launch_notepad(cancel, require_launch):
     except OSError:
         raise Rejected("Notepad could not be launched. Open a fresh window manually.") from None
     deadline = time.monotonic() + 12
+    reasons = set()
     while time.monotonic() < deadline:
         require_launch()
-        descriptor = _new_notepad_candidate(before, started)
+        descriptor = _new_notepad_candidate(before, started, reasons)
         if descriptor is not None:
             require_launch()
             if _Foreground() != descriptor.hwnd:
@@ -504,7 +490,8 @@ def _launch_notepad(cancel, require_launch):
             require_launch()
             return verified
         time.sleep(.12)
-    raise Rejected("No provably new untitled Notepad window appeared. Open a new blank window manually; no existing document was read or edited.")
+    detail = " ".join(sorted(reasons)[:4]) or "No new compatible Notepad root window was found."
+    raise Rejected("NP-LAUNCH: " + detail + " Open a new blank window manually; no existing document was read or edited.")
 
 
 def launch_fresh_app(app, cancel=None):
@@ -681,33 +668,99 @@ def _text_pattern(element, module):
     return element.GetCurrentPattern(10014).QueryInterface(module.IUIAutomationTextPattern)
 
 
-def _editor_readback(element, module, pid, root_hwnd):
-    """Read the actual selected document without guessing a trailing newline.
+@contextmanager
+def _native_stage(code, message):
+    """Fixed diagnostic stage; never disclose unknown COM/provider payloads."""
+    try:
+        yield
+    except Rejected as exc:
+        # Internal Rejected reasons are deliberately fixed, sanitized text.
+        if str(exc).startswith(("NP-", "DESKTOP-")):
+            raise
+        raise Rejected(code + ": " + str(exc)) from None
+    except Exception:
+        raise Rejected(code + ": " + message) from None
 
-    Native RichEdit can expose an implicit final paragraph in UIA TextPattern.
-    Accept that representation only when independently corroborated by the
-    exact selected native Edit HWND's WM_GETTEXT (or exact ValuePattern value).
-    If neither is available, use the actual UIA text exactly rather than
-    trimming an unverified character from the user's document.
-    """
-    raw = _text_pattern(element, module).DocumentRange.GetText(8002)
-    if not isinstance(raw, str):
-        raise Rejected("Notepad text readback was unavailable.")
-    observed = _normalize_newlines(raw)
+
+def _verified_editor_handle(element, pid, root_hwnd):
+    """Exact native child identity; never accept an unrelated HWND."""
     handle = element.CurrentNativeWindowHandle
-    direct = None
     if (handle and native.IsWindow(handle) and checks._owner_pid(handle) == pid
             and _Ancestor(handle, 2) == root_hwnd
             and (checks._class(handle) or "").casefold() in
                 {"edit", "richeditd2dpt", "richedit50w", "richedit20w"}):
-        direct = _notepad_text(native.WorkspaceTarget._text(handle))
-    elif element.GetCurrentPropertyValue(30043):
-        direct = _notepad_text(_value(element, module).CurrentValue)
-    if direct is not None:
-        if observed not in {direct, direct + "\n"}:
-            raise Rejected("Notepad native and UI Automation text readback disagree.")
-        return direct
-    return _notepad_text(observed)
+        return handle
+    return None
+
+
+def _editor_readback(element, module, pid, root_hwnd):
+    """Read only the unique selected document, not arbitrary UIA controls.
+
+    Exact verified native Edit/RichEdit is a legitimate independent readback
+    even if this Windows UIA provider lacks TextPattern. If both interfaces
+    respond, require agreement (allowing only corroborated terminal newline).
+    """
+    with _native_stage("NP-EDITOR-READ", "Notepad text readback failed."):
+        handle = _verified_editor_handle(element, pid, root_hwnd)
+        observed = None
+        try:
+            raw = _text_pattern(element, module).DocumentRange.GetText(8002)
+        except Exception:
+            if handle is None:
+                raise Rejected("Selected editor has no usable TextPattern or verified native Edit handle.") from None
+        else:
+            if not isinstance(raw, str):
+                raise Rejected("Notepad TextPattern returned invalid data.")
+            observed = _normalize_newlines(raw)
+        direct = None
+        if handle is not None:
+            direct = _notepad_text(native.WorkspaceTarget._text(handle))
+        elif element.GetCurrentPropertyValue(30043):
+            direct = _notepad_text(_value(element, module).CurrentValue)
+        if direct is not None:
+            if observed is not None and observed not in {direct, direct + "\n"}:
+                raise Rejected("Notepad native and UI Automation text readback disagree.")
+            return direct
+        if observed is None:
+            raise Rejected("Notepad document text could not be verified.")
+        return _notepad_text(observed)
+
+
+def _notepad_editor_candidates(uia, root, geometry, pid, hwnd):
+    """Find metadata-only candidates, without reading contents of ambiguity.
+
+    Multiple distinct runtime identities remain ambiguous, even when one
+    is a native control. Do not read text from several potential editors.
+    """
+    candidates = {}
+    visible = unsafe = geometry_rejected = 0
+    with _native_stage("NP-EDITOR-ENUM", "Notepad editor enumeration failed."):
+        for kind in (50004, 50030):
+            for item in _visible_elements(uia, root, kind, pid, 32):
+                visible += 1
+                try:
+                    _element_safe(item, pid)
+                    runtime = _runtime(item)
+                except Exception:
+                    unsafe += 1
+                    continue
+                try:
+                    rect = _bounds(item, geometry)
+                    l, t, r, b = rect
+                    if r-l < 120 or b-t < 60 or (r-l)*(b-t) < geometry[2]*geometry[3]//5:
+                        geometry_rejected += 1
+                        continue
+                    handle = _verified_editor_handle(item, pid, hwnd)
+                    candidates[runtime] = (item, rect, handle)
+                except Exception:
+                    geometry_rejected += 1
+                    continue
+    if len(candidates) != 1:
+        if not candidates:
+            raise Rejected("NP-EDITOR-FIND: No verified large editor control was found "
+                           f"(visible candidates {visible}, unsafe {unsafe}, geometry rejected {geometry_rejected}).")
+        raise Rejected("NP-EDITOR-AMBIGUOUS: Multiple editor candidates; no document text was read.")
+    return next(iter(candidates.values()))
 
 
 def _geometry(hwnd):
@@ -858,7 +911,14 @@ class DesktopTarget:
         return self._window()
 
     def _tab(self, uia, root):
-        tabs = _visible_elements(uia, root, 50019, self.identity.pid, 16)
+        if self.identity.app == "notepad":
+            with _native_stage("NP-TAB", "Notepad tab identity could not be read."):
+                tabs = _elements(uia, root, 30003, 50019, 16)
+                if len(tabs) != 1:
+                    raise Rejected("Use exactly one fresh Notepad tab; restored or hidden other tabs are excluded.")
+                _element_safe(tabs[0], self.identity.pid)
+        else:
+            tabs = _visible_elements(uia, root, 50019, self.identity.pid, 16)
         if len(tabs) != 1:
             raise Rejected("Use exactly one fresh tab in the selected application.")
         tab = tabs[0]
@@ -898,35 +958,19 @@ class DesktopTarget:
                             url=url, settled=settled, document_bounds=document), edit
 
     def _notepad_state(self, uia, module, root, geometry, tab_id, *, allow_changed=False):
-        candidates = []
-        for control_type in (50004, 50030):  # Edit or Document
-            for item in _visible_elements(uia, root, control_type, self.identity.pid, 32):
-                try:
-                    _element_safe(item, self.identity.pid)
-                    rect = _bounds(item, geometry)
-                    l, t, r, b = rect
-                    if r - l < 120 or b - t < 60 or (r-l)*(b-t) < geometry[2]*geometry[3]//5:
-                        continue
-                    text = _editor_readback(item, module, self.identity.pid, self.identity.hwnd)
-                    candidates.append((item, rect, text))
-                except Exception:
-                    continue
-        # Edit/doc may be nested, but the same editor runtime ID is unique.
-        unique = {_runtime(item): (item, rect, text) for item, rect, text in candidates}
-        if len(unique) != 1:
-            raise Rejected("A unique real Notepad document editor with text readback was not found.")
-        edit, rect, text = next(iter(unique.values()))
+        edit, rect, _ = _notepad_editor_candidates(uia, root, geometry, self.identity.pid, self.identity.hwnd)
+        text = _editor_readback(edit, module, self.identity.pid, self.identity.hwnd)
         # Do not expose manually changed or restored document content to the
         # caller. An unexpected value invalidates the selected task.
         if not allow_changed and text != self._expected_text:
-            raise Rejected("Notepad is not the fresh blank or last approved document; no capture was delivered.")
+            raise Rejected("NP-EDITOR-STATE: Notepad is not the fresh blank or last approved document; no capture was delivered.")
         file_menu = []
         for kind in (50011, 50000):  # MenuItem or Button, live UIA accessibility
             file_menu.extend(item for item in _visible_elements(uia, root, kind, self.identity.pid, 64)
                              if item.CurrentName == "File")
         menus = {_runtime(item): item for item in file_menu}
         if len(menus) != 1:
-            raise Rejected("A unique visible Notepad File menu was not found.")
+            raise Rejected("NP-FILE-MENU: A unique visible Notepad File menu was not found.")
         menu_id, menu = next(iter(menus.items()))
         _element_safe(menu, self.identity.pid)
         return _Observation(geometry, tab_id, _runtime(edit), rect, text=text,
@@ -942,7 +986,7 @@ class DesktopTarget:
                                                    allow_navigation=allow_navigation)
         else:
             if self._initial and tab.CurrentName not in {"Untitled", "Untitled - Notepad", "New Tab"}:
-                raise Rejected("Notepad must be a fresh untitled single-tab editor.")
+                raise Rejected("NP-TAB: Notepad must be a fresh untitled single-tab editor.")
             observation, edit = self._notepad_state(uia, module, root, geometry, tab_id,
                                                     allow_changed=allow_changed)
         if self._require_foreground() != hwnd or _geometry(hwnd) != geometry:
@@ -963,7 +1007,8 @@ class DesktopTarget:
             elif before.text:
                 ink.append(before.edit_bounds)
             self._require_foreground()
-            png = _capture_png(self.identity.hwnd, before.geometry, tuple(ink))
+            with _native_stage("DESKTOP-CAPTURE", "Selected application PNG capture failed."):
+                png = _capture_png(self.identity.hwnd, before.geometry, tuple(ink))
             after, _, _ = self._observe(uia, module)
             if before != after:
                 raise Rejected("Selected application state changed during capture.")
@@ -1200,7 +1245,7 @@ class DesktopTarget:
                 or checks._class(modal) != "#32770" or _title(modal) != "Save As"
                 or _Foreground() != modal or not checks._IsEnabled(modal) or native.IsIconic(modal)
                 or checks._IsHung(modal)):
-            raise Rejected("Unexpected or unverified Notepad Save As modal; no save action.")
+            raise Rejected("NP-SAVE-DIALOG: Unexpected or unverified Notepad Save As modal; no save action.")
         root = _root(uia, modal, pid)
         return modal, root
 
@@ -1227,7 +1272,7 @@ class DesktopTarget:
         buttons = [item for item in _visible_elements(uia, dialog, 50000, self.identity.pid)
                    if item.CurrentName == "Save"]
         if len(fields) != 1 or len(buttons) != 1:
-            raise Rejected("Native Save As filename or Save button is unavailable or ambiguous.")
+            raise Rejected("NP-SAVE-FIELDS: Native Save As filename or Save button is unavailable or ambiguous.")
         filename, button = fields[0], buttons[0]
         _element_safe(filename, self.identity.pid)
         _element_safe(button, self.identity.pid)
@@ -1301,9 +1346,11 @@ class DesktopTarget:
             if action.kind == "search":
                 self._search(uia, module, fresh, edit, action.text, cancelled)
             elif action.kind == "replace_text":
-                self._replace_text(uia, module, fresh, edit, action.text, cancelled)
+                with _native_stage("NP-TYPE", "Native Notepad typing failed; inspect the document."):
+                    self._replace_text(uia, module, fresh, edit, action.text, cancelled)
             else:
-                self._save_as(uia, module, fresh, edit, action.text, cancelled)
+                with _native_stage("NP-SAVE", "Native Save As failed; inspect the document and output."):
+                    self._save_as(uia, module, fresh, edit, action.text, cancelled)
         return _run_uia(work, cancel, on_timeout=self.close)
 
     def release_inputs(self):
