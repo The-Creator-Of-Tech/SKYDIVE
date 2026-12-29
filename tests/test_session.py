@@ -8,10 +8,11 @@ class ControlledDouble:
         self.contents=b"frame"
         self.actions=[]
         self.fail=False
+        self.semantic=""
     def capture(self):
         if self.fail:
             raise Rejected("capture failed")
-        return Frame(self.id,self.contents,10,10,("note","count","reset"))
+        return Frame(self.id,self.contents,10,10,("note","count","reset"),state_digest=self.semantic)
     def execute(self, action, observed):
         self.actions.append(action)
         self.contents+=b"changed"
@@ -69,6 +70,19 @@ class SessionTests(unittest.TestCase):
         self.target.contents=b"manual change"
         with self.assertRaises(Rejected): self.session.approve(p.token)
         self.assertEqual(self.target.actions,[])
+    def test_known_complete_native_state_tolerates_caret_paint(self):
+        self.target.semantic="same documented native content"
+        pending=self.proposal()
+        self.target.contents=b"caret paint only"
+        self.session.approve(pending.token)
+        self.assertEqual(self.target.actions,[Action("click","count")])
+    def test_known_complete_native_state_change_rejects_even_with_same_pixels(self):
+        self.target.semantic="before"
+        pending=self.proposal()
+        self.target.semantic="changed offscreen note"
+        with self.assertRaises(Rejected):
+            self.session.approve(pending.token)
+        self.assertEqual(self.target.actions,[])
     def test_changed_target(self):
         p=self.proposal()
         self.target.id="replaced"
@@ -103,6 +117,7 @@ class SessionTests(unittest.TestCase):
         a=Frame("test",b"same",10,10,("note",),state_digest="original")
         b=Frame("test",b"same",10,10,("note",),state_digest="changed")
         self.assertNotEqual(a.digest,b.digest)
+        self.assertNotEqual(a.approval_digest,b.approval_digest)
     def test_input_unicode(self):
         action=parse_direct("type नमस्ते")
         self.assertEqual(action,Action("type","note","नमस्ते"))

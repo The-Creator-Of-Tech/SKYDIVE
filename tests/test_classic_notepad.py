@@ -27,7 +27,7 @@ class ClassicNotepadBoundaryTests(unittest.TestCase):
         with patch.dict(os.environ, {"SystemRoot": "C:\\Windows", "GEMINI_API_KEY": "fake",
                                      "OPENAI_API_KEY": "fake", "OTHER_TOKEN": "fake",
                                      "PYTHONPATH": "untrusted"}, clear=True):
-            self.assertEqual(_minimal_environment(), {"SystemRoot": "C:\\Windows"})
+            self.assertEqual({key.upper(): value for key,value in _minimal_environment().items()}, {"SYSTEMROOT": "C:\\Windows"})
 
 
 @unittest.skipUnless(sys.platform == "win32" and os.environ.get("AERO_TEST_CLASSIC_NOTEPAD") == "1",

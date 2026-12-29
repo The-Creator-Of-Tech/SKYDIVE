@@ -26,6 +26,18 @@ class Frame:
     def digest(self):
         return sha256(self.png + repr((self.width, self.height, self.controls, self.regions, self.state_digest)).encode()).hexdigest()
 
+    @property
+    def approval_digest(self):
+        # Exact known native controls (not coordinates) expose all relevant
+        # document/counter state. Caret blink and focus paint may vary without
+        # changing that state. Trust only the adapter's complete state digest,
+        # the control bounds, and dimensions. A target without such state
+        # must match the actual captured image exactly.
+        if not self.state_digest:
+            return self.digest
+        return sha256(repr((self.width, self.height, self.controls, self.regions,
+                            self.state_digest)).encode()).hexdigest()
+
 @dataclass(frozen=True)
 class Action:
     kind: str
@@ -131,7 +143,7 @@ class Session:
             if action.control not in self._frame.controls:
                 raise Rejected("The requested control is not in the selected workspace.")
             self._proposal = Proposal(secrets.token_hex(16), self._generation, revision,
-                                      self._frame.target, self._frame.digest,
+                                      self._frame.target, self._frame.approval_digest,
                                       self._clock(), action)
             return self._proposal
 
@@ -150,7 +162,7 @@ class Session:
             if self._clock() - current.created > self._max_age:
                 raise Rejected("Approval expired; capture again.")
             observed = self._target.capture()
-            if (observed.target != current.target or observed.digest != current.digest
+            if (observed.target != current.target or observed.approval_digest != current.digest
                     or current.action.control not in observed.controls):
                 raise Rejected("Workspace changed; review a fresh capture.")
             try:

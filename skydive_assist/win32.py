@@ -251,7 +251,7 @@ class WorkspaceTarget:
         action.validate()
         # Second fresh frame at the OS boundary; the caller cannot supply arbitrary HWNDs.
         fresh = self.capture()
-        if fresh.target != observed_frame.target or fresh.digest != observed_frame.digest:
+        if fresh.target != observed_frame.target or fresh.approval_digest != observed_frame.approval_digest:
             raise Rejected("Workspace changed just before execution.")
         control = self._control(action.control)
         if action.kind == "click":

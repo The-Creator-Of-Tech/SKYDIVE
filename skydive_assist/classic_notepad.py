@@ -262,22 +262,24 @@ class ClassicNotepadTarget(native.WorkspaceTarget):
     def _replace_note(self, text):
         edit = self._control("note")
         buffer = C.create_unicode_buffer(text.replace("\n", "\r\n"))
-        if not native.send(edit, 0x000C, 0, C.cast(buffer, C.c_void_p).value):  # WM_SETTEXT
-            raise Rejected("Notepad rejected the note.")
-        if self.state()["note"] != text or self._control("note") != edit:
-            raise Rejected("Notepad note could not be verified after the action.")
-        # WM_SETTEXT can clear a standard Edit's modified bit. Preserve the
-        # user's unsaved-draft state, rather than silently marking it saved.
-        native.send(edit, 0x00B9, 1)  # EM_SETMODIFY(TRUE)
-        if not native.send(edit, 0x00B8) or self.state()["note"] != text:  # EM_GETMODIFY
-            raise Rejected("Notepad modified draft state could not be verified.")
+        # Normal multiline Edit replacement: select all and replace with undo
+        # enabled. WM_SETTEXT suppresses EN_CHANGE and can clear undo/dirty
+        # state, so it is deliberately not used on external Notepad.
+        native.send(edit, 0x00B1, 0, -1)  # EM_SETSEL on this exact Edit
+        if self._control("note") != edit:
+            raise Rejected("Notepad Edit changed during selection.")
+        native.send(edit, 0x00C2, 1, C.cast(buffer, C.c_void_p).value)  # EM_REPLACESEL, undoable
+        if self.state()["note"] != text:
+            raise Rejected("Notepad replacement could not be verified; inspect your draft manually.")
+        if not native.send(edit, 0x00B8):  # EM_GETMODIFY
+            raise Rejected("Notepad draft changed but unsaved state was not verified. Save manually if needed.")
 
     def execute(self, action: Action, observed_frame: Frame):
         action.validate()
         if action.kind != "type" or action.control != "note":
             raise Rejected("Only replacing the selected blank Notepad note is supported.")
         fresh = self.capture()
-        if (fresh.target != observed_frame.target or fresh.digest != observed_frame.digest
+        if (fresh.target != observed_frame.target or fresh.approval_digest != observed_frame.approval_digest
                 or fresh.controls != self.control_names):
             raise Rejected("Notepad changed; review a fresh capture.")
         self._replace_note(action.text)
