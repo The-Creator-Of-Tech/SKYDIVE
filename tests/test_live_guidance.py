@@ -248,6 +248,47 @@ class LiveGuidanceTests(unittest.TestCase):
         self.assertEqual(raised.exception.category, "user_event_sink")
         self.assertNotIn(KEY, str(raised.exception))
 
+    def test_plain_audio_setup_is_p0_wire_and_transcription_is_only_delta(self):
+        setups = []
+        for callback in (None, lambda _: None):
+            stop, sd, events = threading.Event(), FakeSD(), []
+            transport = Transport(stop, sd)
+            self.invoke(transport, sd, stop, events, frame=None, user_event=callback)
+            setups.append(transport.sent[0])
+            profile = "audio" if callback is None else "audio+transcription"
+            self.assertIn("Gemini Live setup profile: " + profile + ".", events)
+        expected = {"setup": {
+            "model": "models/gemini-live-1",
+            "generationConfig": {"responseModalities": ["AUDIO"]},
+            "systemInstruction": {"parts": [{"text": live.AUDIO_SYSTEM}]}
+        }}
+        self.assertEqual(setups[0], expected)
+        self.assertEqual(setups[1]["setup"].pop("inputAudioTranscription"), {})
+        self.assertEqual(setups[1], expected)
+
+    def test_setup_policy_close_is_ambiguous_profiled_and_never_retried(self):
+        from websockets.exceptions import ConnectionClosedError
+        from websockets.frames import Close
+        for callback in (None, lambda _: None):
+            stop, sd, events = threading.Event(), FakeSD(), []
+            class Denied(Transport):
+                async def recv(self):
+                    raise ConnectionClosedError(Close(1008, "private reason " + KEY), None)
+            transport = Denied(stop, sd)
+            with self.assertRaises(live.LiveFailure) as raised:
+                self.invoke(transport, sd, stop, events, frame=None, user_event=callback)
+            self.assertEqual(raised.exception.category, "policy_close")
+            self.assertEqual(raised.exception.stage, "setup")
+            self.assertEqual(raised.exception.profile,
+                             "audio" if callback is None else "audio+transcription")
+            self.assertNotIn(KEY, str(raised.exception))
+            self.assertNotIn("private reason", str(raised.exception))
+            self.assertNotIn("inactivity", str(raised.exception))
+            self.assertIn("not established", str(raised.exception))
+            self.assertEqual(sd.streams, [])
+            self.assertEqual(len(transport.sent), 1)
+            self.assertTrue(transport.exited)
+
     def test_audio_only_refuses_capture_source_before_connect(self):
         with patch.dict("os.environ", {"GEMINI_API_KEY": KEY}, clear=True), \
                 patch.object(live, "_connect") as connect, \

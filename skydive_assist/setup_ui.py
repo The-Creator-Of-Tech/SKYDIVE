@@ -1,5 +1,7 @@
 """User-entered provider credentials are session-only; no secret persistence."""
 import os
+import queue
+import threading
 import tkinter as tk
 from tkinter import ttk
 from .session import Rejected
@@ -43,7 +45,7 @@ class ProviderSetup:
         self.entry.pack(fill="x",pady=(5,8))
         ttk.Label(body,text="Get your own key at aistudio.google.com/api-keys. "
                   "Model access, free-tier quota and privacy terms depend on your Google project. "
-                  "No request is sent by this setup wizard.",
+                  "Entering a key is local. Check access explicitly sends a single model metadata request; it is not a Live voice test.",
                   wraplength=455,justify="left").pack(anchor="w")
         row=ttk.Frame(body)
         row.pack(fill="x",pady=(15,0))
@@ -52,8 +54,43 @@ class ProviderSetup:
         ttk.Button(row,text="Forget key locally",command=self.forget).pack(side="left",padx=8)
         self.offline_button=ttk.Button(row,text="Continue offline / close",command=self.offline)
         self.offline_button.pack(side="right")
+        self.access_status=tk.StringVar(value="")
+        self.access_button=ttk.Button(body,text="Check configured key access (no audio)",command=self.check_access)
+        self.access_button.pack(anchor="w",pady=(10,4))
+        ttk.Label(body,textvariable=self.access_status,wraplength=455,justify="left").pack(anchor="w")
         self.dialog.bind("<Escape>",lambda _event:self.offline())
         self.dialog.grab_set()
+
+    def check_access(self):
+        """An explicit click is the only trigger for the metadata request."""
+        from .live_access import check_live_access
+        self.access_button.configure(state="disabled")
+        self.access_status.set("Checking Google model metadata. No microphone, prompt or Live session.")
+        outcome=queue.Queue(maxsize=1)
+        def worker():
+            try:
+                outcome.put_nowait(check_live_access())
+            except Exception:
+                outcome.put_nowait("ACCESS-LOCAL: Metadata check failed safely. No Live session was opened.")
+        try:
+            threading.Thread(target=worker,name="aero-access-ui",daemon=True).start()
+        except Exception:
+            self.access_status.set("ACCESS-LOCAL: Could not start metadata check.")
+            self.access_button.configure(state="normal")
+            return
+        def poll():
+            try:
+                if not self.dialog.winfo_exists():
+                    return
+                result=outcome.get_nowait()
+            except queue.Empty:
+                self.root.after(75,poll)
+                return
+            except tk.TclError:
+                return
+            self.access_status.set(result)
+            self.access_button.configure(state="normal")
+        self.root.after(75,poll)
 
     def _refresh(self):
         self.status.set("Gemini key available in this process." if os.environ.get("GEMINI_API_KEY")

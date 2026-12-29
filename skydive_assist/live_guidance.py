@@ -68,6 +68,7 @@ class LiveFailure(Rejected):
     def __init__(self, category, stage, message):
         self.category = category
         self.stage = stage
+        self.profile = None  # static local setup profile, populated once a session starts
         super().__init__(message)
 
 
@@ -126,6 +127,11 @@ def _close_failure(code, stage):
         return _failure("setup_rejected", stage,
             "Gemini Live closed with invalid request or configuration (WS 1007). Check model support.")
     if code == 1008:
+        if stage in {"connect", "setup"}:
+            return _failure("policy_close", stage,
+                "Gemini Live refused session access or setup (WS 1008). "
+                "Check API key, project/model or region eligibility. "
+                "The exact provider cause is not established; no automatic retry occurred.")
         return _failure("policy_close", stage,
             "Gemini Live closed by provider policy (WS 1008). Check API key, model/project eligibility, or inactivity.")
     if code == 1011:
@@ -621,6 +627,12 @@ async def _speaker(ws, audio, stop, emit, progress, user_event=None):
                     _emit(emit, "Gemini voice reply received.")
 
 
+def _setup_profile(frame, user_event):
+    """Static local diagnostic only; never serialized to the provider."""
+    return ("audio" if frame is None else "screen") + (
+        "+transcription" if user_event is not None else "")
+
+
 async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event=None, allow_paused_frames=False, screen_guard=None):
     if stop.is_set():
         return
@@ -631,6 +643,7 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                 return
             stage = "setup"
             _emit(emit, "Gemini Live socket connected. Waiting for model setup.")
+            _emit(emit, "Gemini Live setup profile: " + _setup_profile(frame, user_event) + ".")
             setup = {
                 "model": "models/" + model,
                 "generationConfig": {"responseModalities": ["AUDIO"]},
@@ -694,10 +707,15 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                     worker.cancel()
                 if workers:
                     await asyncio.gather(*workers, return_exceptions=True)
+    except LiveFailure as exc:
+        exc.profile = _setup_profile(frame, user_event)
+        raise
     except Rejected:
         raise
     except Exception as exc:
-        raise _transport_failure(exc, stage) from None
+        failure = _transport_failure(exc, stage)
+        failure.profile = _setup_profile(frame, user_event)
+        raise failure from None
 
 
 async def _stopper(stop, seconds):

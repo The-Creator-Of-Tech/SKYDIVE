@@ -97,3 +97,56 @@ class ConcurrentControllerTests(unittest.TestCase):
         c.bar.set_media_activity.assert_called_once_with(None,None)
         c.bar.set_status.assert_called_once_with("Connecting","connecting")
         self.assertTrue(c.bar.set_interaction_allowed.call_args.args[0]["submit"])
+
+class LiveModeTests(unittest.TestCase):
+    def controller(self, mode):
+        c=object.__new__(ConcurrentDesktopController)
+        c.coordinator=ConcurrentSessionCoordinator()
+        c.media_worker=None
+        c.media_events=queue.Queue()
+        c.kind=None
+        c.target=None
+        c.preview_frame=None
+        c.vision=None
+        c.screen_lock=threading.RLock()
+        c.screen_epoch=0
+        c.screen_ticket=None
+        c.media_cache=None
+        c._busy=Mock(return_value=False)
+        c._choose_live_mode=Mock(return_value=(mode,30))
+        c._dialog_parent=Mock()
+        c._compose=Mock()
+        return c
+    def test_compatibility_actual_controller_sends_no_transcript_or_screen(self):
+        from unittest.mock import patch
+        c=self.controller("compat")
+        with patch.dict("os.environ",{"GEMINI_API_KEY":"synthetic-not-a-real-key"}), \
+             patch("skydive_assist.concurrent_controller.run_live") as run, \
+             patch("skydive_assist.concurrent_controller.messagebox.askyesno") as consent:
+            self.assertTrue(c.live())
+            c.media_worker.join(2)
+            self.assertFalse(c.media_worker.is_alive())
+            c._choose_live_mode.assert_called_once_with(False,compatibility=True)
+            self.assertIsNone(run.call_args.args[1])
+            self.assertIsNone(run.call_args.kwargs["user_event"])
+            self.assertIsNone(run.call_args.kwargs["frame_source"])
+            self.assertIsNone(run.call_args.kwargs["screen_guard"])
+            consent.assert_not_called()
+    def test_spoken_task_mode_requires_consent_and_is_not_silent_fallback(self):
+        from unittest.mock import patch
+        c=self.controller("audio")
+        with patch.dict("os.environ",{"GEMINI_API_KEY":"synthetic-not-a-real-key"}), \
+             patch("skydive_assist.concurrent_controller.run_live") as run, \
+             patch("skydive_assist.concurrent_controller.messagebox.askyesno",return_value=False) as consent:
+            self.assertFalse(c.live())
+            consent.assert_called_once()
+            run.assert_not_called()
+        with patch.dict("os.environ",{"GEMINI_API_KEY":"synthetic-not-a-real-key"}), \
+             patch("skydive_assist.concurrent_controller.run_live") as run, \
+             patch("skydive_assist.concurrent_controller.messagebox.askyesno",return_value=True):
+            self.assertTrue(c.live())
+            c.media_worker.join(2)
+            self.assertFalse(c.media_worker.is_alive())
+            self.assertTrue(callable(run.call_args.kwargs["user_event"]))
+            self.assertIsNone(run.call_args.args[1])
+            run.assert_called_once()

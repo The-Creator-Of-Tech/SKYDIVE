@@ -575,7 +575,7 @@ class DesktopController:
         return self._start("dictation",run,"connecting","Speak your request. Stop cancels transcription.",
                            "Mic audio → Gemini")
 
-    def _choose_live_mode(self,screen_available):
+    def _choose_live_mode(self,screen_available,*,compatibility=False):
         """Explicit microphone consent; screen sharing is optional and off by default."""
         parent=self._dialog_parent()
         dialog=tk.Toplevel(parent)
@@ -586,11 +586,19 @@ class DesktopController:
         ttk.Label(body,text="Gemini Live",font=("Segoe UI",14,"bold")).pack(anchor="w")
         ttk.Label(body,text="Talk naturally and hear spoken replies. Voice only works without any app or screen capture. "
                   "Google receives microphone audio during the session; eligible free usage depends on your project quota "
-                  "and data-use terms. Use non-sensitive content and headphones. Speech fragments are shown for review; actual input transcription may stop a running task. Review and authorize any new objective.",
+                  "and data-use terms. Use non-sensitive content and headphones.",
                   wraplength=440).pack(anchor="w",pady=(6,10))
-        mode=tk.StringVar(master=dialog,value="audio")
+        mode=tk.StringVar(master=dialog,value="compat" if compatibility else "audio")
         duration=tk.StringVar(master=dialog,value="120")
-        ttk.Radiobutton(body,text="Voice only • no screenshot or desktop action",variable=mode,value="audio").pack(anchor="w",pady=3)
+        if compatibility:
+            ttk.Radiobutton(body,text="Voice only — compatibility (no speech transcript)",variable=mode,value="compat").pack(anchor="w",pady=3)
+            ttk.Label(body,text="Same audio-only setup as v0.3.1. Use this for a controlled voice connection test. Typed tasks remain available; spoken task review is not enabled.",
+                      wraplength=435).pack(anchor="w",pady=(0,5))
+            ttk.Radiobutton(body,text="Voice + reviewed spoken tasks (input transcription)",variable=mode,value="audio").pack(anchor="w",pady=3)
+            ttk.Label(body,text="Input speech fragments can stop a task and be reviewed for a new one. Every new task still requires authorization. No automatic retry or mode switching.",
+                      wraplength=435).pack(anchor="w",pady=(0,5))
+        else:
+            ttk.Radiobutton(body,text="Voice only • no screenshot or desktop action",variable=mode,value="audio").pack(anchor="w",pady=3)
         screen=ttk.Radiobutton(body,text="Voice + explicitly reviewed selected-app preview",variable=mode,value="screen")
         screen.pack(anchor="w",pady=3)
         if not screen_available:
@@ -616,9 +624,10 @@ class DesktopController:
         picked=[]
         def accept():
             selected=mode.get()
-            allowed=screen_available or selected=="audio"
+            allowed=(selected=="screen" and screen_available or selected=="audio"
+                     or selected=="compat" and compatibility)
             limits=(30,60,120) if selected=="screen" else (30,60,120,180,300)
-            if not allowed or selected not in {"audio","screen"} or int(duration.get()) not in limits:
+            if not allowed or int(duration.get()) not in limits:
                 return
             picked.append((selected,int(duration.get())))
             dialog.destroy()

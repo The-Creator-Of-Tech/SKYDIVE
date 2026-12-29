@@ -301,17 +301,18 @@ class ConcurrentDesktopController(DesktopController):
             return False
         available=(not self._busy() and self.target is not None and self.preview_frame is not None
                    and self.preview_frame.identity==self.target.identity and not self.preview_frame.saved_path)
-        choice=self._choose_live_mode(available)
+        choice=self._choose_live_mode(available,compatibility=True)
         if choice is None:
             return False
         mode,seconds=choice
         attached=mode=="screen"
-        if (mode not in {"audio","screen"} or type(seconds) is not int
+        transcript=mode in {"audio","screen"}
+        if (mode not in {"compat","audio","screen"} or type(seconds) is not int
                 or not 1<=seconds<=(120 if attached else 300) or attached and not available):
             self._show_error("LIVE-SESSION: Invalid session duration or sharing mode.")
             return False
         # Separate explicit consent for input transcripts and any task sharing.
-        if not messagebox.askyesno("Consent to reviewed voice corrections?",
+        if transcript and not messagebox.askyesno("Consent to reviewed voice corrections?",
             "Gemini input speech fragments may stop any active desktop task. They are held only in memory for you to review. "
             "They never grant new task authority. If a screen is attached, later separately authorized tasks in that exact app "
             "may share their verified current frames. Voice remains active if screen sharing pauses. Continue?",
@@ -333,7 +334,8 @@ class ConcurrentDesktopController(DesktopController):
         meter=AudioMeter()
         self.media_meter=meter
         self.media_phase="connecting"
-        self.media_message="Starting Gemini Live."
+        self.media_message=("Connecting: speech review enabled." if transcript
+                            else "Connecting: compatibility voice only.")
         def run():
             try:
                 initial=None
@@ -355,12 +357,13 @@ class ConcurrentDesktopController(DesktopController):
                     self.media_events.put((lease,phase,msg))
                 run_live(LIVE_MODEL,initial,lease.cancel,status,seconds=seconds,
                          frame_source=(lambda:self._frame_source(lease)) if attached else None,
-                         meter=meter,user_event=lambda event:self._on_user_event(lease,event),
+                         meter=meter,user_event=(lambda event:self._on_user_event(lease,event)) if transcript else None,
                          allow_paused_frames=attached,
                          screen_guard=(lambda png:self._screen_delivery(lease,png)) if attached else None)
             except Exception as exc:
                 if not lease.cancel.is_set():
-                    detail=(f"LIVE-{exc.stage.upper()}/{exc.category.upper()}: {exc}" if isinstance(exc,LiveFailure)
+                    detail=(f"LIVE-{exc.stage.upper()}/{exc.category.upper()}"
+                            f"{' ['+exc.profile+']' if exc.profile else ''}: {exc}" if isinstance(exc,LiveFailure)
                             else str(exc) if isinstance(exc,Rejected)
                             else "LIVE-INTERNAL: unexpected local Live failure.")
                     self.media_events.put((lease,"error",detail))
