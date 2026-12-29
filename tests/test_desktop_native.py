@@ -1,0 +1,198 @@
+"""Boundary tests and opt-in genuine Windows Chrome / Notepad operations."""
+from dataclasses import FrozenInstanceError
+from hashlib import sha256
+from pathlib import Path
+import os
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+from types import SimpleNamespace
+
+from skydive_assist import desktop_native as adapter
+
+from skydive_assist.desktop_broker import DesktopAction, _valid_public_search_url
+from skydive_assist.desktop_native import (DesktopWindow, DesktopTarget, _new_path,
+    _notepad_text, _search_url, _verify_actual_save, list_desktop_windows, launch_fresh_app)
+from skydive_assist.session import Rejected
+from skydive_assist.win32 import set_dpi_awareness
+
+
+class DesktopNativeBoundaryTests(unittest.TestCase):
+    def test_search_only_fixed_public_google_url(self):
+        query = "Windows Notepad & syntax?"
+        url = _search_url(query)
+        self.assertTrue(_valid_public_search_url(url, query))
+        self.assertTrue(url.startswith("https://www.google.com/search?q="))
+        self.assertFalse(_valid_public_search_url("https://other.example/search?q=" + query, query))
+        with self.assertRaises(Rejected):
+            _search_url("bad\nquery")
+        with self.assertRaises(Rejected):
+            _search_url("x" * 257)
+
+    def test_immutable_descriptor_and_plain_literal(self):
+        desc = DesktopWindow("notepad", 1, 2, 3, "C:\\Notepad.exe", "Notepad")
+        self.assertIn("Notepad", desc.label)
+        with self.assertRaises(FrozenInstanceError):
+            desc.pid = 4
+        self.assertEqual(_notepad_text("one\r\ntwo"), "one\ntwo")
+        with self.assertRaises(Rejected):
+            _notepad_text("bad\x00text")
+
+    def test_native_output_verification_is_read_only_and_no_overwrite(self):
+        # Real filesystem readback only; this does not simulate a Notepad save.
+        with TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "native.txt"
+            selected, parents = _new_path(str(path))
+            self.assertEqual(selected, path)
+            self.assertFalse(path.exists())
+            with self.assertRaises(Rejected):
+                _verify_actual_save(path, "one\ntwo", parents)
+            self.assertFalse(path.exists(), "Verification must never export or create a file")
+            original = b"one\r\ntwo"
+            path.write_bytes(original)
+            self.assertEqual(_verify_actual_save(path, "one\ntwo", parents), sha256(original).hexdigest())
+            with self.assertRaises(Rejected):
+                _new_path(str(path))
+            with self.assertRaises(Rejected):
+                _verify_actual_save(path, "different", parents)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_cancelled_launch_does_not_touch_windows_or_start_process(self):
+        cancel = threading.Event()
+        cancel.set()
+        with patch.object(adapter.native, "ensure_windows") as windows, patch.object(
+                adapter.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(Rejected, "launch stopped"):
+                launch_fresh_app("chrome", cancel)
+            windows.assert_not_called()
+            popen.assert_not_called()
+
+    def test_absolute_motion_with_negative_virtual_origin(self):
+        # Pure mapping boundary; not evidence of actual native mouse motion.
+        desktop = (-1920, -100, 3840, 1200)
+        point = adapter._absolute_point(-1920, -100, desktop)
+        self.assertEqual(point, (8, 27))
+        self.assertEqual(adapter._absolute_point(1919, 1099, desktop), (65527, 65508))
+        with self.assertRaises(Rejected):
+            adapter._absolute_point(1920, 0, desktop)
+        with self.assertRaises(Rejected):
+            adapter._absolute_point(0, 0, (0, 0, 0, 0))
+
+    def test_observation_rejects_background_before_reading_app(self):
+        target = DesktopTarget.__new__(DesktopTarget)
+        target.identity = SimpleNamespace(hwnd=17)
+        target._window = Mock()
+        with patch.object(adapter, "_Foreground", return_value=18, create=True):
+            with self.assertRaisesRegex(Rejected, "lost foreground"):
+                target._observe(None, None)
+        target._window.assert_not_called()
+
+    def test_value_pattern_never_overwrites_late_manual_text(self):
+        target = DesktopTarget.__new__(DesktopTarget)
+        target.identity = SimpleNamespace(hwnd=17, pid=18)
+        target._expected_text = target._saved_path = ""
+        target._focus_editor = Mock()
+        target._guard_edit = Mock()
+        target._require_running = Mock()
+        target._require_foreground = Mock()
+        edit, value = Mock(), Mock()
+        edit.GetCurrentPropertyValue.return_value = True
+        with patch.object(adapter, "_value", return_value=value), patch.object(
+                adapter, "_editor_readback", return_value="user's manual edit"):
+            with self.assertRaisesRegex(Rejected, "no longer blank"):
+                target._replace_text(None, None, SimpleNamespace(text=""), edit, "approved", lambda: False)
+        value.SetValue.assert_not_called()
+        target._require_foreground.assert_not_called()
+
+    @unittest.skipIf(sys.platform == "win32", "Non-Windows boundary")
+    def test_non_windows_has_no_desktop_target(self):
+        self.assertEqual(list_desktop_windows(), ())
+        with self.assertRaises(Rejected):
+            DesktopTarget(None)
+
+
+@unittest.skipUnless(sys.platform == "win32" and os.environ.get("AERO_TEST_DESKTOP_NATIVE") == "1",
+                     "Opt-in genuine hosted Windows desktop integration")
+class NativeDesktopTests(unittest.TestCase):
+    @staticmethod
+    def _wait_new(app, started):
+        from skydive_assist.desktop_native import _Foreground
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            found = [item for item in list_desktop_windows()
+                     if item.application == app and item.creation_time >= started]
+            if len(found) == 1:
+                if _Foreground() != found[0].hwnd:
+                    raise Rejected("Fresh test app did not become foreground")
+                return found[0]
+            time.sleep(0.15)
+        return None
+
+    def test_real_notepad_literal_draft_and_native_save_as(self):
+        set_dpi_awareness()
+        from skydive_assist.read_only_window import _system_directory
+        if any(item.application == "notepad" for item in list_desktop_windows()):
+            self.skipTest("Existing Notepad window present; never operate pre-existing user content")
+        exe = os.path.join(_system_directory(), "notepad.exe")
+        if not os.path.isfile(exe):
+            self.skipTest("Modern Notepad launcher unavailable")
+        started = time.time_ns() // 100 + 116444736000000000
+        subprocess.Popen([exe], executable=exe, shell=False, cwd=os.path.dirname(exe),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        descriptor = self._wait_new("notepad", started)
+        if descriptor is None:
+            self.skipTest("No newly created verified modern Notepad window on this hosted desktop")
+        target = DesktopTarget(descriptor)
+        self.addCleanup(target.close)
+        initial = target.capture()
+        self.assertEqual(initial.verified_text, "")
+        text = "Aero real native document\nVerified second line"
+        target.execute(DesktopAction("replace_text", "notepad_edit", text), initial, threading.Event())
+        draft = target.capture()
+        self.assertEqual(draft.verified_text, text)
+        with TemporaryDirectory() as directory:
+            output = Path(directory).resolve() / "native-notepad.txt"
+            target.execute(DesktopAction("save_as", "notepad_save", str(output)), draft, threading.Event())
+            complete = target.capture()
+            actual = output.read_bytes()
+            self.assertIn(actual, {text.encode("utf-8"), text.replace("\n", "\r\n").encode("utf-8")})
+            self.assertTrue(complete.settled)
+            self.assertEqual(complete.saved_path, str(output))
+            self.assertEqual(complete.saved_sha256, sha256(actual).hexdigest())
+            self.assertEqual(complete.verified_text, text)
+        target.close()
+        with self.assertRaises(Rejected):
+            target.capture()
+
+    def test_real_chrome_public_search(self):
+        set_dpi_awareness()
+        from skydive_assist.desktop_native import _chrome_paths, _ISOLATED_CHROME, _Foreground
+        if not any(os.path.isfile(path) for path in _chrome_paths()):
+            self.skipTest("Google Chrome executable unavailable on hosted desktop")
+        descriptor = launch_fresh_app("chrome")
+        proc, _, profile = _ISOLATED_CHROME[descriptor.pid]
+        target = None
+        try:
+            self.assertEqual(descriptor.pid, proc.pid)
+            if _Foreground() != descriptor.hwnd:
+                self.skipTest("Fresh isolated Chrome did not become foreground on the hosted desktop")
+            target = DesktopTarget(descriptor)
+            first = target.capture()
+            self.assertEqual(first.verified_url, "about:blank")
+            query = "Microsoft Windows Notepad official documentation"
+            target.execute(DesktopAction("search", "chrome_address", query), first, threading.Event())
+            answer = target.capture()
+            self.assertTrue(answer.settled)
+            self.assertTrue(_valid_public_search_url(answer.verified_url, query))
+        finally:
+            if target:
+                target.close()
+            # Only exact synthetic browser Popen, never discovered apps.
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            _ISOLATED_CHROME.pop(proc.pid, None)

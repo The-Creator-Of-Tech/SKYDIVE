@@ -22,29 +22,23 @@ $py=Join-Path $venv 'Scripts\python.exe'
 if ($LASTEXITCODE -ne 0) { throw 'Build dependencies failed.' }
 & $py -m pip check
 if ($LASTEXITCODE -ne 0) { throw 'Build dependencies inconsistent.' }
+& $py -c "from comtypes.client import GetModule; GetModule('UIAutomationCore.dll')"
+if ($LASTEXITCODE -ne 0) { throw 'UI Automation interop generation failed.' }
 $spec=Join-Path $root 'spec'
 New-Item -ItemType Directory -Path $spec | Out-Null
 $mainDist=Join-Path $root 'main-dist'
-$childDist=Join-Path $root 'child-dist'
 $mainArgs=@('--noconfirm','--clean','--onedir','--windowed','--name','AeroWorkbench',
     '--paths',$repo,'--distpath',$mainDist,'--workpath',(Join-Path $root 'main-work'),'--specpath',$spec,
     '--collect-all','vosk','--collect-all','_sounddevice_data','--hidden-import','_cffi_backend',
-    '--hidden-import','sounddevice','--collect-submodules','websockets','packaging/workbench_entry.py')
+    '--hidden-import','sounddevice','--collect-submodules','websockets',
+    '--collect-all','comtypes','--hidden-import','comtypes.gen.UIAutomationClient','packaging/workbench_entry.py')
 & $py -m PyInstaller @mainArgs
 if ($LASTEXITCODE -ne 0) { throw 'GUI executable packaging failed.' }
-$childArgs=@('--noconfirm','--clean','--onedir','--console','--name','AeroWorkspace',
-    '--paths',$repo,'--distpath',$childDist,'--workpath',(Join-Path $root 'child-work'),'--specpath',$spec,
-    'packaging/workspace_entry.py')
-& $py -m PyInstaller @childArgs
-if ($LASTEXITCODE -ne 0) { throw 'Native workspace executable packaging failed.' }
 $appDir=Join-Path $mainDist 'AeroWorkbench'
-$workspaceSource=Join-Path $childDist 'AeroWorkspace'
-$workspaceDest=Join-Path $appDir 'workspace'
-if (Test-Path -LiteralPath $workspaceDest) { throw 'Unexpected existing workspace bundle.' }
-Copy-Item -LiteralPath $workspaceSource -Destination $workspaceDest -Recurse
-foreach ($exe in @((Join-Path $appDir 'AeroWorkbench.exe'),(Join-Path $workspaceDest 'AeroWorkspace.exe'))) {
-    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing expected executable: $exe" }
+if (-not (Test-Path -LiteralPath (Join-Path $appDir 'AeroWorkbench.exe') -PathType Leaf)) {
+    throw 'Expected desktop GUI executable missing.'
 }
+# No practice workspace executable is bundled in this real desktop candidate.
 $docs=Join-Path $appDir 'docs'
 New-Item -ItemType Directory -Path $docs | Out-Null
 Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination (Join-Path $docs 'README.md')

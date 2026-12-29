@@ -46,7 +46,7 @@ try {
     $app=Join-Path $installRoot 'AeroWorkbench.exe'
     $child=Join-Path $installRoot 'workspace\AeroWorkspace.exe'
     Assert-True (Test-Path -LiteralPath $app -PathType Leaf) 'Installed GUI missing.'
-    Assert-True (Test-Path -LiteralPath $child -PathType Leaf) 'Installed native child missing.'
+    Assert-True (-not (Test-Path -LiteralPath $child)) 'Unexpected retired practice workspace binary.'
     $uninstallers=@(Get-ChildItem -LiteralPath $installRoot -Filter 'unins*.exe' -File)
     Assert-True ($uninstallers.Count -eq 1) 'Expected exactly one actual uninstaller.'
     $uninstaller=$uninstallers[0].FullName
@@ -62,7 +62,7 @@ try {
         Wait-OwnProcess $verified 90000 'Installed GUI self-test'
     } finally {
         # Preserve exact diagnostics even if the real installed test fails.
-        foreach ($name in @('report.json','document.txt','workspace-evidence.png')) {
+        foreach ($name in @('report.json','floating-evidence.png')) {
             $available=Join-Path $selftest $name
             if (Test-Path -LiteralPath $available -PathType Leaf) {
                 Copy-Item -LiteralPath $available -Destination (Join-Path $evidence $name)
@@ -73,11 +73,18 @@ try {
     Assert-True (Test-Path -LiteralPath $reportPath) 'Installed app self-test omitted report.'
     $report=Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
     Assert-True ($report.result -eq 'passed' -and $report.frozen -eq $true) 'Packaged GUI self-test did not pass as frozen executable.'
-    $doc=Join-Path $selftest 'document.txt'
+    Assert-True ($report.mode -eq 'real desktop controller installed lifecycle') 'Wrong packaged entrypoint.'
+    $checks.Add('actual installed frozen floating desktop controller started and exited')
+    $checks.Add('global emergency shortcut registration and release verified')
+    $checks.Add('no-target task refusal and local provider setup verified')
+    if ($report.floating_image_sha256) {
+        $image=Join-Path $selftest 'floating-evidence.png'
+        Assert-True ((Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash.ToLowerInvariant() -eq $report.floating_image_sha256) 'Floating evidence hash mismatch.'
+        $checks.Add('actual app-only floating controller screenshot hash verified')
+    }
+    $doc=Join-Path $testRoot 'unrelated-outside-file.txt'
+    [IO.File]::WriteAllText($doc,'preserve outside user file')
     $docHash=(Get-FileHash -LiteralPath $doc -Algorithm SHA256).Hash.ToLowerInvariant()
-    Assert-True ($docHash -eq $report.document_sha256) 'Independent external document hash did not match.'
-    $checks.Add('actual installed frozen GUI started, native document edited and exited')
-    $checks.Add('actual output independently verified by external SHA256')
     # User-owned/unrelated data deliberately left inside and outside install
     # root must not be erased by uninstallation.
     $keep=Join-Path $installRoot 'unrelated-user-note.txt'
@@ -90,17 +97,17 @@ try {
     Assert-True (-not (Test-Path -LiteralPath $child)) 'Native child remains after uninstall.'
     Assert-True (-not (Test-Path -LiteralPath $shortcut)) 'Start menu shortcut remains after uninstall.'
     Assert-True ((Get-Content -LiteralPath $keep -Raw) -eq 'preserve unrelated user file') 'Unrelated in-folder file was deleted/changed.'
-    Assert-True ((Get-FileHash -LiteralPath $doc -Algorithm SHA256).Hash.ToLowerInvariant() -eq $docHash) 'User-exported document was changed.'
+    Assert-True ((Get-FileHash -LiteralPath $doc -Algorithm SHA256).Hash.ToLowerInvariant() -eq $docHash) 'Unrelated outside file was changed.'
     Assert-True ([Environment]::GetEnvironmentVariable('Path','User') -eq $userPath) 'User PATH changed.'
     Assert-True ([Environment]::GetEnvironmentVariable('Path','Machine') -eq $machinePath) 'Machine PATH changed.'
     $uninstallEntries=@(Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object {$_.DisplayName -eq 'Aero Workbench'})
     Assert-True ($uninstallEntries.Count -eq 0) 'Product uninstall registry entry remains.'
     $checks.Add('actual scoped uninstall removed binaries, shortcut and registration')
-    $checks.Add('unrelated in-folder file and separately exported document preserved')
+    $checks.Add('unrelated in-folder and outside files preserved')
     $checks.Add('user and machine PATH unchanged')
     @{result='passed'; installer_sha256=(Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant();checks=$checks; selftest=$report} |
         ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'installer-validation.json') -Encoding UTF8
-    Write-Output 'ACTUAL INSTALL / FROZEN GUI / NATIVE ACTION / EXPORT / EXIT / UNINSTALL PASS'
+    Write-Output 'ACTUAL INSTALL / REAL FLOATING CONTROLLER / HOTKEY / EXIT / UNINSTALL PASS'
 } finally {
     if ($uninstaller -and (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
         # Clean only the exact already-created test installation if a check fails.

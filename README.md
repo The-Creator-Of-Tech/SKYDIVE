@@ -88,3 +88,11 @@ installer until the exact workflow run is green.** Use only the successful
 run's artifact; do not bypass SmartScreen. The setup wizard can continue offline
 or accept your own Gemini key for this process only. The Vosk model is separate.
 See [Windows acceptance matrix](docs/ACCEPTANCE-WINDOWS.md).
+
+## Real selected-desktop candidate (0.3.0)
+
+The new isolated candidate uses the actual floating desktop task controller,
+not the practice workspace, as the default installed and source entrypoint.
+See the [real desktop task scope, consent, verification and limitations](docs/REAL-DESKTOP-CANDIDATE.md).
+The earlier 0.2 proof is historical; this candidate requires its own exact
+native, package and physical workflow results. Do not claim full Skydive parity.

@@ -1,0 +1,160 @@
+"""Disposable hosted test of installed real desktop controller, no user data.
+
+This verifies startup/UI/hotkey and bundled native libraries, not a claim of
+actual external app or provider acceptance. Native app cases run independently.
+"""
+import ctypes as C
+from ctypes import wintypes as W
+import hashlib
+import importlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tkinter as tk
+from PIL import Image
+from .desktop_app import DesktopController
+from .document_workflow import _selected_path
+from .session import Rejected
+from .win32 import set_dpi_awareness
+
+def _test_directory(value):
+    path=Path(value)
+    if (os.environ.get("GITHUB_ACTIONS")!="true"
+            or os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted"
+            or os.environ.get("AERO_DISPOSABLE_INSTALL_TEST")!="1"):
+        raise Rejected("Installed self-test requires disposable hosted CI.")
+    if (not path.is_absolute() or not path.is_dir() or not path.name.startswith("AeroWorkbench-selftest-")
+            or path.is_symlink() or any(path.iterdir())):
+        raise Rejected("Choose an empty designated hosted test directory.")
+    _selected_path(path/"verified.txt")
+    return path
+
+def own_bar_png(controller):
+    """Capture only this process's visible Tk client; never desktop pixels."""
+    from . import win32 as native
+    hwnd=native.GetAncestor(controller.bar.window.winfo_id(),2)
+    rect=W.RECT()
+    if (not hwnd or native.owner(hwnd)!=os.getpid() or not native.IsWindowVisible(hwnd)
+            or not native.GetClientRect(hwnd,C.byref(rect))):
+        raise Rejected("Floating controller identity could not be verified.")
+    width,height=rect.right,rect.bottom
+    if not 1<=width<=1600 or not 1<=height<=1200:
+        raise Rejected("Unexpected floating window dimensions.")
+    hdc=native.GetDC(hwnd)
+    mem=bmp=old=None
+    try:
+        if not hdc:
+            raise Rejected("Floating controller surface unavailable.")
+        mem=native.CreateCompatibleDC(hdc)
+        bmp=native.CreateCompatibleBitmap(hdc,width,height)
+        if not mem or not bmp:
+            raise Rejected("Floating evidence allocation failed.")
+        old=native.SelectObject(mem,bmp)
+        if not old or not native.PrintWindow(hwnd,mem,1):
+            raise Rejected("Floating app-only capture unsupported.")
+        native.SelectObject(mem,old)
+        old=None
+        info=native.BIH(C.sizeof(native.BIH),width,-height,1,32,0,width*height*4,0,0,0,0)
+        data=C.create_string_buffer(width*height*4)
+        if native.GetDIBits(hdc,bmp,0,height,data,C.byref(info),0)!=height:
+            raise Rejected("Floating evidence readback failed.")
+        image=Image.frombytes("RGB",(width,height),data.raw,"raw","BGRX")
+        if all(lo==hi for lo,hi in image.getextrema()):
+            raise Rejected("Floating app-only evidence was blank.")
+        out=io.BytesIO()
+        image.save(out,format="PNG")
+        return out.getvalue()
+    finally:
+        if old and mem:
+            native.SelectObject(mem,old)
+        if bmp:
+            native.DeleteObject(bmp)
+        if mem:
+            native.DeleteDC(mem)
+        if hdc:
+            native.ReleaseDC(hwnd,hdc)
+
+def run_selftest(directory_value):
+    try:
+        directory=_test_directory(directory_value)
+    except (Rejected,OSError):
+        return 2
+    report={"result":"failed","frozen":bool(getattr(sys,"frozen",False)),
+            "mode":"real desktop controller installed lifecycle",
+            "actual_native_external_apps_tested":False,
+            "real_provider_tested":False,"microphone_recording_tested":False,
+            "checks":[]}
+    root=controller=None
+    try:
+        # Never use any ambient provider credential in hosted lifecycle testing.
+        os.environ.pop("GEMINI_API_KEY",None)
+        set_dpi_awareness()
+        for dependency in ("PIL","websockets","sounddevice","vosk",
+                           "comtypes.gen.UIAutomationClient","skydive_assist.desktop_native"):
+            importlib.import_module(dependency)
+            report["checks"].append("installed dependency imported: "+dependency)
+        root=tk.Tk()
+        controller=DesktopController(root)
+        root.update()
+        if root.winfo_viewable() or not controller.bar.visible:
+            raise Rejected("Real desktop controller did not start as primary floating surface.")
+        if not controller.hotkey.available:
+            raise Rejected("Global emergency stop registration unavailable; task execution disabled.")
+        report["checks"].append("actual floating controller visible; global emergency shortcut registered")
+        try:
+            data=own_bar_png(controller)
+            with (directory/"floating-evidence.png").open("xb") as stream:
+                stream.write(data)
+            report["floating_image_sha256"]=hashlib.sha256(data).hexdigest()
+        except Rejected:
+            report["floating_image_available"]=False
+        controller.bar.set_input("synthetic request without selected app")
+        controller.bar.submit_button.invoke()
+        root.update()
+        if controller.target is not None or controller._busy():
+            raise Rejected("Task without a selected app was not blocked.")
+        if controller.bar.input_var.get()!="synthetic request without selected app":
+            raise Rejected("Rejected request was lost from the floating input.")
+        report["checks"].append("actual floating input refuses unauthorized no-target task and preserves text")
+        controller.settings()
+        root.update()
+        if not controller.setup or not controller.setup.dialog.winfo_exists():
+            raise Rejected("Actual provider settings wizard did not open.")
+        controller.setup.offline_button.invoke()
+        root.update()
+        if os.environ.get("GEMINI_API_KEY"):
+            raise Rejected("Unexpected provider key.")
+        report["checks"].append("actual settings wizard accepts offline close without provider call")
+        controller.bar._buttons["stop"].invoke()
+        root.update()
+        if not controller.cancel.is_set():
+            raise Rejected("Visible Stop did not disarm the controller.")
+        report["checks"].append("actual visible Stop disarms controller")
+        controller.close()
+        if controller.hotkey.available:
+            raise Rejected("Global stop shortcut was not released on exit.")
+        report["checks"].append("actual floating controller exits and unregisters shortcut")
+        report["result"]="passed"
+    except Exception as exc:
+        report["error_type"]=type(exc).__name__
+        if isinstance(exc,Rejected):
+            report["error"]=str(exc)[:300]
+        if controller:
+            try:
+                controller.close()
+            except Exception:
+                pass
+        if root:
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
+    try:
+        with (directory/"report.json").open("x",encoding="utf-8",newline="\n") as stream:
+            json.dump(report,stream,indent=2)
+            stream.write("\n")
+    except OSError:
+        return 3
+    return 0 if report["result"]=="passed" else 1

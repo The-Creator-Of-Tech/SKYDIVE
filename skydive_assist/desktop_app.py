@@ -1,0 +1,557 @@
+"""Original floating controller for consented real desktop tasks."""
+import os
+import queue
+import re
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk,messagebox,simpledialog,filedialog
+from pathlib import Path
+from .session import Rejected
+from .desktop_broker import DesktopBroker,TaskAuthorization,_same_state
+from .desktop_runner import TaskRunner
+from .desktop_planner import MODEL
+from .floating_bar import FloatingBar
+from .setup_ui import ProviderSetup
+from .remote_dictation import transcribe
+from .audio_meter import AudioMeter
+from .emergency_stop import EmergencyHotkey,HOTKEY_DESCRIPTION
+from .manual_activity import ManualActivityGuard
+from .live_guidance import run_live,capture_callback_pending,MODEL as LIVE_MODEL
+from .document_workflow import _selected_path
+from .win32 import set_dpi_awareness
+
+class DesktopController:
+    def __init__(self,root):
+        self.root=root
+        root.title("Aero Workbench — desktop session controls")
+        root.geometry("510x300")
+        root.minsize(460,270)
+        self.target=None
+        self.preview_frame=None
+        self.worker=None
+        self.kind=None
+        self.broker=None
+        self.cancel=threading.Event()
+        self.lock=threading.Lock()
+        self.generation=0
+        self.stop_requested=False
+        self.closing=False
+        self.latest=None
+        self.events=queue.Queue()
+        self.history=[]
+        self.meter=None
+        self.phase="stopped"
+        self.privacy="No screen / mic shared"
+        self.setup=None
+        self.pending_guide=None
+        self.status=tk.StringVar(value="Open a supported app and select it.")
+        self.bar=FloatingBar(root,self.submit,self.dictate,self.stop,self.settings,
+                             self.show_panel,self.capture,self.live,
+                             on_select=self.select_app)
+        self.hotkey=EmergencyHotkey(self.emergency_stop)
+        hotkey_ok=self.hotkey.start()
+        pane=ttk.Frame(root,padding=18)
+        pane.pack(fill="both",expand=True)
+        ttk.Label(pane,text="Aero Workbench",font=("Segoe UI",18,"bold")).pack(anchor="w")
+        ttk.Label(pane,text="Select a fresh blank Chrome tab or fresh blank Notepad. "
+                  "Review a local preview, authorize one bounded task, then the assistant "
+                  "checks each step on the actual selected app.",
+                  wraplength=460).pack(anchor="w",pady=8)
+        ttk.Label(pane,textvariable=self.status,wraplength=460).pack(anchor="w",pady=6)
+        ttk.Label(pane,text=("Emergency stop: "+HOTKEY_DESCRIPTION if hotkey_ok else
+                           "Emergency global shortcut unavailable. Desktop task execution is disabled."),
+                  wraplength=460).pack(anchor="w",pady=4)
+        row=ttk.Frame(pane)
+        row.pack(fill="x",pady=12)
+        for text,fn in (("Open floating bar",self.show_bar),("Gemini setup",self.settings),
+                        ("Stop",self.stop),("Exit",self.close)):
+            ttk.Button(row,text=text,command=fn).pack(side="left",padx=4)
+        root.protocol("WM_DELETE_WINDOW",self.show_bar)
+        root.withdraw()
+        self.bar.show()
+        self._display("stopped","Open a fresh blank Chrome or Notepad window, then Select.",
+                      "No screen / mic shared")
+        root.after(45,self.poll)
+
+    def _busy(self):
+        return bool((self.worker and self.worker.is_alive()) or capture_callback_pending())
+
+    def _dialog_parent(self):
+        return self.bar.window if self.bar.visible else self.root
+
+    def _display(self,phase,message,privacy=None):
+        self.phase=phase
+        if privacy is not None:
+            self.privacy=privacy
+        self.status.set(str(message))
+        self.bar.set_status(str(message),phase)
+        self.bar.set_privacy(self.privacy)
+
+    def _remember(self,text):
+        self.history.append(str(text)[:600])
+        self.history=self.history[-16:]
+        self.bar.set_history(self.history)
+
+    def show_panel(self):
+        self.root.deiconify()
+        self.root.lift()
+
+    def show_bar(self):
+        self.root.withdraw()
+        self.bar.show()
+
+    def settings(self):
+        if self._busy():
+            self._display(self.phase,"Stop the active task before changing provider setup.")
+            return False
+        if self.setup and self.setup.dialog.winfo_exists():
+            self.setup.dialog.lift()
+            return True
+        def changed():
+            self._display("idle","Provider setup changed. No request sent.", "No screen / mic shared")
+        self.setup=ProviderSetup(self._dialog_parent(),changed,mode="settings")
+        return True
+
+    def _detach(self):
+        if self.target is not None:
+            try:
+                self.target.close()
+            except Exception:
+                pass
+        self.target=None
+        self.preview_frame=None
+        self.pending_guide=None
+        self.bar.set_guide_available(False)
+        self.bar.set_preview(None)
+
+    def select_app(self):
+        if self._busy():
+            return False
+        from .desktop_native import DesktopTarget,list_desktop_windows
+        try:
+            options=list_desktop_windows()
+        except Exception as exc:
+            self._display("error",str(exc) if isinstance(exc,Rejected) else "Compatible window discovery failed.")
+            return False
+        parent=self._dialog_parent()
+        dialog=tk.Toplevel(parent)
+        dialog.title("Select a verified application")
+        dialog.transient(parent)
+        ttk.Label(dialog,text="Launch a new isolated Chrome profile or select a fresh blank Notepad. "
+                  "Personal Chrome is excluded. No capture or provider transfer occurs from selection alone.",
+                  wraplength=410).pack(padx=12,pady=10)
+        choices=tk.Listbox(dialog,height=max(2,min(6,len(options))),exportselection=False)
+        for option in options:
+            choices.insert("end",option.label)
+        choices.pack(fill="x",padx=12)
+        picked=[]
+        def choose():
+            indices=choices.curselection()
+            if indices:
+                picked.append(options[indices[0]])
+                dialog.destroy()
+        ttk.Button(dialog,text="Select exact window",command=choose).pack(pady=8)
+        def launch():
+            picked.append("launch_isolated")
+            dialog.destroy()
+        ttk.Button(dialog,text="Launch isolated Chrome",command=launch).pack(pady=(0,6))
+        ttk.Button(dialog,text="Cancel",command=dialog.destroy).pack(pady=(0,8))
+        dialog.grab_set()
+        self.root.wait_window(dialog)
+        if not picked:
+            return False
+        if picked[0]=="launch_isolated":
+            return self._confirm_launch_chrome()
+        return self._install_target(picked[0])
+
+    def _confirm_launch_chrome(self,pending_query=None):
+        if self._busy():
+            return False
+        if not messagebox.askyesno("Launch new isolated Chrome?",
+            "Open the installed signed Google Chrome in a new temporary isolated profile with a single blank tab. "
+            "No personal browser profile or website is shared. This explicitly launched browser stays open until you close it.",
+            parent=self._dialog_parent()):
+            return False
+        from .desktop_native import launch_fresh_app
+        def run(cancel,generation):
+            descriptor=launch_fresh_app("chrome",cancel=cancel)
+            with self.lock:
+                if generation==self.generation and not cancel.is_set():
+                    self.events.put_nowait((generation,"selected",descriptor))
+                    if pending_query:
+                        self.events.put_nowait((generation,"transcript",pending_query))
+        return self._start("launch",run,"acting","Launching verified isolated Chrome. Stop prevents any further action.",
+                           "Local app launch only")
+
+    def _install_target(self,descriptor):
+        from .desktop_native import DesktopTarget
+        try:
+            target=DesktopTarget(descriptor)
+            self._detach()
+            self.target=target
+            self._display("idle","Selected "+target.identity.app+". Click Capture, then focus the selected app.",
+                          "No screen / mic shared")
+            return True
+        except Exception as exc:
+            self._display("error",str(exc) if isinstance(exc,Rejected) else "Window identity could not be established.")
+            return False
+
+    def _foreground(self,target,cancel):
+        from . import win32 as native
+        import ctypes as C
+        from ctypes import wintypes as W
+        class LastInput(C.Structure):
+            _fields_=[("cbSize",W.UINT),("dwTime",W.DWORD)]
+        last=native.bind(native.u,"GetLastInputInfo",W.BOOL,C.POINTER(LastInput))
+        ticks=native.bind(native.k,"GetTickCount",W.DWORD)
+        deadline=time.monotonic()+8
+        # Let the user finish the explicit focus gesture before arming the
+        # physical-activity guard. Only inactivity elapsed time is read.
+        while time.monotonic()<deadline:
+            if cancel.is_set():
+                raise Rejected("Stopped before foreground capture.")
+            sample=LastInput(C.sizeof(LastInput),0)
+            if (native.GetForegroundWindow()==target.identity.hwnd and last(C.byref(sample))
+                    and ((ticks()-sample.dwTime)&0xffffffff)>=300):
+                return
+            cancel.wait(.04)
+        raise Rejected("Selected app did not become foreground and still. Focus it, release input and try again.")
+
+    def _emit(self,generation,phase,message,frame=None):
+        with self.lock:
+            if generation!=self.generation or self.cancel.is_set():
+                return
+            if frame is not None:
+                self.latest=(generation,frame)
+            self.events.put_nowait((generation,phase,str(message)[:800]))
+
+    def _start(self,kind,fn,phase,message,privacy):
+        if self.closing or self._busy():
+            return False
+        with self.lock:
+            self.generation+=1
+            generation=self.generation
+            self.cancel=threading.Event()
+            cancel=self.cancel
+            self.stop_requested=False
+            self.latest=None
+            self.broker=None
+            self.kind=kind
+        def run():
+            try:
+                fn(cancel,generation)
+            except Exception as exc:
+                if not cancel.is_set():
+                    self._emit(generation,"error",str(exc) if isinstance(exc,Rejected) else
+                               "Operation failed safely. Inspect the selected app.")
+            finally:
+                with self.lock:
+                    if generation==self.generation and self.broker:
+                        self.broker.stop()
+                        self.broker=None
+        self.worker=threading.Thread(target=run,name="aero-desktop-"+kind,daemon=True)
+        self.worker.start()
+        self._display(phase,message,privacy)
+        return True
+
+    def capture(self):
+        if self._busy():
+            return False
+        if self.target is None:
+            self._display("error","Select an app before capture.")
+            return False
+        target=self.target
+        self.preview_frame=None
+        self.bar.set_preview(None)
+        def run(cancel,generation):
+            self._foreground(target,cancel)
+            frame=target.capture()
+            if frame.identity!=target.identity:
+                raise Rejected("Selected app identity changed.")
+            self._emit(generation,"idle","Actual selected-app preview ready. Nothing sent to a provider.",frame)
+        return self._start("capture",run,"capturing","Focus the selected app within eight seconds.",
+                           "Local capture only")
+
+    def submit(self,objective):
+        if self._busy() or not isinstance(objective,str) or not objective.strip():
+            return False
+        launch=re.fullmatch(r"(?:open|launch|start)\s+(?:google\s+)?chrome(?:\s+and\s+(?:search(?:\s+for)?|find)\s+(.{1,200}))?[.!]?",objective.strip(),re.I)
+        if launch:
+            return self._confirm_launch_chrome(launch.group(1))
+        if self.target is None or self.preview_frame is None:
+            self._display("error","Select a fresh app and capture its local preview first.")
+            return False
+        if not self.hotkey.available:
+            self._display("error","Global emergency shortcut unavailable. Desktop execution disabled.")
+            return False
+        if not os.environ.get("GEMINI_API_KEY"):
+            self._display("error","Configure your own Gemini key in Settings before authorizing a task.")
+            return False
+        parent=self._dialog_parent()
+        identity=self.target.identity
+        if identity.app=="chrome":
+            query=simpledialog.askstring("Authorize public search","Enter the exact public Google search query:",
+                                         initialvalue=objective,parent=parent)
+            if not query:
+                return False
+            auth=TaskAuthorization(identity,"chrome_search",query=query,max_actions=4,ttl_seconds=120)
+            scope="Perform this public Google search only:\n"+query
+        elif identity.app=="notepad":
+            dialog=tk.Toplevel(parent)
+            dialog.transient(parent)
+            dialog.title("Authorize literal fresh Notepad draft")
+            ttk.Label(dialog,text="Review the exact non-sensitive text to type into the blank Notepad.",
+                      wraplength=440).pack(padx=12,pady=8)
+            editor=tk.Text(dialog,width=58,height=8,wrap="word")
+            editor.insert("1.0",objective)
+            editor.pack(padx=12,pady=5)
+            picked=[]
+            def accept():
+                text=editor.get("1.0","end-1c")
+                if text.strip():
+                    picked.append(text)
+                    dialog.destroy()
+            ttk.Button(dialog,text="Use this draft",command=accept).pack(pady=5)
+            ttk.Button(dialog,text="Cancel",command=dialog.destroy).pack(pady=(0,8))
+            dialog.grab_set()
+            self.root.wait_window(dialog)
+            if not picked:
+                return False
+            selected=filedialog.asksaveasfilename(parent=parent,title="Authorize a NEW local .txt output (cancel to draft only)",
+                                                  defaultextension=".txt",filetypes=[("Text files","*.txt")])
+            path=None
+            if selected:
+                try:
+                    path=str(_selected_path(selected))
+                    if Path(path).exists():
+                        raise Rejected("Existing file is not an authorized output. Choose a new name.")
+                except Rejected as exc:
+                    self._display("error",str(exc))
+                    return False
+            auth=TaskAuthorization(identity,"notepad_draft",draft_text=picked[0],save_path=path,
+                                   max_actions=6,ttl_seconds=120)
+            scope="Type the exact reviewed draft in this blank Notepad."
+            if path:
+                scope+="\nPerform native Save As only to this new path:\n"+path
+        else:
+            return False
+        try:
+            # Validate authorization locally before requesting any remote consent.
+            from .desktop_broker import _validate_authorization
+            _validate_authorization(auth)
+        except Rejected as exc:
+            self._display("error",str(exc))
+            return False
+        if not messagebox.askyesno("Authorize one selected-app task?",
+            scope+"\n\nShare selected app snapshots and approved request content with Google Gemini for up to 120 seconds. "
+            "Routine in-scope steps may execute without extra clicks; no unrelated windows, credentials, login, payment, messages, "
+            "downloads, shell or existing file overwrite. Non-sensitive synthetic content only. "
+            "Google free-tier content may improve products; quota/charges may apply. "
+            "During this task, physical keyboard/mouse activity disarms the task; only activity flags are checked, never key content/coordinates logged. "
+            "Stop or "+HOTKEY_DESCRIPTION+" disarms new input (already-in-flight input cannot be recalled). Continue?",
+            parent=parent):
+            return False
+        target=self.target
+        shown_preview=self.preview_frame
+        def run(cancel,generation):
+            broker=DesktopBroker(auth,target)
+            with self.lock:
+                if cancel.is_set() or generation!=self.generation:
+                    broker.stop()
+                    return
+                self.broker=broker
+            self._foreground(target,cancel)
+            activity=ManualActivityGuard(self.emergency_stop)
+            try:
+                if not activity.start():
+                    broker.stop()
+                    raise Rejected("Manual activity guard unavailable; no autonomous desktop input authorized.")
+                if cancel.is_set():
+                    broker.stop()
+                    return
+                def on_guide(frame,action):
+                    with self.lock:
+                        if generation==self.generation and not cancel.is_set():
+                            self.events.put_nowait((generation,"guide_ready",(frame,action)))
+                runner=TaskRunner(broker,objective,
+                    lambda phase,msg,frame=None:self._emit(generation,phase,msg,frame),
+                    expected_preview=shown_preview,guard_ok=lambda:activity.available,
+                    on_guide=on_guide)
+                completed=runner.run()
+                if not completed:
+                    self._emit(generation,"paused","Task paused for user guidance; native completion not claimed.")
+            finally:
+                activity.close()
+                if activity.pending:
+                    self._emit(generation,"stopping","Awaiting passive activity guard cleanup; no new actions.")
+                    while activity.pending:
+                        time.sleep(.1)
+        accepted=self._start("task",run,"capturing","Task authorized. Focus selected app within eight seconds.",
+                             "Authorized app → Gemini")
+        if accepted:
+            self._remember("User task: "+objective)
+        return accepted
+
+    def dictate(self):
+        if self._busy():
+            self.stop()
+            return False
+        if not os.environ.get("GEMINI_API_KEY"):
+            self._display("error","Configure Gemini in Settings to dictate.")
+            return False
+        if not messagebox.askyesno("Dictate a request?",
+            "Record up to five seconds and send only that microphone audio to Gemini for transcription. "
+            "No screen or action is sent. Verify/edit the words before authorizing a desktop task.",
+            parent=self._dialog_parent()):
+            return False
+        self.meter=AudioMeter()
+        meter=self.meter
+        def run(cancel,generation):
+            try:
+                words=transcribe(MODEL,cancel,meter,consent=True)
+                with self.lock:
+                    if generation==self.generation and not cancel.is_set():
+                        self.events.put_nowait((generation,"transcript",words))
+            finally:
+                meter.close()
+        return self._start("dictation",run,"connecting","Speak your request. Stop cancels transcription.",
+                           "Mic audio → Gemini")
+
+    def live(self):
+        if self._busy():
+            self.stop()
+            return False
+        if self.target is None or self.preview_frame is None:
+            self._display("error","Select a supported app and capture its local preview first.")
+            return False
+        if not os.environ.get("GEMINI_API_KEY"):
+            self._display("error","Configure Gemini before Live guidance.")
+            return False
+        if not messagebox.askyesno("Live voice + selected-app guidance?",
+             "For up to 30 seconds, send live microphone audio and approved selected-app screenshots "
+             "at most once per second to Gemini and play spoken replies. No desktop actions in Live guidance. "
+             "Use headphones and only synthetic non-sensitive content. Stop at any time; provider quota/data policies apply.",
+             parent=self._dialog_parent()):
+            return False
+        target=self.target
+        snapshot=self.preview_frame
+        self.meter=AudioMeter()
+        meter=self.meter
+        def run(cancel,generation):
+            try:
+                self._foreground(target,cancel)
+                current=target.capture()
+                if not _same_state(snapshot,current):
+                    raise Rejected("App changed after Live consent. Capture a fresh preview.")
+                def frame_source():
+                    if cancel.is_set():
+                        raise Rejected("Live stopped.")
+                    frame=target.capture()
+                    if frame.identity!=snapshot.identity:
+                        raise Rejected("Live selected app changed.")
+                    self._emit(generation,"listening","Live selected-app frame refreshed.",frame)
+                    return frame.png
+                run_live(LIVE_MODEL,current.png,cancel,
+                         lambda msg:self._emit(generation,"connecting",msg),
+                         seconds=30,frame_source=frame_source,meter=meter)
+            finally:
+                meter.close()
+        return self._start("live",run,"connecting","Focus selected app. Starting consented Live guidance.",
+                           "Mic + app → Gemini")
+
+    def emergency_stop(self):
+        """Safe from registered hotkey thread; no Tk or waiting on active OS calls."""
+        with self.lock:
+            self.cancel.set()
+            if self.broker is not None:
+                self.broker.stop()
+            self.generation+=1
+            self.latest=None
+            self.stop_requested=True
+
+    def stop(self):
+        self.emergency_stop()
+        self.preview_frame=None
+        self.bar.set_preview(None)
+        self._display("stopping" if self._busy() else "stopped","Stopped; no new input authorized. Waiting for any in-flight cleanup.",
+                      "Stopping • no new input" if self._busy() else "No screen / mic shared")
+
+    def poll(self):
+        if self.closing and not self._busy():
+            self._finish_close()
+            return
+        with self.lock:
+            generation=self.generation
+            stopped=self.stop_requested
+            latest=self.latest
+            self.latest=None
+        if latest and latest[0]==generation and not stopped and not self.cancel.is_set():
+            self.preview_frame=latest[1]
+            self.bar.set_preview(latest[1].png)
+        while True:
+            try:
+                gen,phase,message=self.events.get_nowait()
+            except queue.Empty:
+                break
+            if gen!=generation or gen!=self.generation or stopped or self.cancel.is_set():
+                continue
+            if phase=="selected":
+                self._install_target(message)
+            elif phase=="guide_ready":
+                self.pending_guide=message
+                self._remember("A verified guide point is available in the selected-app observation; desktop marker support is separate.")
+            elif phase=="transcript":
+                self.bar.set_input(message)
+                self._display("idle","Transcript ready. Review/edit it before authorizing a task.")
+            else:
+                self._display(phase,message)
+                if phase in {"idle","paused","error"} or "independently verified" in message:
+                    self._remember(message)
+        if stopped:
+            self.preview_frame=None
+            self.bar.set_preview(None)
+            if self._busy():
+                self._display("stopping","Stopped. No new input; waiting for in-flight cleanup.","Stopping • no new input")
+            else:
+                with self.lock:
+                    self.stop_requested=False
+                    self.broker=None
+                self._detach()
+                self._display("stopped","Stopped. Select an app again for a new task.","No screen / mic shared")
+        elif capture_callback_pending() and not (self.worker and self.worker.is_alive()):
+            self._display("stopping","Local selected-app capture is still completing; no transmission.","Local cleanup • no upload")
+        elif self._busy() and self.kind in {"dictation","live"} and self.meter is not None:
+            phase,level=self.meter.reading()
+            if phase in {"listening","speaking"}:
+                self._display(phase,"Actual voice activity on the consented session.")
+            self.bar.set_audio_level(level)
+        elif not self._busy() and self.kind:
+            self.kind=None
+            self.bar.set_audio_level(0.)
+            self.privacy="Local preview • no transfer" if self.preview_frame else "No screen / mic shared"
+            self.bar.set_privacy(self.privacy)
+            if self.phase in {"capturing","connecting","thinking","acting","listening","speaking","stopping"}:
+                self._display("idle","Operation ended. Review actual status; no further actions are queued.",
+                              "Local preview • no transfer" if self.preview_frame else "No screen / mic shared")
+        self.root.after(45,self.poll)
+
+    def close(self):
+        if not self.closing:
+            self.closing=True
+            self.stop()
+        if not self._busy():
+            self._finish_close()
+
+    def _finish_close(self):
+        self._detach()
+        self.hotkey.close()
+        self.bar.set_status("Stopped","stopped")
+        self.bar.close()
+        self.root.destroy()
+
+def main():
+    set_dpi_awareness()
+    root=tk.Tk()
+    DesktopController(root)
+    root.mainloop()

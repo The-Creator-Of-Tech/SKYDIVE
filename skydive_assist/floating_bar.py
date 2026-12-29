@@ -1,0 +1,685 @@
+"""Original Aero desktop command bar: controls over explicit local task sessions.
+
+All work is delegated to explicit callbacks supplied by the console. This UI
+never starts a microphone, captures a screen, calls a model or executes input.
+No transcript, image, meter or progress values are fabricated or persisted.
+"""
+from collections import deque
+from io import BytesIO
+import math
+import sys
+import time
+import tkinter as tk
+
+SHELL = "#102131"
+FIELD = "#1b3044"
+EDGE = "#325269"
+TEXT = "#eaf4f5"
+MUTED = "#a6becc"
+TEAL = "#49d7bc"
+AMBER = "#f0c579"
+RED = "#ff8e92"
+BLUE = "#76bcff"
+KEY = "#ff00ff"
+COMPACT_HEIGHT = 124
+EXPANDED_HEIGHT = 330
+MAX_HISTORY = 16
+MAX_HISTORY_LINE = 400
+MAX_PROPOSAL = 20_000
+MAX_PREVIEW_BYTES = 4_000_000
+METER_FRESH_SECONDS = 0.6
+PHASES = {
+    "idle": ("Ready", TEAL),
+    "capturing": ("Capturing", BLUE),
+    "connecting": ("Connecting", AMBER),
+    "listening": ("Listening", AMBER),
+    "thinking": ("Requesting", TEAL),
+    "acting": ("Applying", TEAL),
+    "speaking": ("Voice reply", BLUE),
+    "awaiting_approval": ("Review needed", AMBER),
+    "stopping": ("Stopping", AMBER),
+    "paused": ("Paused", MUTED),
+    "stopped": ("Stopped", MUTED),
+    "error": ("Error", RED),
+}
+BUSY_PHASES = frozenset({"capturing", "connecting", "listening", "thinking",
+                         "speaking", "acting", "stopping"})
+VOICE_PHASES = frozenset({"listening", "speaking"})
+
+
+def _single_line(value, limit):
+    if not isinstance(value, str):
+        return ""
+    return "".join(c if c.isprintable() else " " for c in value[:limit*2]).strip()[:limit]
+
+
+def _history_lines(entries):
+    if not isinstance(entries, (list, tuple, deque)):
+        return ()
+    lines = deque(maxlen=MAX_HISTORY)
+    for item in entries:
+        if isinstance(item, str):
+            text = item
+        elif (isinstance(item, (tuple, list)) and len(item) == 2
+              and all(isinstance(v, str) for v in item)):
+            text = item[0] + ": " + item[1]
+        else:
+            continue
+        text = _single_line(text, MAX_HISTORY_LINE)
+        if text:
+            lines.append(text)
+    return tuple(lines)
+
+
+def _proposal_text(text):
+    """Preserve exact review text; never authorize from a truncated preview."""
+    if not isinstance(text, str) or not text.strip() or len(text) > MAX_PROPOSAL:
+        return None
+    if any(not c.isprintable() and c not in "\n\t" for c in text):
+        return None
+    return text
+
+
+def _position(x, y, width, height, screen_width, screen_height):
+    """Keep the user-dragged bar in the available primary screen rectangle."""
+    return (max(0, min(int(x), max(0, screen_width - width))),
+            max(0, min(int(y), max(0, screen_height - height))))
+
+
+class _BarState:
+    """Testable UI state; microphone meter samples must come from caller."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.phase = "idle"
+        self.started = clock()
+        self.status = "Select a target to start."
+        self.privacy = "App-only · consent required"
+        self._levels = deque(maxlen=14)
+
+    def status_update(self, text, phase):
+        if phase not in PHASES:
+            raise ValueError("Unknown floating bar phase.")
+        if phase != self.phase:
+            self.started = self.clock()
+            self._levels.clear()
+        self.phase = phase
+        self.status = _single_line(text, 240)
+
+    def add_level(self, level):
+        if level is None:
+            self._levels.clear()
+            return
+        if (self.phase not in VOICE_PHASES or type(level) not in (int, float)
+                or not math.isfinite(level) or not 0.0 <= level <= 1.0):
+            return
+        self._levels.append((self.clock(), float(level)))
+
+    def levels(self):
+        if self.phase not in VOICE_PHASES:
+            return ()
+        cutoff = self.clock() - METER_FRESH_SECONDS
+        return tuple(level for timestamp, level in self._levels if timestamp >= cutoff)
+
+    def elapsed(self):
+        if self.phase not in BUSY_PHASES:
+            return ""
+        seconds = max(0, int(self.clock() - self.started))
+        return f"{seconds // 60}:{seconds % 60:02}"
+
+
+class FloatingBar:
+    """An original interactive, draggable Tk desktop top-level command bar."""
+
+    def __init__(self, root, on_submit, on_mic, on_stop, on_settings, on_restore,
+                 on_capture, on_live, *, on_approve=None, on_reject=None,
+                 on_select=None, on_guide=None):
+        self.root = root
+        self._callbacks = {
+            "submit": on_submit, "mic": on_mic, "stop": on_stop,
+            "settings": on_settings, "restore": on_restore, "capture": on_capture,
+            "live": on_live, "approve": on_approve, "reject": on_reject,
+            "select": on_select, "guide": on_guide,
+        }
+        self._state = _BarState()
+        self._history = ()
+        self._exact_proposal = None
+        self._proposal_present = False
+        self._guide_available = False
+        self._preview = None
+        self._closed = False
+        self._hide_pending = False
+        self._close_pending = False
+        self._restoring = False
+        self._expanded = False
+        self._tab = "history"
+        self._drag = None
+        self._timer = None
+        self._buttons = {}
+        self.width = max(460, min(680, root.winfo_screenwidth() - 24))
+        self.height = COMPACT_HEIGHT
+        self._xy = _position((root.winfo_screenwidth() - self.width) // 2,
+                             14, self.width, self.height,
+                             root.winfo_screenwidth(), root.winfo_screenheight())
+
+        self.window = tk.Toplevel(root)
+        self.window.withdraw()
+        self.window.title("Aero Workbench • Floating command bar")
+        self.window.overrideredirect(True)
+        self.window.attributes("-topmost", True)
+        self.window.resizable(False, False)
+        try:
+            if sys.platform == "win32":
+                self.window.configure(bg=KEY)
+                self.window.attributes("-transparentcolor", KEY)
+                canvas_bg = KEY
+            else:
+                canvas_bg = SHELL
+        except tk.TclError:
+            canvas_bg = SHELL
+        self.window.configure(bg=canvas_bg)
+        self.window.protocol("WM_DELETE_WINDOW", self.hide)
+        self.window.bind("<Escape>", lambda _: self._invoke("stop"))
+        self.canvas = tk.Canvas(self.window, bg=canvas_bg,
+                                highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.content = tk.Frame(self.canvas, bg=SHELL)
+        self.canvas.create_window(12, 10, anchor="nw", window=self.content,
+                                  tags=("content",), width=self.width-24,
+                                  height=self.height-20)
+        self._build_compact()
+        self._build_expansion()
+        self._resize(COMPACT_HEIGHT)
+        self._render_state()
+        self._tick()
+
+    def _button(self, parent, caption, key=None, command=None, accent=False, **kw):
+        normal = "#25495b" if accent else FIELD
+        fg = TEXT
+        btn = tk.Button(parent, text=caption, command=command or
+                        (lambda: self._invoke(key)), bg=normal, fg=fg,
+                        activebackground="#35586b", activeforeground=TEXT,
+                        disabledforeground="#74838e", relief="flat", bd=0,
+                        font=("Segoe UI", 9, "bold"), padx=8, pady=3,
+                        cursor="hand2", highlightthickness=0, **kw)
+        btn.bind("<Enter>", lambda _: btn.configure(bg="#35586b")
+                 if str(btn.cget("state")) != "disabled" else None)
+        btn.bind("<Leave>", lambda _: btn.configure(bg=normal))
+        if key is not None:
+            self._buttons[key] = btn
+            if self._callbacks.get(key) is None:
+                btn.configure(state="disabled")
+        return btn
+
+    def _build_compact(self):
+        header = tk.Frame(self.content, bg=SHELL, height=28)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        brand = tk.Label(header, text="AERO  /", bg=SHELL, fg=TEAL,
+                         font=("Segoe UI", 12, "bold"), cursor="fleur")
+        brand.pack(side="left", padx=(2, 7))
+        self.indicator = tk.Canvas(header, bg=SHELL, width=34, height=23,
+                                   bd=0, highlightthickness=0)
+        self.indicator.pack(side="left")
+        self.phase_label = tk.Label(header, text="", bg=SHELL, fg=TEXT,
+                                    font=("Segoe UI", 10, "bold"), cursor="fleur")
+        self.phase_label.pack(side="left", padx=(1, 4))
+        self.elapsed_label = tk.Label(header, text="", bg=SHELL, fg=MUTED,
+                                      font=("Segoe UI", 9), cursor="fleur")
+        self.elapsed_label.pack(side="left")
+
+        self._button(header, "−", command=self.hide).pack(side="right", padx=(3,0))
+        self._button(header, "Open", key="restore", command=self.hide).pack(side="right", padx=(3,0))
+        self._button(header, "Settings", key="settings").pack(side="right", padx=(3,0))
+        self.expand_button = self._button(header, "Details ▾", command=self.toggle_details)
+        self.expand_button.pack(side="right", padx=(3,0))
+        for widget in (header, brand, self.indicator, self.phase_label, self.elapsed_label):
+            widget.bind("<ButtonPress-1>", self._drag_start)
+            widget.bind("<B1-Motion>", self._drag_move)
+            widget.bind("<ButtonRelease-1>", self._drag_end)
+
+        row = tk.Frame(self.content, bg=SHELL, height=37)
+        row.pack(fill="x", pady=(5,4))
+        row.pack_propagate(False)
+        self.input_var = tk.StringVar(master=self.window)
+        input_holder = tk.Frame(row, bg=FIELD)
+        input_holder.pack(side="left", fill="both", expand=True, padx=(0,5))
+        tk.Label(input_holder, text="Ask", bg=FIELD, fg=MUTED,
+                 font=("Segoe UI",9,"bold")).pack(side="left", padx=7)
+        self.entry = tk.Entry(input_holder, textvariable=self.input_var, bg=FIELD,
+                              fg=TEXT, insertbackground=TEXT, bd=0,
+                              font=("Segoe UI",11), relief="flat",
+                              highlightthickness=0)
+        self.entry.pack(side="left", fill="both", expand=True, padx=(0,5), pady=3)
+        self.entry.bind("<Return>", self._submit_event)
+        # This occurs only as a result of the user's click on the entry; show()
+        # itself never forces keyboard focus away from a working application.
+        self.entry.bind("<Button-1>", lambda _: self.entry.focus_force())
+
+        stop_button = self._button(row, "Stop", key="stop")
+        stop_button.configure(bg="#633740", activebackground="#834951", fg="#ffe0e0")
+        stop_button.bind("<Leave>", lambda _: stop_button.configure(bg="#633740"))
+        stop_button.bind("<Enter>", lambda _: stop_button.configure(bg="#834951"))
+        stop_button.pack(side="right", fill="y", padx=(3,0))
+        self._button(row, "Live", key="live").pack(side="right", fill="y", padx=(3,0))
+        self._button(row, "Mic", key="mic").pack(side="right", fill="y", padx=(3,0))
+        self.submit_button = self._button(row, "Send", key="submit",
+                                          command=self._submit, accent=True)
+        self.submit_button.pack(side="right", fill="y", padx=(3,0))
+
+        footer = tk.Frame(self.content, bg=SHELL, height=25)
+        footer.pack(fill="x")
+        footer.pack_propagate(False)
+        self._button(footer, "Target", key="select").pack(side="left", padx=(0,4))
+        self._button(footer, "View", key="capture", command=self._capture).pack(side="left")
+        self.privacy_label = tk.Label(footer, bg=SHELL, fg=AMBER,
+                                      anchor="e", width=34, font=("Segoe UI",8,"bold"))
+        # Reserve privacy space before the flexible status label so even a
+        # long provider status cannot push the media indicator out of view.
+        self.privacy_label.pack(side="right")
+        self.status_label = tk.Label(footer, bg=SHELL, fg=MUTED,
+                                     width=1, anchor="w", font=("Segoe UI",9))
+        self.status_label.pack(side="left", fill="x", expand=True, padx=(7,2))
+
+    def _build_expansion(self):
+        self.panel = tk.Frame(self.content, bg=SHELL)
+        nav = tk.Frame(self.panel, bg=SHELL)
+        nav.pack(fill="x", pady=(2,5))
+        self.history_tab = self._button(nav, "Activity",
+                                        command=lambda: self._set_tab("history"))
+        self.history_tab.pack(side="left", padx=(0,4))
+        self.review_tab = self._button(nav, "Preview & review",
+                                       command=lambda: self._set_tab("review"))
+        self.review_tab.pack(side="left")
+        self.history_pane = tk.Frame(self.panel, bg=FIELD)
+        self.review_pane = tk.Frame(self.panel, bg=SHELL)
+        history_scroll = tk.Scrollbar(self.history_pane)
+        history_scroll.pack(side="right", fill="y")
+        self.history_text = tk.Text(self.history_pane, bg=FIELD, fg=TEXT, wrap="word",
+                                     bd=0, relief="flat", padx=10, pady=8,
+                                     height=6, font=("Segoe UI",10),
+                                     yscrollcommand=history_scroll.set)
+        self.history_text.pack(fill="both", expand=True)
+        history_scroll.config(command=self.history_text.yview)
+
+        review_body = tk.Frame(self.review_pane, bg=SHELL)
+        review_body.pack(fill="both", expand=True)
+        preview_pane = tk.Frame(review_body, bg=FIELD, width=220)
+        preview_pane.pack(side="left", fill="y", padx=(0,7))
+        preview_pane.pack_propagate(False)
+        tk.Label(preview_pane, text="APP PREVIEW", bg=FIELD, fg=MUTED,
+                 font=("Segoe UI",8,"bold")).pack(anchor="w", padx=7, pady=(5,0))
+        self.preview_label = tk.Label(preview_pane, bg=FIELD, fg=MUTED,
+                                       text="No approved image", font=("Segoe UI",9))
+        self.preview_label.pack(fill="both", expand=True, padx=4, pady=4)
+        exact = tk.Frame(review_body, bg=FIELD)
+        exact.pack(side="left", fill="both", expand=True)
+        tk.Label(exact, text="EXACT ACTION REVIEW", bg=FIELD, fg=MUTED,
+                 font=("Segoe UI",8,"bold")).pack(anchor="w", padx=7, pady=(5,0))
+        exact_inner = tk.Frame(exact, bg=FIELD)
+        exact_inner.pack(fill="both", expand=True)
+        exact_scroll = tk.Scrollbar(exact_inner)
+        exact_scroll.pack(side="right", fill="y")
+        self.proposal_text = tk.Text(exact_inner, bg=FIELD, fg=TEXT, wrap="word",
+                                      bd=0, relief="flat", padx=7, pady=4,
+                                      font=("Segoe UI",9), height=4,
+                                      yscrollcommand=exact_scroll.set)
+        self.proposal_text.pack(side="left", fill="both", expand=True)
+        exact_scroll.config(command=self.proposal_text.yview)
+        actions = tk.Frame(self.review_pane, bg=SHELL)
+        actions.pack(fill="x", pady=(5,0))
+        self.approve_button = self._button(actions, "Approve exact action",
+                                           key="approve", accent=True)
+        self.approve_button.pack(side="right")
+        self.reject_button = self._button(actions, "Reject", key="reject")
+        self.reject_button.pack(side="right", padx=(0,5))
+        self.guide_button = self._button(actions, "Desktop guide", key="guide")
+        self.guide_button.pack(side="left")
+        self.guide_button.configure(state="disabled")
+        self._replace_text(self.history_text, "No completed activity yet.")
+        self._replace_text(self.proposal_text, "No pending action. Nothing executes without approval.")
+        self.approve_button.configure(state="disabled")
+        self.reject_button.configure(state="disabled")
+
+    @staticmethod
+    def _replace_text(widget, value):
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", value)
+        widget.configure(state="disabled")
+
+    def _invoke(self, action, *args):
+        if self._closed:
+            return False
+        callback = self._callbacks.get(action)
+        if callback is None:
+            return False
+        if action == "approve":
+            if self._exact_proposal is None or self._state.phase in BUSY_PHASES:
+                return False
+            # One local click per exact review, even if controller work is
+            # asynchronous. Only a fresh set_proposal can arm the button again.
+            self._exact_proposal = None
+            self.approve_button.configure(state="disabled")
+        if action == "reject" and not self._proposal_present:
+            return False
+        if action == "guide":
+            if not self._guide_available or self._state.phase in BUSY_PHASES:
+                return False
+            self.set_guide_available(False)
+        try:
+            return callback(*args)
+        except Exception:
+            # An exception does not establish that live media stopped.
+            phase = self._state.phase if self._state.phase in BUSY_PHASES else "error"
+            self.set_status("Operation failed. Review the main console for details.", phase)
+            return False
+
+    def _submit_event(self, _):
+        self._submit()
+        return "break"
+
+    def _submit(self):
+        value = self.input_var.get().strip()
+        if not value:
+            return
+        if len(value) > 1000:
+            self.set_status("Request must be 1–1000 characters.", "error")
+            return
+        if self._state.phase in BUSY_PHASES:
+            self._render_state()
+            return
+        if self._invoke("submit", value) is not False:
+            self.input_var.set("")
+
+    def _capture(self):
+        self._set_tab("review")
+        self.expand()
+        self._invoke("capture")
+
+    def _drag_start(self, event):
+        self._drag = (event.x_root, event.y_root, *self._xy)
+
+    def _drag_move(self, event):
+        if self._drag is None:
+            return
+        x, y, ox, oy = self._drag
+        self._xy = _position(ox + event.x_root-x, oy + event.y_root-y,
+                             self.width, self.height, self.root.winfo_screenwidth(),
+                             self.root.winfo_screenheight())
+        self._geometry()
+
+    def _drag_end(self, _):
+        self._drag = None
+
+    def _geometry(self):
+        self.window.geometry(f"{self.width}x{self.height}+{self._xy[0]}+{self._xy[1]}")
+
+    def _resize(self, height):
+        self.height = height
+        self._xy = _position(*self._xy, self.width, self.height,
+                             self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        self._geometry()
+        self.canvas.configure(width=self.width, height=self.height)
+        self.canvas.delete("shell")
+        w, h, r = self.width-2, self.height-2, 24
+        self.canvas.create_polygon(
+            1+r, 1, w-r, 1, w, 1, w, 1+r, w, h-r, w, h,
+            w-r, h, 1+r, h, 1, h, 1, h-r, 1, 1+r, 1, 1,
+            1+r, 1, smooth=True, splinesteps=16, fill=SHELL, outline=EDGE,
+            width=1, tags=("shell",))
+        self.canvas.tag_lower("shell")
+        self.canvas.itemconfigure("content", width=self.width-24, height=self.height-20)
+
+    def _set_tab(self, tab):
+        self._tab = tab
+        self.history_pane.pack_forget()
+        self.review_pane.pack_forget()
+        pane = self.history_pane if tab == "history" else self.review_pane
+        pane.pack(fill="both", expand=True)
+        self.history_tab.configure(fg=TEAL if tab == "history" else TEXT)
+        self.review_tab.configure(fg=TEAL if tab == "review" else TEXT)
+
+    def expand(self):
+        if self._closed:
+            return
+        self._expanded = True
+        self.panel.pack(fill="both", expand=True, pady=(7,0))
+        self._set_tab(self._tab)
+        self.expand_button.configure(text="Details ▴")
+        self._resize(EXPANDED_HEIGHT)
+
+    def collapse(self):
+        if self._closed:
+            return
+        self._expanded = False
+        self.panel.pack_forget()
+        self.expand_button.configure(text="Details ▾")
+        self._resize(COMPACT_HEIGHT)
+
+    def toggle_details(self):
+        if self._expanded:
+            self.collapse()
+        else:
+            self.expand()
+
+    def set_input(self, text):
+        if not self._closed:
+            self.input_var.set(text if isinstance(text,str) else "")
+
+    def set_history(self, entries):
+        if self._closed:
+            return
+        self._history = _history_lines(entries)
+        value = "\n\n".join(self._history) or "No completed activity yet."
+        self._replace_text(self.history_text, value)
+        self.history_text.see("end")
+
+    def set_preview(self, png):
+        if self._closed:
+            return
+        had_preview = self._preview is not None
+        self._preview = None
+        self.preview_label.configure(image="", text="No approved image")
+        if png is None:
+            return
+        if not isinstance(png, bytes) or len(png) > MAX_PREVIEW_BYTES:
+            self.preview_label.configure(text="Preview unavailable")
+            return
+        try:
+            from PIL import Image, ImageTk
+            with Image.open(BytesIO(png), formats=["PNG"]) as img:
+                if img.format != "PNG" or img.width * img.height > 16_000_000:
+                    raise ValueError("Invalid preview")
+                image = img.copy()
+            image.thumbnail((212, 128), Image.Resampling.LANCZOS)
+            self._preview = ImageTk.PhotoImage(image, master=self.window)
+            self.preview_label.configure(image=self._preview, text="")
+        except Exception:
+            self.preview_label.configure(text="Preview unavailable")
+            return
+        # Initial preview reveals evidence; subsequent live samples never
+        # override the user's choice to collapse or switch to Activity.
+        if not had_preview:
+            self._set_tab("review")
+            self.expand()
+
+    def set_proposal(self, text):
+        if self._closed:
+            return
+        self._exact_proposal = _proposal_text(text)
+        self._proposal_present = text is not None
+        if text is None:
+            value = "No pending action. Nothing executes without approval."
+        elif self._exact_proposal is None:
+            value = "Exact action is not safely displayable here. Open the main console to review."
+        else:
+            value = self._exact_proposal
+        self._replace_text(self.proposal_text, value)
+        self.approve_button.configure(state="normal" if self._exact_proposal is not None
+                                      and self._callbacks["approve"]
+                                      and self._state.phase not in BUSY_PHASES else "disabled")
+        self.reject_button.configure(state="normal" if text is not None
+                                     and self._callbacks["reject"] else "disabled")
+        if text is not None:
+            self._set_tab("review")
+            self.expand()
+
+    def set_guide_available(self, value):
+        if self._closed:
+            return
+        self._guide_available = value is True
+        self.guide_button.configure(state="normal" if self._guide_available
+                                    and self._callbacks["guide"]
+                                    and self._state.phase not in BUSY_PHASES else "disabled")
+
+    def set_privacy(self, text):
+        if not self._closed:
+            self._state.privacy = _single_line(text, 120) or "App-only · consent required"
+            self._render_state()
+
+    def set_status(self, text, phase="idle"):
+        if self._closed:
+            return
+        self._state.status_update(text, phase)
+        self._render_state()
+        if phase not in BUSY_PHASES:
+            if self._close_pending:
+                self._destroy()
+            elif self._hide_pending:
+                self._hide_now()
+
+    def set_audio_level(self, level):
+        if not self._closed:
+            self._state.add_level(level)
+            self._render_meter()
+
+    def _render_state(self):
+        title, color = PHASES[self._state.phase]
+        self.phase_label.configure(text=title, fg=color)
+        self.elapsed_label.configure(text=self._state.elapsed())
+        # Labels remain visible regardless of whether Details is collapsed.
+        self.status_label.configure(text=self._state.status)
+        self.privacy_label.configure(text=self._state.privacy,
+                                     fg=AMBER if self._state.phase in VOICE_PHASES
+                                     or self._state.phase in {"connecting", "capturing",
+                                                              "stopping"} else MUTED)
+        busy = self._state.phase in BUSY_PHASES
+        for key in ("submit", "capture", "mic", "live", "select"):
+            self._buttons[key].configure(state="disabled" if busy or
+                                         self._callbacks.get(key) is None else "normal")
+        # Review buttons preserve exact-proposal validity and are never
+        # enabled merely because an animation or model returned.
+        self.approve_button.configure(state="normal" if not busy and
+                                      self._exact_proposal is not None and
+                                      self._callbacks["approve"] else "disabled")
+        self.guide_button.configure(state="normal" if not busy and
+                                    self._guide_available and self._callbacks["guide"]
+                                    else "disabled")
+        self._render_meter()
+
+    def _render_meter(self):
+        self.indicator.delete("all")
+        phase = self._state.phase
+        color = PHASES[phase][1]
+        levels = self._state.levels()
+        if levels:
+            # Draw actual recent RMS measurements only. No clock-driven audio
+            # movement or fabricated amplitudes; stale samples disappear.
+            for index, level in enumerate(levels[-8:]):
+                x = 3 + index * 4
+                half = max(0.5, level * 9)
+                self.indicator.create_line(x, 11-half, x, 11+half,
+                                           fill=color, width=2, capstyle="round")
+        elif phase in VOICE_PHASES:
+            # Static privacy indicator when no real meter samples arrive.
+            self.indicator.create_oval(12, 7, 20, 15, fill=color, outline="")
+        elif phase in BUSY_PHASES:
+            angle = (self._state.clock() - self._state.started) * 240 % 360
+            self.indicator.create_oval(8, 3, 25, 20, outline=EDGE, width=2)
+            self.indicator.create_arc(8, 3, 25, 20, start=angle, extent=106,
+                                      style="arc", outline=color, width=2)
+        else:
+            self.indicator.create_oval(12, 7, 20, 15, fill=color, outline="")
+
+    def _tick(self):
+        if self._closed:
+            return
+        try:
+            if self.visible:
+                self.elapsed_label.configure(text=self._state.elapsed())
+                self._render_meter()
+            self._timer = self.window.after(65, self._tick)
+        except tk.TclError:
+            self._timer = None
+
+    @property
+    def visible(self):
+        if self._closed:
+            return False
+        try:
+            return bool(self.window.winfo_exists() and self.window.state() != "withdrawn"
+                        and self.window.winfo_viewable())
+        except tk.TclError:
+            return False
+
+    def show(self):
+        if not self._closed:
+            self._hide_pending = False
+            self._geometry()
+            self.window.deiconify()
+            self.window.attributes("-topmost", True)
+
+    def hide(self):
+        if self._closed:
+            return
+        # Never turn off the visible privacy indicator while work/media is
+        # still active. Stop is delegated to the controller; only a subsequent
+        # real terminal state causes the requested hide.
+        if self._state.phase in BUSY_PHASES:
+            if not self._hide_pending:
+                self._hide_pending = True
+                if self._state.phase != "stopping":
+                    self._invoke("stop")
+            return
+        self._hide_now()
+
+    def _hide_now(self):
+        self._hide_pending = False
+        if self._restoring or self.window.state() == "withdrawn":
+            return
+        # The floating surface may be the only visible controller. Restore
+        # the advanced console on a user hide/open so it never disappears.
+        self._restoring = True
+        try:
+            if self._invoke("restore") is not False:
+                self.window.withdraw()
+        finally:
+            self._restoring = False
+
+    def close(self):
+        if self._closed:
+            return
+        if self._state.phase in BUSY_PHASES:
+            if not self._close_pending:
+                self._close_pending = True
+                if not self._hide_pending and self._state.phase != "stopping":
+                    self._invoke("stop")
+            return
+        self._destroy()
+
+    def _destroy(self):
+        self._closed = True
+        if self._timer is not None:
+            try:
+                self.window.after_cancel(self._timer)
+            except tk.TclError:
+                pass
+        self._timer = None
+        self._preview = None
+        self._history = ()
+        self._exact_proposal = None
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass

@@ -854,11 +854,10 @@ class Console:
         self.root.destroy()
 
 def main():
-    set_dpi_awareness()
-    root=tk.Tk()
-    console=Console(root)
-    root.after(200,lambda:console.provider_setup("welcome"))
-    root.mainloop()
+    # Original pilot Console remains only for regression tests; the real
+    # selected-desktop task controller is now the user-facing entrypoint.
+    from .desktop_app import main as desktop_main
+    desktop_main()
 
 if __name__=="__main__":
     main()

@@ -1,0 +1,167 @@
+"""Single authorized observe/decide/execute/verify task orchestration."""
+import queue
+import threading
+import time
+from .desktop_broker import DesktopBroker, DesktopAction, _same_state
+from .desktop_planner import plan, MODEL
+from .session import Rejected
+
+class TaskRunner:
+    """Actual native actions only through the scoped broker; no scripted fallback."""
+    def __init__(self,broker,objective,emit,*,expected_preview,guard_ok=lambda:True,on_guide=None,model=MODEL,planner=plan,clock=time.monotonic):
+        if not isinstance(broker,DesktopBroker):
+            raise Rejected("A local task broker is required.")
+        self.broker=broker
+        self.objective=objective
+        self.emit=emit
+        self.model=model
+        self.planner=planner
+        self.clock=clock
+        self.progress=[]
+        self.expected_preview=expected_preview
+        self.guard_ok=guard_ok
+        self.on_guide=on_guide
+
+    def stop(self):
+        self.broker.stop()
+
+    def _guard(self):
+        if not self.guard_ok():
+            self.broker.stop()
+            raise Rejected("Manual activity guard unavailable. No further native input authorized.")
+
+    def _send(self,phase,message,frame=None):
+        self.emit(phase,message,frame)
+
+    def _decide(self,frame,*,interpret_only=False):
+        """Keep the local selected-window preview fresh during an API request.
+
+        One model call at a time. The broker owns all native observation
+        lanes; preview does not create an action authority. A late request
+        never dispatches after Stop; wait until actual remote worker exits.
+        """
+        outcome=queue.Queue(maxsize=1)
+        cancel=self.broker.cancel
+        def request():
+            try:
+                if cancel.is_set():
+                    return
+                action=self.planner(self.broker.authorization,frame,self.objective,
+                                    model=self.model,remote_consent=True,
+                                    progress=tuple(self.progress),interpret_only=interpret_only)
+                if not cancel.is_set():
+                    outcome.put_nowait((True,action))
+            except Exception as exc:
+                if not cancel.is_set():
+                    outcome.put_nowait((False,str(exc) if isinstance(exc,Rejected) else "Gemini request failed."))
+        self._guard()
+        if cancel.is_set():
+            raise Rejected("Task stopped.")
+        worker=threading.Thread(target=request,name="aero-step-planner",daemon=True)
+        worker.start()
+        failure=None
+        try:
+            while worker.is_alive():
+                if cancel.is_set():
+                    break
+                if not self.guard_ok():
+                    self.broker.stop()
+                    failure=Rejected("Manual activity guard was lost.")
+                    break
+                if not interpret_only:
+                    try:
+                        preview=self.broker.preview()
+                        if preview is not None:
+                            self._send("thinking","Gemini considering the authorized task • local preview refreshed.",preview)
+                    except Rejected as exc:
+                        failure=exc
+                        self.broker.stop()
+                        break
+                worker.join(.12)
+        finally:
+            # Do not hide in-flight provider cleanup or allow another task to overlap.
+            if worker.is_alive():
+                self._send("stopping","No new actions. Waiting for in-flight request cleanup.")
+                while worker.is_alive():
+                    worker.join(.1)
+        if failure is not None:
+            raise failure
+        if cancel.is_set():
+            raise Rejected("Task stopped. Late proposal discarded.")
+        try:
+            ok,value=outcome.get_nowait()
+        except queue.Empty:
+            raise Rejected("No valid planner response received.") from None
+        if not ok:
+            raise Rejected(value)
+        if type(value) is not DesktopAction:
+            raise Rejected("Planner did not return a typed action.")
+        return value
+
+    def run(self):
+        """Return actual verification status; never claim a model's proposal succeeded."""
+        from .desktop_broker import _Stale
+        retries=0
+        self._send("capturing","Observing the selected real application.")
+        try:
+            self._guard()
+            frame=self.broker.observe()
+            if not _same_state(self.expected_preview,frame):
+                raise Rejected("Selected app changed after consent. Capture and authorize again before any upload.")
+            while not self.broker.cancel.is_set():
+                self._send("thinking","Requesting one step from Gemini on the approved app.",frame)
+                action=self._decide(frame)
+                if self.broker.cancel.is_set():
+                    raise Rejected("Task stopped.")
+                self._guard()
+                self._send("acting","Checking fresh state and applying only an authorized step.")
+                try:
+                    receipt=self.broker.step(action,frame)
+                except _Stale:
+                    retries+=1
+                    if retries>2 or self.broker.cancel.is_set():
+                        raise Rejected("App changed repeatedly. Task stopped without another input.")
+                    self._send("capturing","App changed before dispatch. Re-observing; no input sent.")
+                    frame=self.broker.observe()
+                    continue
+                frame=receipt.frame
+                if action.kind=="guide":
+                    if self.on_guide is not None and action.point is not None:
+                        self.on_guide(frame,action)
+                    self._send("paused","Guidance: "+action.text,frame)
+                    return False
+                if action.kind=="done":
+                    if not receipt.completed:
+                        raise Rejected("Model completion is not verified locally.")
+                    self._send("idle","Task completion independently verified.",frame)
+                    return True
+                self.progress.append(action.kind+" independently verified")
+                self._send("capturing",self.progress[-1],frame)
+                if receipt.completed:
+                    # Stop remote transfer after native Notepad Save As: the
+                    # selected screenshot can now contain a local filename.
+                    if self.broker.authorization.intent=="notepad_draft":
+                        self._send("idle","Actual Notepad draft/save completion independently verified. No post-save image sent.",frame)
+                        return True
+                    # Chrome explanation is read-only after actual result verification.
+                    self._send("thinking","Native task verified; reading the actual result.",frame)
+                    try:
+                        explanation=self._decide(frame,interpret_only=True)
+                        if explanation.kind in {"done","guide"} and explanation.text:
+                            if explanation.kind=="guide" and explanation.point is not None and self.on_guide is not None:
+                                from .desktop_broker import _point_in_affordance
+                                affordance=next((item for item in frame.affordances if item.id==explanation.target),None)
+                                if affordance is not None and _point_in_affordance(explanation.point,frame,affordance):
+                                    self.on_guide(frame,explanation)
+                            self._send("idle","Verified native task. Gemini explanation: "+explanation.text,frame)
+                        else:
+                            self._send("idle","Verified native task; no valid explanation returned.",frame)
+                    except Rejected:
+                        if self.broker.cancel.is_set():
+                            raise
+                        self._send("idle","Verified native task. Provider explanation unavailable.",frame)
+                    return True
+            raise Rejected("Task stopped.")
+        finally:
+            # Scope is one task only; no auto-resume or lingering authority.
+            self.broker.stop()

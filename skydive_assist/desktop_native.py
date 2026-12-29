@@ -1,0 +1,1153 @@
+"""Native selected Windows Chrome and modern Notepad task adapters.
+
+No unchecked desktop automation. Each operation is a bounded semantic action
+on the exact reviewed foreground application, using UI Automation and guarded
+Win32 input. Chrome only supports a user-authorized public Google search from
+an isolated one-tab about:blank window. Notepad supports a single fresh blank
+editor, literal text, and its actual native Save As dialog to the approved new
+local .txt path. All captures target the selected application's client surface.
+If an installed app, UIA provider or graphics capture is incompatible, reject.
+"""
+from dataclasses import dataclass
+import ctypes as C
+from ctypes import wintypes as W
+from hashlib import sha256
+import io
+import ntpath
+import os
+from pathlib import Path
+import queue
+import re
+import secrets
+import subprocess
+import tempfile
+import sys
+import threading
+import time
+from urllib.parse import urlencode
+
+from . import win32 as native
+from . import read_only_window as checks
+from .desktop_broker import (DesktopIdentity, DesktopFrame, DesktopAffordance, DesktopAction,
+                             _valid_public_search_url, _normalize_newlines)
+from .document_workflow import _selected_path, _parent_snapshot, _verify_saved_bytes
+from .notes import validate_note
+from .session import Rejected
+
+_NOTEPAD_FAMILY = "Microsoft.WindowsNotepad_8wekyb3d8bbwe"
+_NOTEPAD_AUMID = _NOTEPAD_FAMILY + "!App"
+_CHROME_CLASS = "Chrome_WidgetWin_1"
+_NOTEPAD_CLASSES = {"Notepad", "WinUIDesktopWin32WindowClass"}
+_NATIVE_SLOT = threading.Lock()
+_MAX_OPERATION = 30.0
+_ISOLATED_CHROME = {}  # only direct, explicitly launched synthetic-profile Popen handles
+_TRUSTED_CHROME = {}
+
+
+@dataclass(frozen=True)
+class DesktopWindow:
+    application: str
+    hwnd: int
+    pid: int
+    creation_time: int
+    executable: str
+    window_class: str
+    package: str = ""
+
+    @property
+    def label(self):
+        return f"{'Google Chrome' if self.application == 'chrome' else 'Microsoft Notepad'} (PID {self.pid})"
+
+
+@dataclass(frozen=True)
+class _Observation:
+    geometry: tuple[int, int, int, int]
+    tab_id: tuple[int, ...]
+    edit_id: tuple[int, ...]
+    edit_bounds: tuple[int, int, int, int]
+    text: str = ""
+    url: str = ""
+    settled: bool = False
+    document_bounds: tuple[int, int, int, int] | None = None
+    save_bounds: tuple[int, int, int, int] | None = None
+    save_id: tuple[int, ...] | None = None
+
+    @property
+    def digest(self):
+        return sha256(repr(self).encode("utf-8")).hexdigest()
+
+
+def _search_url(query):
+    if not isinstance(query, str) or not 1 <= len(query) <= 256 or not query.isprintable() or not query.strip():
+        raise Rejected("Use a bounded explicitly approved public search query.")
+    return "https://www.google.com/search?" + urlencode({"q": query})
+
+
+def _notepad_text(value):
+    if not isinstance(value, str):
+        raise Rejected("Notepad text readback was unavailable.")
+    return validate_note(_normalize_newlines(value))
+
+
+def _new_path(value):
+    path = _selected_path(value)
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return path, _parent_snapshot(path)
+    except OSError:
+        raise Rejected("The requested output's absence could not be verified.") from None
+    raise Rejected("Save As requires a new file; the selected path already exists.")
+
+
+def _verify_actual_save(path, text, parents):
+    """Verify native Notepad output; never create, modify or export it here."""
+    canonical = _normalize_newlines(text)
+    candidates = (canonical.encode("utf-8"), canonical.replace("\n", "\r\n").encode("utf-8"))
+    try:
+        size = path.lstat().st_size
+    except OSError:
+        raise Rejected("The native Save As output is not available for verification.") from None
+    expected = next((item for item in candidates if len(item) == size), None)
+    if expected is None:
+        raise Rejected("Native Notepad saved unexpected bytes or encoding; output was not verified.")
+    digest, _ = _verify_saved_bytes(path, expected, parents)
+    return digest
+
+
+if sys.platform == "win32":
+    _PackageFamily = native.bind(native.k, "GetPackageFamilyName", W.LONG, W.HANDLE, C.POINTER(W.UINT), W.LPWSTR)
+    _PackageFull = native.bind(native.k, "GetPackageFullName", W.LONG, W.HANDLE, C.POINTER(W.UINT), W.LPWSTR)
+    _AppId = native.bind(native.k, "GetApplicationUserModelId", W.LONG, W.HANDLE, C.POINTER(W.UINT), W.LPWSTR)
+    _PackagePath = native.bind(native.k, "GetPackagePathByFullName", W.LONG, W.LPCWSTR, C.POINTER(W.UINT), W.LPWSTR)
+    _Foreground = native.bind(native.u, "GetForegroundWindow", native.HWND)
+    _Ancestor = native.bind(native.u, "GetAncestor", native.HWND, native.HWND, W.UINT)
+    _ClientToScreen = native.bind(native.u, "ClientToScreen", W.BOOL, native.HWND, C.POINTER(W.POINT))
+    _WindowFromPoint = native.bind(native.u, "WindowFromPoint", native.HWND, W.POINT)
+    _GetCursorPos = native.bind(native.u, "GetCursorPos", W.BOOL, C.POINTER(W.POINT))
+    _SystemMetrics = native.bind(native.u, "GetSystemMetrics", C.c_int, C.c_int)
+    _KeyState = native.bind(native.u, "GetAsyncKeyState", W.SHORT, C.c_int)
+    _OpenInputDesktop = native.bind(native.u, "OpenInputDesktop", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
+    _CloseDesktop = native.bind(native.u, "CloseDesktop", W.BOOL, W.HANDLE)
+    _UserObjectInfo = native.bind(native.u, "GetUserObjectInformationW", W.BOOL, W.HANDLE, C.c_int,
+                                  C.c_void_p, W.DWORD, C.POINTER(W.DWORD))
+
+    class _Mouse(C.Structure):
+        _fields_ = [("dx", W.LONG), ("dy", W.LONG), ("data", W.DWORD), ("flags", W.DWORD),
+                    ("time", W.DWORD), ("extra", C.c_size_t)]
+
+    class _Keyboard(C.Structure):
+        _fields_ = [("vk", W.WORD), ("scan", W.WORD), ("flags", W.DWORD),
+                    ("time", W.DWORD), ("extra", C.c_size_t)]
+
+    class _Hardware(C.Structure):
+        _fields_ = [("message", W.DWORD), ("param_l", W.WORD), ("param_h", W.WORD)]
+
+    class _InputUnion(C.Union):
+        _fields_ = [("mouse", _Mouse), ("keyboard", _Keyboard), ("hardware", _Hardware)]
+
+    class _Input(C.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [("kind", W.DWORD), ("u", _InputUnion)]
+
+    _SendInput = native.bind(native.u, "SendInput", W.UINT, W.UINT, C.POINTER(_Input), C.c_int)
+
+    class _GUID(C.Structure):
+        _fields_ = [("data1", W.DWORD), ("data2", W.WORD), ("data3", W.WORD), ("data4", C.c_ubyte * 8)]
+
+    class _TrustFile(C.Structure):
+        _fields_ = [("size", W.DWORD), ("path", W.LPCWSTR), ("handle", W.HANDLE), ("subject", C.c_void_p)]
+
+    class _TrustData(C.Structure):
+        _fields_ = [("size", W.DWORD), ("policy", C.c_void_p), ("sip", C.c_void_p),
+                    ("ui", W.DWORD), ("revocation", W.DWORD), ("choice", W.DWORD),
+                    ("file", C.POINTER(_TrustFile)), ("action", W.DWORD), ("state", W.HANDLE),
+                    ("url", W.LPCWSTR), ("flags", W.DWORD), ("context", W.DWORD), ("signature", C.c_void_p)]
+
+    class _ProviderCert(C.Structure):
+        _fields_ = [("size", W.DWORD), ("cert", C.c_void_p)]  # first signer-chain entry only
+
+    class _ProviderSigner(C.Structure):
+        _fields_ = [("size", W.DWORD), ("time", W.FILETIME), ("count", W.DWORD),
+                    ("chain", C.POINTER(_ProviderCert))]  # leading documented fields only
+
+    _trust = C.WinDLL("wintrust", use_last_error=True)
+    _crypt = C.WinDLL("crypt32", use_last_error=True)
+    _WinVerifyTrust = native.bind(_trust, "WinVerifyTrust", W.LONG, W.HWND,
+                                  C.POINTER(_GUID), C.POINTER(_TrustData))
+    _TrustProvider = native.bind(_trust, "WTHelperProvDataFromStateData", C.c_void_p, W.HANDLE)
+    _TrustSigner = native.bind(_trust, "WTHelperGetProvSignerFromChain", C.POINTER(_ProviderSigner),
+                                C.c_void_p, W.DWORD, W.BOOL, W.DWORD)
+    _CertName = native.bind(_crypt, "CertGetNameStringW", W.DWORD, C.c_void_p, W.DWORD,
+                             W.DWORD, C.c_void_p, W.LPWSTR, W.DWORD)
+
+
+def _verify_google_signature(path):
+    """Windows Authenticode verification plus actual signer name, no prompts."""
+    try:
+        info = os.stat(path)
+        key = (ntpath.normcase(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    except OSError:
+        raise Rejected("Chrome executable file identity could not be established.") from None
+    if key in _TRUSTED_CHROME:
+        return
+    action = _GUID(0x00AAC56B, 0xCD44, 0x11D0, (C.c_ubyte * 8)(0x8C, 0xC2, 0, 0xC0, 0x4F, 0xC2, 0x95, 0xEE))
+    file = _TrustFile(C.sizeof(_TrustFile), path, None, None)
+    data = _TrustData()
+    data.size = C.sizeof(data)
+    data.ui, data.choice, data.action = 2, 1, 1  # WTD_UI_NONE, FILE, VERIFY
+    data.file = C.pointer(file)
+    data.flags = 0x1000  # cache-only URL retrieval, no network trust requests
+    try:
+        if _WinVerifyTrust(None, C.byref(action), C.byref(data)) != 0 or not data.state:
+            raise Rejected("Chrome's executable signature could not be verified.")
+        provider = _TrustProvider(data.state)
+        signer = _TrustSigner(provider, 0, False, 0) if provider else None
+        if not signer or not signer.contents.count or not signer.contents.chain:
+            raise Rejected("Chrome's executable signer could not be verified.")
+        cert = signer.contents.chain[0].cert
+        name = C.create_unicode_buffer(256)
+        length = _CertName(cert, 4, 0, None, name, len(name)) if cert else 0
+        if not 1 < length <= len(name) or name.value not in {"Google LLC", "Google Inc"}:
+            raise Rejected("Chrome executable does not have the expected Google signer.")
+        _TRUSTED_CHROME.clear()  # one bounded cached verified file identity
+        _TRUSTED_CHROME[key] = True
+    finally:
+        if data.state:
+            data.action = 2  # CLOSE trust provider state
+            _WinVerifyTrust(None, C.byref(action), C.byref(data))
+
+
+def _chrome_paths():
+    roots = (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+             os.environ.get("ProgramW6432"), os.environ.get("LOCALAPPDATA"))
+    return {ntpath.normcase(ntpath.normpath(ntpath.join(root, "Google", "Chrome", "Application", "chrome.exe")))
+            for root in roots if root and ntpath.isabs(root)}
+
+
+def _process_path(pid):
+    handle = checks._OpenProcess(0x1000, False, pid)
+    if not handle:
+        raise Rejected("Selected application process could not be inspected.")
+    try:
+        buf, length = C.create_unicode_buffer(32768), W.DWORD(32768)
+        if not checks._QueryImage(handle, 0, buf, C.byref(length)) or not 1 <= length.value < len(buf):
+            raise Rejected("Application executable path could not be inspected.")
+        return buf.value
+    finally:
+        checks._CloseHandle(handle)
+
+
+def _package_string(function, first, size=512):
+    buf, length = C.create_unicode_buffer(size), W.UINT(size)
+    if function(first, C.byref(length), buf) != 0 or not 1 <= length.value <= size:
+        raise Rejected("Modern Notepad package identity could not be verified.")
+    return buf.value
+
+
+def _notepad_package(pid, executable):
+    handle = checks._OpenProcess(0x1000, False, pid)
+    if not handle:
+        raise Rejected("Modern Notepad package process could not be inspected.")
+    try:
+        if (_package_string(_PackageFamily, handle).casefold() != _NOTEPAD_FAMILY.casefold()
+                or _package_string(_AppId, handle).casefold() != _NOTEPAD_AUMID.casefold()):
+            raise Rejected("Only Microsoft packaged Notepad is supported.")
+        package = _package_string(_PackageFull, handle)
+        root = _package_string(_PackagePath, package, 32768)
+        # The package has shipped both direct and Notepad/ nested executable
+        # layouts. Exact OS package identity and executable name are required.
+        expected = {ntpath.normcase(ntpath.normpath(ntpath.join(root, relative)))
+                    for relative in ("Notepad.exe", r"Notepad\Notepad.exe")}
+        if (not ntpath.isabs(root) or ntpath.normcase(ntpath.normpath(executable)) not in expected):
+            raise Rejected("Notepad executable does not match its verified package.")
+        return package
+    finally:
+        checks._CloseHandle(handle)
+
+
+def _default_desktop():
+    desktop = _OpenInputDesktop(0, False, 1)  # DESKTOP_READOBJECTS only
+    if not desktop:
+        raise Rejected("Secure or inaccessible input desktop is not supported.")
+    try:
+        name, needed = C.create_unicode_buffer(128), W.DWORD()
+        if (not _UserObjectInfo(desktop, 2, name, C.sizeof(name), C.byref(needed))
+                or name.value != "Default"):
+            raise Rejected("Only the ordinary user input desktop is supported.")
+    finally:
+        _CloseDesktop(desktop)
+
+
+def _title(hwnd):
+    name = C.create_unicode_buffer(512)
+    length = checks._GetWindowText(hwnd, name, len(name))
+    if not length or length >= len(name) - 1:
+        raise Rejected("Selected application title could not be established.")
+    return name.value
+
+
+def _window_ordinary(hwnd):
+    if (not native.IsWindow(hwnd) or not native.IsWindowVisible(hwnd) or native.IsIconic(hwnd)
+            or not checks._IsEnabled(hwnd) or checks._IsHung(hwnd) or checks._GetWindow(hwnd, 4)
+            or _Ancestor(hwnd, 2) != hwnd):
+        raise Rejected("Select an ordinary visible, responsive, unowned application window.")
+    cloaked = W.DWORD()
+    if checks._DwmAttribute(hwnd, 14, C.byref(cloaked), C.sizeof(cloaked)) != 0 or cloaked.value:
+        raise Rejected("Selected application visibility could not be verified.")
+
+
+def _describe(hwnd, app=None, initial=True):
+    _window_ordinary(hwnd)
+    cls, pid = checks._class(hwnd), checks._owner_pid(hwnd)
+    if not pid or cls not in ({_CHROME_CLASS} | _NOTEPAD_CLASSES):
+        raise Rejected("Unknown or unsupported desktop application.")
+    executable = _process_path(pid)
+    package = ""
+    if cls == _CHROME_CLASS:
+        if ntpath.normcase(ntpath.normpath(executable)) not in _chrome_paths():
+            raise Rejected("Window is not an ordinary installed Google Chrome executable.")
+        # A manually opened about:blank window can expose an existing profile
+        # or account toolbar. Only a direct browser we explicitly launched
+        # with a new isolated profile is eligible for this provider task.
+        owned = _ISOLATED_CHROME.get(pid)
+        if owned is None or owned[0].poll() is not None:
+            raise Rejected("Launch a fresh isolated Chrome from the assistant before selecting it.")
+        _verify_google_signature(executable)
+        kind = "chrome"
+    else:
+        package = _notepad_package(pid, executable)
+        kind = "notepad"
+    if app is not None and kind != app:
+        raise Rejected("Application identity changed.")
+    creation, verified = checks._process_metadata(pid, executable)
+    if kind == "chrome" and creation < owned[1]:
+        raise Rejected("Chrome did not belong to the fresh isolated launch.")
+    if initial:
+        title = _title(hwnd)
+        if kind == "chrome" and title not in {"about:blank - Google Chrome", "Untitled - Google Chrome", "Google Chrome"}:
+            raise Rejected("Start with a dedicated single-tab about:blank Chrome window.")
+        if kind == "notepad" and title not in {"Untitled - Notepad", "Notepad"}:
+            raise Rejected("Start with a new untitled blank Notepad window.")
+    return DesktopWindow(kind, hwnd, pid, creation, verified, cls, package)
+
+
+def list_desktop_windows():
+    """Metadata-only list; never capture or read existing app document text."""
+    if sys.platform != "win32":
+        return ()
+    result = []
+    for hwnd, _ in checks._visible_roots():
+        if checks._class(hwnd) not in ({_CHROME_CLASS} | _NOTEPAD_CLASSES):
+            continue
+        try:
+            result.append(_describe(hwnd))
+        except Rejected:
+            continue
+    return tuple(result)
+
+
+def launch_fresh_app(app, cancel=None):
+    """Explicit UI action only: start signed Chrome with a new isolated profile.
+
+    No model-selected executable/flags or existing user profile are accepted.
+    Notepad is manually selected because its packaged launcher can restore
+    prior user documents. A launched browser remains open; its temporary
+    profile is never deleted while it may be in use.
+    """
+    def require_launch():
+        if cancel is not None and cancel.is_set():
+            raise Rejected("Isolated Chrome launch stopped; any already opened window remains detached.")
+
+    require_launch()
+    native.ensure_windows()
+    if app != "chrome":
+        raise Rejected("Open a fresh untitled Notepad manually; only isolated Chrome launch is supported.")
+    _default_desktop()
+    candidates = [candidate for candidate in sorted(_chrome_paths()) if os.path.isfile(candidate)]
+    if not candidates:
+        raise Rejected("An ordinary installed Google Chrome executable was not found.")
+    executable = candidates[0]
+    _verify_google_signature(executable)
+    require_launch()
+    profile = tempfile.mkdtemp(prefix="aero-isolated-chrome-")
+    profile = str(Path(profile).resolve(strict=True))
+    started = time.time_ns() // 100 + 116444736000000000  # Windows FILETIME ticks
+    # No account synchronization or extension from the user's real profile.
+    # Deliberately retain this temporary directory if a handoff is uncertain;
+    # never delete a profile that a live external process might be using.
+    environment = {key: value for key, value in os.environ.items()
+                   if key.upper() in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP",
+                                      "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMFILES",
+                                      "PROGRAMFILES(X86)", "PROGRAMW6432", "PROGRAMDATA",
+                                      "ALLUSERSPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME", "USERDOMAIN"}}
+    require_launch()
+    try:
+        proc = subprocess.Popen([executable, "--user-data-dir="+profile, "--no-first-run",
+                                 "--no-default-browser-check", "--disable-sync", "--disable-extensions",
+                                 "--disable-background-networking", "about:blank"], executable=executable,
+                                shell=False, cwd=ntpath.dirname(executable), env=environment,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        raise Rejected("Could not start the isolated Chrome browser.") from None
+    _ISOLATED_CHROME[proc.pid] = (proc, started, profile)
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        require_launch()
+        if proc.poll() is not None:
+            _ISOLATED_CHROME.pop(proc.pid, None)
+            raise Rejected("Chrome used a launcher handoff; a fresh isolated instance could not be proven.")
+        candidates = [item for item in list_desktop_windows() if item.application == "chrome" and item.pid == proc.pid]
+        if len(candidates) == 1:
+            require_launch()
+            return candidates[0]
+        time.sleep(0.12)
+    raise Rejected("Isolated Chrome did not expose a verified blank window. Inspect or close it manually.")
+
+
+def _uia_module():
+    try:
+        from comtypes.gen import UIAutomationClient as module
+    except ImportError:
+        from comtypes.client import GetModule
+        module = GetModule(ntpath.join(checks._system_directory(), "UIAutomationCore.dll"))
+    return module
+
+
+def _run_uia(operation, external_cancel=None, on_timeout=None):
+    try:
+        import comtypes
+        from comtypes.client import CreateObject
+    except ImportError:
+        raise Rejected("Windows UI Automation dependency is not installed.") from None
+    if not _NATIVE_SLOT.acquire(blocking=False):
+        raise Rejected("Another native desktop operation is still completing.")
+    local_cancel, result = threading.Event(), queue.Queue(maxsize=1)
+
+    def cancelled():
+        return local_cancel.is_set() or (external_cancel is not None and external_cancel.is_set())
+
+    def worker():
+        initialized, uia = False, None
+        outcome = (False, "Native application operation did not complete.")
+        try:
+            comtypes.CoInitializeEx(0)
+            initialized = True
+            module = _uia_module()
+            uia = CreateObject(module.CUIAutomation, interface=module.IUIAutomation)
+            outcome = (True, operation(uia, module, cancelled))
+        except Rejected as exc:
+            outcome = (False, str(exc))
+        except Exception:
+            outcome = (False, "Windows UI Automation or native application verification failed. Inspect the selected app before retrying.")
+        finally:
+            try:
+                uia = None
+                if initialized:
+                    comtypes.CoUninitialize()
+            finally:
+                _NATIVE_SLOT.release()
+                result.put_nowait(outcome)
+
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except BaseException:
+        _NATIVE_SLOT.release()
+        raise
+    deadline = time.monotonic() + _MAX_OPERATION
+    while True:
+        if cancelled() or time.monotonic() >= deadline:
+            local_cancel.set()
+            if on_timeout:
+                on_timeout()
+            raise Rejected("Native action cancelled or timed out; detached. Already-issued input may have occurred; inspect the app.")
+        try:
+            ok, value = result.get(timeout=0.05)
+            break
+        except queue.Empty:
+            pass
+    if not ok:
+        raise Rejected(value)
+    return value
+
+
+def _runtime(element):
+    value = tuple(element.GetRuntimeId())
+    if not 1 <= len(value) <= 32 or any(type(item) is not int for item in value):
+        raise Rejected("UI Automation runtime identity is not valid.")
+    return value
+
+
+def _elements(uia, root, property_id, value, limit=64):
+    condition = uia.CreatePropertyCondition(property_id, value)
+    items = root.FindAll(4, condition)  # only descendants of selected app/dialog
+    if not 0 <= items.Length <= limit:
+        raise Rejected("UI Automation controls are ambiguous or outside the supported bound.")
+    return [items.GetElement(i) for i in range(items.Length)]
+
+
+def _visible_elements(uia, root, control_type, pid, limit=64):
+    return [item for item in _elements(uia, root, 30003, control_type, limit)
+            if item.CurrentProcessId == pid and not item.CurrentIsOffscreen]
+
+
+def _element_safe(element, pid):
+    if (element.CurrentProcessId != pid or element.CurrentIsOffscreen or not element.CurrentIsEnabled
+            or element.CurrentIsPassword):
+        raise Rejected("Selected UI Automation control is not an enabled non-password control in the app.")
+
+
+def _value(element, module):
+    pattern = element.GetCurrentPattern(10002).QueryInterface(module.IUIAutomationValuePattern)
+    if pattern.CurrentIsReadOnly:
+        raise Rejected("Selected text field is read-only.")
+    return pattern
+
+
+def _text_pattern(element, module):
+    return element.GetCurrentPattern(10014).QueryInterface(module.IUIAutomationTextPattern)
+
+
+def _editor_readback(element, module, pid, root_hwnd):
+    """Read the actual selected document without guessing a trailing newline.
+
+    Native RichEdit can expose an implicit final paragraph in UIA TextPattern.
+    Accept that representation only when independently corroborated by the
+    exact selected native Edit HWND's WM_GETTEXT (or exact ValuePattern value).
+    If neither is available, use the actual UIA text exactly rather than
+    trimming an unverified character from the user's document.
+    """
+    raw = _text_pattern(element, module).DocumentRange.GetText(8002)
+    if not isinstance(raw, str):
+        raise Rejected("Notepad text readback was unavailable.")
+    observed = _normalize_newlines(raw)
+    handle = element.CurrentNativeWindowHandle
+    direct = None
+    if (handle and native.IsWindow(handle) and checks._owner_pid(handle) == pid
+            and _Ancestor(handle, 2) == root_hwnd
+            and (checks._class(handle) or "").casefold() in
+                {"edit", "richeditd2dpt", "richedit50w", "richedit20w"}):
+        direct = _notepad_text(native.WorkspaceTarget._text(handle))
+    elif element.GetCurrentPropertyValue(30043):
+        direct = _notepad_text(_value(element, module).CurrentValue)
+    if direct is not None:
+        if observed not in {direct, direct + "\n"}:
+            raise Rejected("Notepad native and UI Automation text readback disagree.")
+        return direct
+    return _notepad_text(observed)
+
+
+def _geometry(hwnd):
+    rect, point = W.RECT(), W.POINT(0, 0)
+    if not native.GetClientRect(hwnd, C.byref(rect)) or not _ClientToScreen(hwnd, C.byref(point)):
+        raise Rejected("Selected application client geometry could not be verified.")
+    width, height = rect.right - rect.left, rect.bottom - rect.top
+    if not 1 <= width <= 3840 or not 1 <= height <= 2160 or width * height > 8_400_000:
+        raise Rejected("Selected application dimensions exceed the supported capture bound.")
+    return point.x, point.y, width, height
+
+
+def _bounds(element, geometry):
+    rect = element.CurrentBoundingRectangle
+    x, y, width, height = geometry
+    out = (int(rect.left) - x, int(rect.top) - y, int(rect.right) - x, int(rect.bottom) - y)
+    l, t, r, b = out
+    if not 0 <= l < r <= width or not 0 <= t < b <= height:
+        raise Rejected("UI Automation element bounds are outside the selected application client.")
+    return out
+
+
+def _root(uia, hwnd, pid):
+    root = uia.ElementFromHandle(hwnd)
+    if root.CurrentProcessId != pid or root.CurrentNativeWindowHandle != hwnd:
+        raise Rejected("UI Automation root is not the selected native window.")
+    for item in _elements(uia, root, 30019, True, 16):  # IsPassword
+        if not item.CurrentIsOffscreen:
+            raise Rejected("A visible password control is present; desktop task stopped.")
+    return root
+
+
+def _capture_png(hwnd, geometry, required_ink_regions):
+    """App-only PrintWindow; never BitBlt an arbitrary desktop rectangle."""
+    from PIL import Image
+    _, _, width, height = geometry
+    hdc = native.GetDC(hwnd)
+    mem = bitmap = old = None
+    if not hdc:
+        raise Rejected("Selected application client surface is unavailable.")
+    try:
+        mem = native.CreateCompatibleDC(hdc)
+        bitmap = native.CreateCompatibleBitmap(hdc, width, height)
+        if not mem or not bitmap:
+            raise Rejected("Unable to allocate selected application image.")
+        old = native.SelectObject(mem, bitmap)
+        if not old or not native.PrintWindow(hwnd, mem, 1):
+            raise Rejected("App-only PrintWindow capture is unsupported for this application.")
+        native.SelectObject(mem, old)
+        old = None
+        info = native.BIH(C.sizeof(native.BIH), width, -height, 1, 32, 0, width * height * 4, 0, 0, 0, 0)
+        buffer = C.create_string_buffer(width * height * 4)
+        if native.GetDIBits(hdc, bitmap, 0, height, buffer, C.byref(info), 0) != height:
+            raise Rejected("Selected application capture could not be read.")
+        image = Image.frombytes("RGB", (width, height), buffer.raw, "raw", "BGRX")
+        if all(lo == hi for lo, hi in image.getextrema()):
+            raise Rejected("Application-only capture is blank; no screenshot was delivered.")
+        # Blank editing canvas is acceptable only for the initial empty
+        # editor. Once actual text or search results are read back, require
+        # corresponding nonblank pixels in those visible regions too.
+        if any(all(lo == hi for lo, hi in image.crop(region).getextrema()) for region in required_ink_regions):
+            raise Rejected("Application-only image has blank expected content; no screenshot was delivered.")
+        stream = io.BytesIO()
+        image.save(stream, format="PNG")
+        if len(stream.getvalue()) > 4_000_000:
+            raise Rejected("App-only capture exceeds the bounded image transfer size.")
+        return stream.getvalue()
+    finally:
+        if old and mem:
+            native.SelectObject(mem, old)
+        if bitmap:
+            native.DeleteObject(bitmap)
+        if mem:
+            native.DeleteDC(mem)
+        native.ReleaseDC(hwnd, hdc)
+
+
+def _modifiers_released():
+    if any(_KeyState(key) & 0x8000 for key in (0x01, 0x02, 0x04, 0x10, 0x11, 0x12, 0x5B, 0x5C)):
+        raise Rejected("Release mouse buttons and modifier keys before the scoped action.")
+
+
+def _keyboard(vk=0, scan=0, flags=0):
+    event = _Input()
+    event.kind = 1
+    event.keyboard = _Keyboard(vk, scan, flags, 0, 0)
+    return event
+
+
+def _absolute_point(x, y, desktop):
+    """Use pixel centers within the current virtual desktop, including negative origins."""
+    left, top, width, height = desktop
+    if not (0 < width <= 65536 and 0 < height <= 65536 and
+            left <= x < left + width and top <= y < top + height):
+        raise Rejected("Selected point is outside the supported virtual desktop.")
+    return ((2 * (x-left) + 1)*65536//(2*width),
+            (2 * (y-top) + 1)*65536//(2*height))
+
+
+def _mouse(flags, dx=0, dy=0):
+    item = _Input()
+    item.kind = 0
+    item.mouse = _Mouse(dx, dy, 0, flags, 0, 0)
+    return item
+
+
+class DesktopTarget:
+    """One explicit external application. Close only detaches."""
+
+    def __init__(self, descriptor):
+        native.ensure_windows()
+        if type(descriptor) is not DesktopWindow or descriptor not in list_desktop_windows():
+            raise Rejected("Choose a current supported blank Chrome or Notepad window.")
+        self.descriptor = descriptor
+        self.identity = DesktopIdentity(descriptor.application, descriptor.hwnd, descriptor.pid,
+                                        descriptor.creation_time, descriptor.executable, secrets.token_hex(16))
+        self._closed = False
+        self._last_frame = None
+        self._tab_id = None
+        self._initial = True
+        self._expected_text = ""
+        self._expected_query = None
+        self._saved_path = ""
+        self._saved_sha256 = ""
+        self._saved_parents = None
+        self._held = []  # only a partially inserted input sequence may populate this
+        self._input_lock = threading.RLock()
+
+    def _window(self):
+        if self._closed:
+            raise Rejected("Selected desktop target is detached.")
+        _default_desktop()
+        current = _describe(self.identity.hwnd, self.identity.app, initial=False)
+        if current != self.descriptor:
+            raise Rejected("Selected app process, executable or window identity changed.")
+        if any(hwnd != current.hwnd and _Ancestor(hwnd, 3) == current.hwnd
+               for hwnd, _ in checks._visible_roots()):
+            raise Rejected("Unexpected app menu/dialog is open; inspect it manually.")
+        return current.hwnd
+
+    def _require_running(self, cancelled):
+        if self._closed or cancelled():
+            raise Rejected("Desktop action stopped.")
+
+    def _require_foreground(self):
+        if _Foreground() != self.identity.hwnd:
+            raise Rejected("Selected application lost foreground focus; task stopped.")
+        return self._window()
+
+    def _tab(self, uia, root):
+        tabs = _visible_elements(uia, root, 50019, self.identity.pid, 16)
+        if len(tabs) != 1:
+            raise Rejected("Use exactly one fresh tab in the selected application.")
+        tab = tabs[0]
+        _element_safe(tab, self.identity.pid)
+        identity = _runtime(tab)
+        if self._tab_id is not None and identity != self._tab_id:
+            raise Rejected("The selected application tab identity changed.")
+        return tab, identity
+
+    def _chrome_state(self, uia, module, root, geometry, tab_id, *, allow_navigation=False):
+        fields = [item for item in _visible_elements(uia, root, 50004, self.identity.pid)
+                  if item.CurrentName == "Address and search bar"]
+        if len(fields) != 1:
+            raise Rejected("Chrome address and search bar is unavailable or ambiguous.")
+        edit = fields[0]
+        _element_safe(edit, self.identity.pid)
+        value = _value(edit, module)
+        url = value.CurrentValue
+        if not isinstance(url, str) or len(url) > 8192:
+            raise Rejected("Chrome address could not be verified.")
+        if self._expected_query is None and not allow_navigation and url != "about:blank":
+            raise Rejected("Begin only from an isolated one-tab about:blank Chrome window.")
+        settled = self._expected_query is not None and _valid_public_search_url(url, self._expected_query)
+        if self._expected_query is not None and not settled and not allow_navigation:
+            raise Rejected("Chrome did not remain on the approved public search URL.")
+        document = None
+        if settled:
+            # Browser content is untrusted. Require an actual accessible
+            # rendered search document, and never invoke any page control.
+            docs = [item for item in _elements(uia, root, 30003, 50030, 16)
+                    if not item.CurrentIsOffscreen and item.CurrentName.endswith(" - Google Search")]
+            if len(docs) != 1:
+                settled = False
+            else:
+                document = _bounds(docs[0], geometry)
+        return _Observation(geometry, tab_id, _runtime(edit), _bounds(edit, geometry),
+                            url=url, settled=settled, document_bounds=document), edit
+
+    def _notepad_state(self, uia, module, root, geometry, tab_id, *, allow_changed=False):
+        candidates = []
+        for control_type in (50004, 50030):  # Edit or Document
+            for item in _visible_elements(uia, root, control_type, self.identity.pid, 32):
+                try:
+                    _element_safe(item, self.identity.pid)
+                    rect = _bounds(item, geometry)
+                    l, t, r, b = rect
+                    if r - l < 120 or b - t < 60 or (r-l)*(b-t) < geometry[2]*geometry[3]//5:
+                        continue
+                    text = _editor_readback(item, module, self.identity.pid, self.identity.hwnd)
+                    candidates.append((item, rect, text))
+                except Exception:
+                    continue
+        # Edit/doc may be nested, but the same editor runtime ID is unique.
+        unique = {_runtime(item): (item, rect, text) for item, rect, text in candidates}
+        if len(unique) != 1:
+            raise Rejected("A unique real Notepad document editor with text readback was not found.")
+        edit, rect, text = next(iter(unique.values()))
+        # Do not expose manually changed or restored document content to the
+        # caller. An unexpected value invalidates the selected task.
+        if not allow_changed and text != self._expected_text:
+            raise Rejected("Notepad is not the fresh blank or last approved document; no capture was delivered.")
+        file_menu = []
+        for kind in (50011, 50000):  # MenuItem or Button, live UIA accessibility
+            file_menu.extend(item for item in _visible_elements(uia, root, kind, self.identity.pid, 64)
+                             if item.CurrentName == "File")
+        menus = {_runtime(item): item for item in file_menu}
+        if len(menus) != 1:
+            raise Rejected("A unique visible Notepad File menu was not found.")
+        menu_id, menu = next(iter(menus.items()))
+        _element_safe(menu, self.identity.pid)
+        return _Observation(geometry, tab_id, _runtime(edit), rect, text=text,
+                            save_bounds=_bounds(menu, geometry), save_id=menu_id), edit
+
+    def _observe(self, uia, module, *, allow_changed=False, allow_navigation=False):
+        hwnd = self._require_foreground()
+        geometry = _geometry(hwnd)
+        root = _root(uia, hwnd, self.identity.pid)
+        tab, tab_id = self._tab(uia, root)
+        if self.identity.app == "chrome":
+            observation, edit = self._chrome_state(uia, module, root, geometry, tab_id,
+                                                   allow_navigation=allow_navigation)
+        else:
+            if self._initial and tab.CurrentName not in {"Untitled", "Untitled - Notepad", "New Tab"}:
+                raise Rejected("Notepad must be a fresh untitled single-tab editor.")
+            observation, edit = self._notepad_state(uia, module, root, geometry, tab_id,
+                                                    allow_changed=allow_changed)
+        if self._require_foreground() != hwnd or _geometry(hwnd) != geometry:
+            raise Rejected("Selected application identity or geometry changed during observation.")
+        return observation, edit, tab
+
+    def capture(self):
+        self._last_frame = None
+
+        def work(uia, module, cancelled):
+            before, _, _ = self._observe(uia, module)
+            self._require_running(cancelled)
+            ink = []
+            if self.identity.app == "chrome":
+                ink.append(before.edit_bounds)
+                if before.settled and before.document_bounds:
+                    ink.append(before.document_bounds)
+            elif before.text:
+                ink.append(before.edit_bounds)
+            self._require_foreground()
+            png = _capture_png(self.identity.hwnd, before.geometry, tuple(ink))
+            after, _, _ = self._observe(uia, module)
+            if before != after:
+                raise Rejected("Selected application state changed during capture.")
+            self._require_running(cancelled)
+            self._tab_id = after.tab_id
+            if self.identity.app == "chrome":
+                affordances = [DesktopAffordance("chrome_address", after.edit_bounds, after.url)]
+                if after.settled and after.document_bounds:
+                    affordances.append(DesktopAffordance("chrome_results", after.document_bounds))
+            else:
+                affordances = [DesktopAffordance("notepad_edit", after.edit_bounds, after.text),
+                               DesktopAffordance("notepad_save", after.save_bounds, "File menu (Save As)")]
+                if self._saved_path:
+                    if _verify_actual_save(Path(self._saved_path), after.text, self._saved_parents) != self._saved_sha256:
+                        raise Rejected("Previously verified native output changed.")
+            self._require_foreground()
+            return DesktopFrame(self.identity, secrets.token_hex(16), time.monotonic(), after.digest, png,
+                                after.geometry[2], after.geometry[3], tuple(affordances), after.settled or bool(self._saved_path),
+                                after.text, after.url, self._saved_path, self._saved_sha256)
+
+        frame = _run_uia(work, on_timeout=self.close)
+        if self._closed:
+            raise Rejected("Desktop target was detached.")
+        self._require_foreground()
+        self._last_frame = frame
+        return frame
+
+    def _focused(self, uia, edit, expected_hwnd, expected_pid):
+        if _Foreground() != expected_hwnd:
+            raise Rejected("Selected application lost foreground focus.")
+        focus = uia.GetFocusedElement()
+        _element_safe(focus, expected_pid)
+        if _runtime(focus) != _runtime(edit) or not focus.CurrentHasKeyboardFocus:
+            raise Rejected("The exact selected non-password editor does not have keyboard focus.")
+
+    def _hit_target(self, uia, module, edit, region, geometry, expected_hwnd, expected_pid):
+        l, t, r, b = region
+        x, y = geometry[0] + (l+r)//2, geometry[1] + (t+b)//2
+        point = W.POINT(x, y)
+        hwnd = _WindowFromPoint(point)
+        if not hwnd or _Ancestor(hwnd, 2) != expected_hwnd or _Foreground() != expected_hwnd:
+            raise Rejected("Selected control is covered or belongs to a different foreground window.")
+        hit = uia.ElementFromPoint(module.tagPOINT(x, y))
+        for _ in range(12):
+            if not hit or hit.CurrentProcessId != expected_pid or hit.CurrentIsPassword:
+                raise Rejected("Selected control hit test crossed the approved non-password app.")
+            if _runtime(hit) == _runtime(edit):
+                return x, y
+            hit = uia.RawViewWalker.GetParentElement(hit)
+        raise Rejected("Selected point does not hit the verified application control.")
+
+    def _send(self, events, cancelled, guard):
+        """Insert one bounded sequence only after exact scope/focus checks.
+
+        SendInput is a global stream; there is no atomic HWND targeting. Do
+        not claim race-free behavior. Perform fresh guard and cancellation
+        checks immediately before every short sequence, and never use general
+        modifiers, text shortcuts, or coordinates from a model.
+        """
+        with self._input_lock:
+            self._require_running(cancelled)
+            guard()
+            self._require_running(cancelled)
+            array = (_Input * len(events))(*events)
+            inserted = _SendInput(len(events), array, C.sizeof(_Input))
+            if inserted != len(events):
+                # Paired sequences are complete on success. On a partial
+                # insertion, release only the down events inserted by us.
+                held = []
+                for event in events[:inserted]:
+                    if event.kind == 1:
+                        key = (event.keyboard.vk, event.keyboard.scan, event.keyboard.flags & 4)
+                        if event.keyboard.flags & 2:
+                            held = [item for item in held if item[0] != key]
+                        else:
+                            held.append((key, _keyboard(key[0], key[1], key[2] | 2)))
+                    elif event.mouse.flags == 2:
+                        held.append((("mouse",), _mouse(4)))
+                    elif event.mouse.flags == 4:
+                        held = [item for item in held if item[0] != ("mouse",)]
+                self._held = [item[1] for item in reversed(held)]
+                self.release_inputs()
+                raise Rejected("Windows inserted only part of the scoped input; inspect the application.")
+
+    def _focus_editor(self, uia, module, edit, observation, cancelled):
+        hwnd, pid = self.identity.hwnd, self.identity.pid
+        try:
+            self._focused(uia, edit, hwnd, pid)
+            return
+        except Rejected:
+            pass
+        self._require_running(cancelled)
+        _modifiers_released()
+        x, y = self._hit_target(uia, module, edit, observation.edit_bounds, observation.geometry, hwnd, pid)
+        def virtual_desktop():
+            return tuple(_SystemMetrics(metric) for metric in (76, 77, 78, 79))
+
+        desktop = virtual_desktop()
+        dx, dy = _absolute_point(x, y, desktop)
+
+        def move_guard():
+            self._require_foreground()
+            if _geometry(hwnd) != observation.geometry or virtual_desktop() != desktop:
+                raise Rejected("Selected control or virtual desktop geometry changed before movement.")
+            if self._hit_target(uia, module, edit, observation.edit_bounds, observation.geometry, hwnd, pid) != (x, y):
+                raise Rejected("Selected control hit target changed before movement.")
+            _modifiers_released()
+
+        # Injected absolute virtual-desktop motion, distinguishable from
+        # manual movement by Windows low-level mouse hook injected flags.
+        self._send([_mouse(0x0001 | 0x4000 | 0x8000, dx, dy)], cancelled, move_guard)
+
+        def guard():
+            self._require_foreground()
+            if _geometry(hwnd) != observation.geometry:
+                raise Rejected("Selected control geometry changed before click.")
+            if self._hit_target(uia, module, edit, observation.edit_bounds, observation.geometry, hwnd, pid) != (x,y):
+                raise Rejected("Selected control hit target changed before click.")
+            point = W.POINT()
+            if not _GetCursorPos(C.byref(point)) or (point.x, point.y) != (x,y):
+                raise Rejected("User moved the pointer; click cancelled.")
+            _modifiers_released()
+        self._send([_mouse(2), _mouse(4)], cancelled, guard)
+        self._focused(uia, edit, hwnd, pid)
+
+    def _guard_edit(self, uia, edit, observation):
+        self._window()
+        if _geometry(self.identity.hwnd) != observation.geometry:
+            raise Rejected("Selected editor geometry changed.")
+        self._focused(uia, edit, self.identity.hwnd, self.identity.pid)
+        _modifiers_released()
+
+    def _search(self, uia, module, observation, edit, query, cancelled):
+        if observation.url != "about:blank" or self._expected_query is not None:
+            raise Rejected("Search requires the originally approved fresh about:blank tab.")
+        url = _search_url(query)
+        self._focus_editor(uia, module, edit, observation, cancelled)
+        self._require_running(cancelled)
+        self._guard_edit(uia, edit, observation)
+        value = _value(edit, module)
+        if value.CurrentValue != "about:blank":
+            raise Rejected("Chrome address changed before typing.")
+        value.SetValue(url)  # exact literal approved Google URL typed via actual omnibox
+        if value.CurrentValue != url:
+            raise Rejected("Chrome did not read back the exact approved address.")
+
+        def guard():
+            self._guard_edit(uia, edit, observation)
+            if _value(edit, module).CurrentValue != url:
+                raise Rejected("Chrome omnibox changed before submitting search.")
+        self._send([_keyboard(0x0D), _keyboard(0x0D, flags=2)], cancelled, guard)
+        self._expected_query = query
+        limit = time.monotonic() + 12
+        while time.monotonic() < limit:
+            self._require_running(cancelled)
+            if _Foreground() != self.identity.hwnd:
+                raise Rejected("Chrome lost foreground after search; inspect it manually.")
+            fresh, _, _ = self._observe(uia, module, allow_navigation=True)
+            if fresh.settled and _valid_public_search_url(fresh.url, query):
+                self._initial = False
+                return
+            # No further input, redirects to another origin aren't followed.
+            if fresh.url not in {"", "about:blank", url} and not _valid_public_search_url(fresh.url, query):
+                raise Rejected("Chrome reached an unexpected page or consent/login surface; no further action.")
+            time.sleep(0.2)
+        raise Rejected("Chrome loaded results were not verified; inspect the browser manually.")
+
+    def _replace_text(self, uia, module, observation, edit, text, cancelled):
+        approved = _notepad_text(text)
+        if not approved or observation.text or self._expected_text or self._saved_path:
+            raise Rejected("Literal draft entry is limited to the fresh blank Notepad editor.")
+        self._focus_editor(uia, module, edit, observation, cancelled)
+        self._guard_edit(uia, edit, observation)
+        # After the first approved edit a modern Notepad tab title may change
+        # from Untitled to the first line. The already-bound tab runtime ID and
+        # exact document readback, not its mutable title, remain the identity.
+        self._initial = False
+        # Prefer exact control-local ValuePattern if this version supports it.
+        if edit.GetCurrentPropertyValue(30043):  # IsValuePatternAvailable
+            self._require_running(cancelled)
+            self._guard_edit(uia, edit, observation)
+            value = _value(edit, module)
+            if _editor_readback(edit, module, self.identity.pid, self.identity.hwnd) != "":
+                raise Rejected("Notepad is no longer blank; no replacement sent.")
+            self._require_running(cancelled)
+            self._require_foreground()
+            value.SetValue(approved)
+        else:
+            # Multi-line Notepad commonly exposes read-only TextPattern. Type
+            # literal Unicode in small checked batches to the exact focused
+            # blank editor, never clipboard, shell, arbitrary key shortcuts.
+            prefix = ""
+            for offset in range(0, len(approved), 16):
+                chunk = approved[offset:offset+16]
+                events = []
+                for character in chunk:
+                    if character == "\n":
+                        events.extend((_keyboard(0x0D), _keyboard(0x0D, flags=2)))
+                    else:
+                        encoded = character.encode("utf-16-le")
+                        for index in range(0, len(encoded), 2):
+                            scan = int.from_bytes(encoded[index:index+2], "little")
+                            events.extend((_keyboard(scan=scan, flags=4), _keyboard(scan=scan, flags=6)))
+
+                def guard():
+                    self._guard_edit(uia, edit, observation)
+                    if _editor_readback(edit, module, self.identity.pid, self.identity.hwnd) != prefix:
+                        raise Rejected("Notepad text changed during typing; no further input sent.")
+                self._send(events, cancelled, guard)
+                prefix += chunk
+                # Verify the actual native editor after each short sequence.
+                deadline = time.monotonic() + 0.8
+                while time.monotonic() < deadline:
+                    self._require_running(cancelled)
+                    self._guard_edit(uia, edit, observation)
+                    if _editor_readback(edit, module, self.identity.pid, self.identity.hwnd) == prefix:
+                        break
+                    time.sleep(0.03)
+                else:
+                    raise Rejected("Notepad did not verify the typed prefix; no further input sent.")
+        fresh, _, _ = self._observe(uia, module, allow_changed=True)
+        if fresh.text != approved:
+            raise Rejected("Actual Notepad text did not equal the approved literal draft.")
+        self._expected_text, self._initial = approved, False
+
+    def _save_dialog(self, uia, hwnd):
+        roots = checks._visible_roots()
+        dialogs = [(window, owner_pid) for window, owner_pid in roots
+                   if window != hwnd and _Ancestor(window, 3) == hwnd]
+        if len(dialogs) != 1:
+            raise Rejected("Native Save As dialog is missing or there is an unexpected popup.")
+        modal, pid = dialogs[0]
+        if (pid != self.identity.pid or checks._GetWindow(modal, 4) != hwnd
+                or checks._class(modal) != "#32770" or _title(modal) != "Save As"
+                or _Foreground() != modal or not checks._IsEnabled(modal) or native.IsIconic(modal)
+                or checks._IsHung(modal)):
+            raise Rejected("Unexpected or unverified Notepad Save As modal; no save action.")
+        root = _root(uia, modal, pid)
+        return modal, root
+
+    def _save_as(self, uia, module, observation, edit, path_text, cancelled):
+        if not self._expected_text or observation.text != self._expected_text or self._saved_path:
+            raise Rejected("Save As requires the actual approved unsaved Notepad draft.")
+        path, parents = _new_path(path_text)
+        self._focus_editor(uia, module, edit, observation, cancelled)
+        # Actual Notepad Save As keyboard shortcut, no arbitrary model chord.
+        self._send([_keyboard(0x11), _keyboard(0x10), _keyboard(0x53), _keyboard(0x53, flags=2),
+                    _keyboard(0x10, flags=2), _keyboard(0x11, flags=2)], cancelled,
+                   lambda: self._guard_edit(uia, edit, observation))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            self._require_running(cancelled)
+            if _Foreground() != self.identity.hwnd:
+                modal, dialog = self._save_dialog(uia, self.identity.hwnd)
+                break
+            time.sleep(0.05)
+        else:
+            raise Rejected("Notepad did not open its verified native Save As dialog.")
+        fields = [item for item in _visible_elements(uia, dialog, 50004, self.identity.pid)
+                  if item.CurrentName in {"File name", "File name:"}]
+        buttons = [item for item in _visible_elements(uia, dialog, 50000, self.identity.pid)
+                   if item.CurrentName == "Save"]
+        if len(fields) != 1 or len(buttons) != 1:
+            raise Rejected("Native Save As filename or Save button is unavailable or ambiguous.")
+        filename, button = fields[0], buttons[0]
+        _element_safe(filename, self.identity.pid)
+        _element_safe(button, self.identity.pid)
+        field_id, button_id = _runtime(filename), _runtime(button)
+        self._require_running(cancelled)
+        if self._save_dialog(uia, self.identity.hwnd)[0] != modal:
+            raise Rejected("Native Save As dialog identity changed.")
+        _value(filename, module).SetValue(str(path))
+        if _value(filename, module).CurrentValue != str(path):
+            raise Rejected("Save As filename did not equal the exact approved local path.")
+        # Repeat absence and parent checks immediately before one actual Save.
+        if _new_path(str(path))[1] != parents:
+            raise Rejected("Selected output parent changed before native save.")
+        current_modal, current_dialog = self._save_dialog(uia, self.identity.hwnd)
+        current_fields = [item for item in _visible_elements(uia, current_dialog, 50004, self.identity.pid)
+                          if item.CurrentName in {"File name", "File name:"}]
+        current_buttons = [item for item in _visible_elements(uia, current_dialog, 50000, self.identity.pid)
+                           if item.CurrentName == "Save"]
+        if (current_modal != modal or len(current_fields) != 1 or len(current_buttons) != 1
+                or _runtime(current_fields[0]) != field_id or _runtime(current_buttons[0]) != button_id
+                or _value(current_fields[0], module).CurrentValue != str(path)):
+            raise Rejected("Save As controls changed before confirmation.")
+        _element_safe(current_buttons[0], self.identity.pid)
+        pattern = current_buttons[0].GetCurrentPattern(10000).QueryInterface(module.IUIAutomationInvokePattern)
+        self._require_running(cancelled)
+        if _Foreground() != modal or _new_path(str(path))[1] != parents:
+            raise Rejected("Native Save As scope or output changed; no Save button invocation.")
+        self._require_running(cancelled)
+        pattern.Invoke()  # exact real Save button; never approve an overwrite dialog
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            self._require_running(cancelled)
+            foreground = _Foreground()
+            if foreground == self.identity.hwnd and not native.IsWindow(modal):
+                break
+            if foreground not in (self.identity.hwnd, modal):
+                raise Rejected("Notepad lost its verified Save As foreground; action stopped.")
+            if any(w not in (self.identity.hwnd, modal) and _Ancestor(w, 3) == self.identity.hwnd
+                   for w, _ in checks._visible_roots()):
+                raise Rejected("Unexpected/overwrite dialog after Save; inspect manually. No confirmation sent.")
+            time.sleep(0.05)
+        else:
+            raise Rejected("Native Save As completion was not verified; inspect Notepad and the file.")
+        fresh, _, tab = self._observe(uia, module)
+        if fresh.text != self._expected_text or tab.CurrentName not in {path.name, path.stem}:
+            raise Rejected("Notepad did not confirm the expected saved document and text.")
+        digest = _verify_actual_save(path, self._expected_text, parents)
+        self._saved_path, self._saved_sha256, self._saved_parents = str(path), digest, parents
+
+    def execute(self, action, observed_frame, cancel):
+        if type(action) is not DesktopAction or not isinstance(cancel, threading.Event):
+            raise Rejected("A reviewed desktop action and cancellation token are required.")
+        if action.kind in {"guide", "done"}:
+            return  # no native side effects, broker owns overlays/completion
+        allowed = {("chrome", "search", "chrome_address"), ("notepad", "replace_text", "notepad_edit"),
+                   ("notepad", "save_as", "notepad_save")}
+        if (self.identity.app, action.kind, action.target) not in allowed or action.point is not None:
+            raise Rejected("Unsupported native action; arbitrary clicks/coordinates/keys are not accepted.")
+        if (self._closed or type(observed_frame) is not DesktopFrame or observed_frame is not self._last_frame
+                or observed_frame.identity != self.identity or cancel.is_set()):
+            raise Rejected("A fresh approved observation of the selected desktop target is required.")
+        self._last_frame = None
+
+        def work(uia, module, cancelled):
+            self._require_running(cancelled)
+            self._require_foreground()
+            fresh, edit, _ = self._observe(uia, module)
+            if fresh.digest != observed_frame.state_digest:
+                raise Rejected("Selected application changed after review; capture it again.")
+            self._require_running(cancelled)
+            if action.kind == "search":
+                self._search(uia, module, fresh, edit, action.text, cancelled)
+            elif action.kind == "replace_text":
+                self._replace_text(uia, module, fresh, edit, action.text, cancelled)
+            else:
+                self._save_as(uia, module, fresh, edit, action.text, cancelled)
+        return _run_uia(work, cancel, on_timeout=self.close)
+
+    def release_inputs(self):
+        # On timeout/cancel don't block the UI waiting for an in-flight COM
+        # guard. The owning input worker handles partial insertion itself; its
+        # exact release sequence is the only input this method can send.
+        if not self._input_lock.acquire(blocking=False):
+            return
+        try:
+            if self._held:
+                array = (_Input * len(self._held))(*self._held)
+                released = _SendInput(len(self._held), array, C.sizeof(_Input))
+                self._held = self._held[released:]  # retain only outstanding own releases
+        finally:
+            self._input_lock.release()
+
+    def close(self):
+        self._closed = True
+        self._last_frame = None
+        self.release_inputs()  # no external app close or termination

@@ -2,7 +2,7 @@ name: Windows installable candidate
 on:
   push:
     branches:
-      - windows-installable-candidate-20261229
+      - windows-desktop-agent-candidate-20261230
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
       - name: Build independent x64 Windows installer
         shell: pwsh
         run: ./packaging/build-windows.ps1 -Compiler $env:AERO_ISCC -OutputDirectory (Join-Path $PWD 'dist/installer')
-      - name: Actual fresh installation, installed native GUI workflow and scoped uninstall
+      - name: Actual fresh installation, real desktop controller startup and scoped uninstall
         env:
           AERO_DISPOSABLE_INSTALL_TEST: "1"
         shell: pwsh

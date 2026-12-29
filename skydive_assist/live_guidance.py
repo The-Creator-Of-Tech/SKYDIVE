@@ -75,9 +75,10 @@ def _audio_module():
 class _Audio:
     """Bounded callback buffers; no blocking device reads in the async loop."""
 
-    def __init__(self, sd, stop):
+    def __init__(self, sd, stop, meter=None):
         self.sd = sd
         self.stop = stop
+        self.meter = meter
         self.closed = threading.Event()
         self.failed = threading.Event()
         self.mic = queue.Queue(maxsize=32)  # 640 ms at 20 ms/block
@@ -92,7 +93,10 @@ class _Audio:
             self.failed.set()
             return
         try:
-            self.mic.put_nowait(bytes(indata))
+            data=bytes(indata)
+            self.mic.put_nowait(data)
+            if self.meter is not None:
+                self.meter.observe("mic",data)
         except queue.Full:
             self.failed.set()
 
@@ -107,6 +111,8 @@ class _Audio:
             length = min(len(outdata), len(self.output))
             outdata[:length] = self.output[:length]
             del self.output[:length]
+            if self.meter is not None:
+                self.meter.observe("speaker",bytes(outdata))
 
     def open(self):
         if self.stop.is_set():
@@ -344,7 +350,7 @@ async def _speaker(ws, audio, stop):
             audio.enqueue(pcm)
 
 
-async def _session(model, frame, key, stop, emit, sd, frame_source):
+async def _session(model, frame, key, stop, emit, sd, frame_source, meter=None):
     if stop.is_set():
         return
     async with _connect(key) as ws:
@@ -366,7 +372,7 @@ async def _session(model, frame, key, stop, emit, sd, frame_source):
         await _send(ws, {"realtimeInput": {"video": _blob(frame, "image/png")}}, stop)
         if stop.is_set():
             return
-        audio = _Audio(sd, stop)
+        audio = _Audio(sd, stop, meter)
         workers = []
         try:
             audio.open()
@@ -401,8 +407,8 @@ async def _stopper(stop, seconds):
         await asyncio.sleep(0.02)
 
 
-async def _run(model, frame, key, stop, emit, seconds, sd, frame_source):
-    session = asyncio.create_task(_session(model, frame, key, stop, emit, sd, frame_source))
+async def _run(model, frame, key, stop, emit, seconds, sd, frame_source, meter=None):
+    session = asyncio.create_task(_session(model, frame, key, stop, emit, sd, frame_source, meter))
     watcher = asyncio.create_task(_stopper(stop, seconds))
     try:
         done, _ = await asyncio.wait((session, watcher),
@@ -422,7 +428,7 @@ def capture_callback_pending():
 
 def run_live(model: str, frame: bytes, stop: threading.Event,
              emit: Callable[[str], None], seconds: int = 30,
-             frame_source: Callable[[], bytes] | None = None) -> None:
+             frame_source: Callable[[], bytes] | None = None, meter=None) -> None:
     """Run on a worker thread, after explicit one-session remote/media consent.
 
     A non-None frame_source additionally requires continuous-image consent.
@@ -463,7 +469,7 @@ def run_live(model: str, frame: bytes, stop: threading.Event,
         raise Rejected("Install the optional live voice dependencies and check audio support.") from None
     emit("Connecting to Gemini Live. Stop cancels this session.")
     try:
-        asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source))
+        asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source, meter))
     except Rejected:
         raise
     except Exception:

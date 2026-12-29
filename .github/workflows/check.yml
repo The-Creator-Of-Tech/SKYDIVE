@@ -34,3 +34,8 @@ jobs:
         env:
           AERO_TEST_READ_ONLY_WINDOW: "1"
         run: ./.venv/Scripts/python.exe -m unittest tests.test_read_only_window -v
+
+      - name: Actual selected Chrome and Notepad native desktop tasks
+        env:
+          AERO_TEST_DESKTOP_NATIVE: "1"
+        run: ./.venv/Scripts/python.exe -m unittest tests.test_desktop_native -v
