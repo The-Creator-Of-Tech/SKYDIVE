@@ -11,8 +11,70 @@ $result = [ordered]@{
     status = 'NOT_RUN'
     child = $null
     cleanup = 'NOT_NEEDED'
+    dependencies = 'NOT_RUN'
 }
 function Save-Receipt { $result | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $receipt -Encoding utf8 }
+# Only fixed categories escape the local pip process; raw output never
+# reaches the job log or artifact. Verified versions come from the successful
+# actual x64 CI job 162584994896 for this exact public source.
+function Install-VerifiedDependencies([string]$python, [string]$destination) {
+    $pip = $null
+    $raw = $null
+    try {
+        $info = [System.Diagnostics.ProcessStartInfo]::new()
+        $info.FileName = $python
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        # Use the same runner network/certificate environment as established
+        # CI, but never allow another package index or pip config source.
+        foreach ($key in @($info.Environment.Keys)) {
+            if ($key -like 'PIP_*' -and $key -notin @('PIP_CERT','PIP_PROXY')) {
+                $info.Environment.Remove($key) | Out-Null
+            }
+        }
+        $info.Environment['PIP_CONFIG_FILE'] = 'NUL'
+        foreach ($arg in @('-m','pip','install','--index-url','https://pypi.org/simple',
+                           '--only-binary=:all:','--no-deps','--disable-pip-version-check',
+                           '--no-input','--retries','0','--timeout','30','--target',$destination,
+                           'Pillow==13.0.0','comtypes==1.5.1','websockets==16.0')) {
+            $info.ArgumentList.Add($arg)
+        }
+        $pip = [System.Diagnostics.Process]::Start($info)
+        $stdout = $pip.StandardOutput.ReadToEndAsync()
+        $stderr = $pip.StandardError.ReadToEndAsync()
+        if (-not $pip.WaitForExit(120000)) {
+            $pip.Kill()
+            $pip.WaitForExit(5000) | Out-Null
+            return 'BLOCKED_TIMEOUT'
+        }
+        if (-not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) { return 'BLOCKED_TIMEOUT' }
+        if ($pip.ExitCode -ne 0) {
+            $raw = $stdout.Result + "`n" + $stderr.Result
+            if ($raw -match '(?i)CERTIFICATE_VERIFY_FAILED|certificate verify failed|SSLError|TLS handshake') { return 'BLOCKED_TLS' }
+            if ($raw -match '(?i)timed? ?out|ReadTimeout|ConnectTimeout') { return 'BLOCKED_TIMEOUT' }
+            if ($raw -match '(?i)No matching distribution|Could not find a version|not a supported wheel') { return 'BLOCKED_WHEEL' }
+            if ($raw -match '(?i)Connection refused|NameResolutionError|ProxyError|ConnectionError|Temporary failure|Failed to establish|HTTP error (403|407|429)') { return 'BLOCKED_NETWORK_OR_INDEX' }
+            if ($raw -match '(?i)PermissionError|Access is denied|WinError 5|No space left|disk full') { return 'BLOCKED_LOCAL_INSTALL' }
+            return 'BLOCKED_PIP_REJECTED'
+        }
+        # Verify only metadata in this dedicated target. No imports, no
+        # dependency source code execution for this verification.
+        $verify = "import importlib.metadata as m,sys; expected={'pillow':'13.0.0','comtypes':'1.5.1','websockets':'16.0'}; found={d.metadata['Name'].casefold():d.version for d in m.distributions(path=[sys.argv[1]])}; sys.exit(0 if found==expected else 1)"
+        & $python -I -B -c $verify $destination *> $null
+        if ($LASTEXITCODE -ne 0) { return 'BLOCKED_METADATA_MISMATCH' }
+        return 'VERIFIED_EXACT_DEPENDENCIES'
+    } catch {
+        return 'BLOCKED_LOCAL_INSTALL'
+    } finally {
+        $raw = $null
+        if ($pip) {
+            try { if (-not $pip.HasExited) { $pip.Kill() } } catch {}
+            $pip.Dispose()
+        }
+    }
+}
 Save-Receipt
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or
@@ -37,8 +99,9 @@ try {
     Copy-Item -LiteralPath (Join-Path $PWD 'tests') -Destination $work -Recurse
     Copy-Item -LiteralPath (Join-Path $PWD 'packaging/standard-user-native-child.py') -Destination $work
     $stage = 'dependencies'
-    & $python -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: --disable-pip-version-check --no-input --retries 0 --timeout 10 --target (Join-Path $work 'deps') -r (Join-Path $PWD 'requirements.txt') *> $null
-    if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
+    $result.dependencies = Install-VerifiedDependencies $python (Join-Path $work 'deps')
+    Save-Receipt
+    if ($result.dependencies -ne 'VERIFIED_EXACT_DEPENDENCIES') { throw 'Dependency install or verification failed.' }
     $stage = 'create-ephemeral-standard-user'
     $name = 'AeroCI' + [guid]::NewGuid().ToString('N').Substring(0,12)
     if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { throw 'Account name collision.' }
