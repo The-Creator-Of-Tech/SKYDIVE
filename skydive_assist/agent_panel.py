@@ -245,7 +245,7 @@ class AgentPanel(SemanticPanel):
 
     def ask(self,*,expected_voice_revision=None,consent_guard=lambda:True):
         from .agent_session import AgentSession
-        from .agent_runner import run_agent
+        from .agent_runner import AgentRunResult,run_agent
         c=self.controller
         generation=c._review_generation()
         voice_revision=getattr(c,"voice_revision",None)
@@ -321,7 +321,7 @@ class AgentPanel(SemanticPanel):
             "\nIndependent final check: "+goal_description+
             "\n\n"+action_description+
             " Each operation uses fresh UIA identity/state, trusted pattern and independent postcondition checks. "
-            "Send only current approved foreground app previews, bounded visible control metadata and this goal to Google Gemini "
+            "Send only current approved foreground app previews, bounded visible control metadata, this goal and bounded verified structural transition summaries with local recovery feedback to Google Gemini "
             "during the session, subject to provider usage terms; eligible free-tier content may be used to improve Google products. No paid fallback. No other windows or broad screen. "
             "Current preview review expires after 30 seconds; pinned previews after 90. Every action independently recaptured fresh. "
             "Physical user input, new voice input or Stop disarms future operations. "
@@ -416,7 +416,13 @@ class AgentPanel(SemanticPanel):
                         else:
                             self._publish(gen,"progress",(msg,obs))
                             c._emit(gen,phase,msg,None)
-                return run_agent(broker,reviewed,emit,guard_ok=active)
+                summaries=[]
+                result=run_agent(broker,reviewed,emit,guard_ok=active,summary_sink=summaries.append)
+                # A locally produced typed summary from the exact worker, not
+                # a shared cross-generation field or a model response.
+                if len(summaries)!=1:
+                    raise Rejected("AGENT: Local terminal receipt unavailable.")
+                return AgentRunResult(result is True,summaries[0])
             except Rejected as exc:
                 self._publish(gen,"error","AGENT: "+str(exc))
                 raise

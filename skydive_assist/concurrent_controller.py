@@ -35,6 +35,7 @@ class ConcurrentDesktopController(DesktopController):
         self.vision=None
         self.media_cache=None
         self.media_revision=None
+        self.screen_observation_status=""
         self.media_task=False
         self.screen_revoked=False
         self.screen_lock=threading.RLock()
@@ -234,6 +235,7 @@ class ConcurrentDesktopController(DesktopController):
             # Only actual verified worker completion returns True. Neither a
             # model proposal nor task launch/queue alone reports success.
             status="failed"
+            conversation=None
             try:
                 with self.proposal_lock:
                     accepted_scope=proposal_valid()
@@ -241,13 +243,28 @@ class ConcurrentDesktopController(DesktopController):
                     status="cancelled"
                     return
                 result=fn(cancel,generation)
-                status="cancelled" if lease.cancel.is_set() else "completed" if result is True else "failed"
+                from .agent_runner import AgentRunResult
+                from .conversation_receipt import receipt_fields
+                if kind=="general-agent":
+                    status="cancelled" if lease.cancel.is_set() else "failed"
+                    # General planner tasks require the exact typed result.
+                    # Bare True or malformed output is never proof of a goal.
+                    if type(result) is AgentRunResult and type(result.completed) is bool and status!="cancelled":
+                        candidate="completed" if result.completed else "failed"
+                        if receipt_fields(result.receipt,candidate) is not None:
+                            status=candidate
+                            conversation=result.receipt
+                else:
+                    status="cancelled" if lease.cancel.is_set() else "completed" if result is True else "failed"
             except Exception:
                 status="cancelled" if lease.cancel.is_set() else "failed"
                 raise
             finally:
                 if approved_proposal is not None:
-                    self._queue_task_outcome(approved_proposal,status)
+                    if lease.cancel.is_set():
+                        status="cancelled"
+                        conversation=None
+                    self._queue_task_outcome(approved_proposal,status,conversation)
                 self.coordinator.finish(lease)
                 with self.proposal_lock:
                     if self.active_task_call==approved_call:
@@ -431,7 +448,7 @@ class ConcurrentDesktopController(DesktopController):
             self._invalidate_action()
         self.media_events.put((lease,"proposal_clear",None))
 
-    def _queue_task_outcome(self,proposal,status):
+    def _queue_task_outcome(self,proposal,status,receipt=None):
         """Only local explicit review/worker completion creates a bounded result."""
         from .live_guidance import LiveTaskOutcome
         if status not in {"completed","failed","cancelled"}:
@@ -440,7 +457,7 @@ class ConcurrentDesktopController(DesktopController):
                 or proposal.request.call_id in self.cancelled_proposals):
             return
         try:
-            self.task_outcomes.put_nowait((proposal.lease,LiveTaskOutcome(proposal.request.call_id,status)))
+            self.task_outcomes.put_nowait((proposal.lease,LiveTaskOutcome(proposal.request.call_id,status,receipt)))
         except queue.Full:
             # Do not fabricate completion or block the native worker; UI
             # still holds actual verified native status.
@@ -563,6 +580,9 @@ class ConcurrentDesktopController(DesktopController):
         with self.screen_lock:
             target=self.media_target
             epoch=self.screen_epoch
+            # Starting a new fresh observation (even if it is duplicate or
+            # unavailable) invalidates any older not-yet-consumed image.
+            self.screen_ticket=None
         if target is None or target is not self.target:
             self._revoke_screen()
             return None
@@ -589,7 +609,12 @@ class ConcurrentDesktopController(DesktopController):
                 if not self.vision or not self.vision.active:
                     self._revoke_screen()
                     return None
+                prior_activity=self.vision.activity
                 frame=self.vision.next_frame()
+                activity=self.vision.activity
+                if activity is not None and activity is not prior_activity:
+                    label=("fresh heartbeat" if activity.heartbeat else "fresh changed frame" if activity.kept and activity.mode=="exact_pixels" else "fresh frame" if activity.kept else "duplicate omitted")
+                    self.media_events.put((lease,"frame_activity",label))  # local display only
                 if frame is None:
                     return None
                 self.vision.check_delivery(frame)
@@ -636,7 +661,7 @@ class ConcurrentDesktopController(DesktopController):
         # Separate explicit consent for input transcripts and any task sharing.
         if transcript and not messagebox.askyesno("Consent to reviewed voice corrections?",
             ("Gemini can propose supported exact desktop tasks or a dynamic selected-app navigation goal for your review. Proposals are held only in memory and never grant task authority. "
-             "You must review and authorize actual work. Only bounded verified completed/failed/cancelled status is returned to Live, never file paths or document text. " if task_mode else "Input transcription only; no model task requests are enabled. ")
+             "You must review and authorize actual work. Only matching reviewed call ID, terminal status, verified step count, last verified action kind and whether the independent goal was verified may be returned to Live, never screen content, file paths or document text. " if task_mode else "Input transcription only; no model task requests are enabled. ")
             +("Deliberate mode only sends microphone PCM while the local hold button is pressed; unsupported provider offsets or overlapping playback reject the candidate. " if deliberate else "")
             +"Actual input speech fragments may stop an active task. If a screen is attached, later separately authorized tasks in that exact app "
             "may share their verified current frames. Voice remains active if screen sharing pauses. Continue?",
@@ -661,6 +686,7 @@ class ConcurrentDesktopController(DesktopController):
         self.media_revision=None
         self.media_terminal=None
         self.vision=None
+        self.screen_observation_status=""
         self.heard=None
         with self.proposal_lock:
             self.proposal=None
@@ -692,7 +718,7 @@ class ConcurrentDesktopController(DesktopController):
                     current=target.capture()
                     if not _same_state(snapshot,current):
                         raise Rejected("LIVE-SCREEN: Approved app changed. Review another capture.")
-                    self.vision=VisionSession(target,current,ttl_seconds=seconds)
+                    self.vision=VisionSession(target,current,ttl_seconds=seconds,change_gate=True)
                     initial=self._offer_screen(lease,target,current,initial_epoch)
                     if initial is None:
                         raise Rejected("LIVE-SCREEN: Screen scope ended during capture.")
@@ -756,7 +782,7 @@ class ConcurrentDesktopController(DesktopController):
             self.bar.set_status(self.media_message,media_phase)
         self.bar.set_privacy("Live cleanup • no new input" if canceled else
                              "Explicit hold only → Gemini" if gate is not None else
-                             "Mic + app → Gemini" if not self.screen_revoked else
+                             ("Mic + app → Gemini"+(" • "+getattr(self,"screen_observation_status","") if getattr(self,"screen_observation_status","") and not self.media_task else "")) if not self.screen_revoked else
                              "Mic → Gemini • screen paused" if self.media_target else "Mic only → Gemini")
         actual_phase=phase if not canceled and phase in {"listening","speaking"} else None
         self.bar.set_media_activity(actual_phase,level if actual_phase else None)
@@ -800,6 +826,9 @@ class ConcurrentDesktopController(DesktopController):
             elif kind=="proposal_clear":
                 self.displayed_proposal=None
                 self._show_heard(self.heard.text if self.heard else None)
+            elif kind=="frame_activity":
+                if not self.screen_revoked and value in ("fresh heartbeat","fresh changed frame","fresh frame","duplicate omitted"):
+                    self.screen_observation_status=value
             elif kind=="frame":
                 if not self.screen_revoked:
                     self.bar.set_preview(value.png)

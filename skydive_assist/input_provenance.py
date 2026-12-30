@@ -15,11 +15,15 @@ fresh observation, cancellation and independent readback.
 import ctypes as C
 import secrets
 
-# Unlike the upstream fixed constant, this process-local ULONG_PTR tag is
-# randomly generated. It distinguishes ordinary foreign automation from
-# our own paired synthetic events; it is NOT authentication against a
+# The hosted Windows hook actually delivered the exact low 32 bits of a
+# pointer-sized injected marker and dropped the high bits (causal probe
+# 52699225916). Generate a positive 31-bit nonzero random value to retain the
+# entire marker across that transport; unlike upstream's fixed constant,
+# the marker still differs per process. We still require exact full
+# ULONG_PTR equality and OS injected flags, never lower-word comparison.
+# This is ordinary automation provenance, not authentication against a
 # malicious same-user process or privileged/kernel code.
-OUR_TAG = secrets.randbits(C.sizeof(C.c_size_t)*8) or 1
+OUR_TAG = secrets.randbelow((1 << 31) - 1) + 1
 
 
 def tagged_mouse_input(input_type, mouse_type, flags, dx=0, dy=0, data=0):

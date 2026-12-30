@@ -230,6 +230,36 @@ class ConcurrentControllerTests(unittest.TestCase):
             self.assertTrue(c._start("exact-task",lambda cancel,gen:True,"acting","test","local"))
         self.assertEqual(c._next_task_outcome(c.media_lease),LiveTaskOutcome("call-1","completed"))
         self.assertIsNone(c._next_task_outcome(c.media_lease))
+    def test_general_reviewed_voice_outcome_receipt_bound_to_exact_current_call(self):
+        from unittest.mock import patch
+        from skydive_assist.live_guidance import LiveTaskRequest,LiveTaskOutcome
+        from skydive_assist.agent_runner import AgentRunResult
+        from skydive_assist.conversation_receipt import ConversationReceipt
+        for mode in ("completed","partial","cancelled","inconsistent","bare-bool","truthy-completed"):
+            with self.subTest(mode=mode):
+                c=self.controller(); c.closing=False; c._revoke_screen=Mock(); c.media_target=None
+                c.coordinator.finish(c.action_lease)
+                c.agent_panel=Mock(closed=False,target=Mock(),frame=Mock())
+                text="Navigate the selected app"
+                c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial",text))
+                request=LiveTaskRequest("voice-1","navigate_selected_app",text,text)
+                self.assertTrue(c._on_task_request(c.media_lease,request))
+                c.scope_outcome=c.proposal
+                def synthetic_boundary(self,kind,fn,phase,message,privacy,**kw):
+                    fn(c.action_lease.cancel,1)
+                    return True
+                evidence=ConversationReceipt(2,"focus",mode in ("completed","cancelled"))
+                def actual_worker(cancel,_gen):
+                    if mode=="cancelled":cancel.set()
+                    if mode=="bare-bool":return True
+                    if mode=="truthy-completed":return AgentRunResult(1,ConversationReceipt(2,"focus",True))
+                    return AgentRunResult(mode!="partial",evidence)
+                with patch("skydive_assist.desktop_app.DesktopController._start",synthetic_boundary):
+                    self.assertTrue(c._start("general-agent",actual_worker,"acting","test","local"))
+                expected_status="completed" if mode=="completed" else "cancelled" if mode=="cancelled" else "failed"
+                self.assertEqual(c._next_task_outcome(c.media_lease),LiveTaskOutcome("voice-1",expected_status,evidence if mode in ("completed","partial") else None))
+                self.assertIsNone(c._next_task_outcome(c.media_lease))
+
     def test_save_proposal_without_verified_old_draft_rejected(self):
         from skydive_assist.live_guidance import LiveTaskRequest
         c=self.controller()

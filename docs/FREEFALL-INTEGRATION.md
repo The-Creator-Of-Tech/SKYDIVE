@@ -13,3 +13,53 @@ Upstream: [walidboulanouar/freefall at exact commit 548a00995765f6f5c8c3d8b6a3b9
 These selected modules improve the actual existing engine; this is not a claim to have transplanted complete Freefall voice-to-action, arbitrary Windows computer-use or OpenAI Skydive. Actual Gemini provider access, microphone hardware, broad unfamiliar external desktop execution and natural conversational redirection still require independent genuine interactive standard-user acceptance. The current source deliberately retains individual exact action review for consequential or uncertain effects. Model output does not authorize itself; local VAD/whole-stop recognition may revoke but never grant action authority.
 
 No new third-party Python/runtime dependencies are required by the selected source adaptations; upstream dependency list is not installed. The complete upstream MIT source notice must appear in the source checkout and actual packaged installer alongside the existing dependency notices. The installer self-test verifies the legal file's exact SHA-256 and source attribution presence. No Freefall branding or copyrighted visual assets are redistributed.
+
+
+## Scoped brain, conversational receipt and selected-screen integration follow-up
+
+`freefall_context.py` directly adapts the exact pinned Freefall `_planner_history`
+and `build_context` bounded history/feedback mechanisms. Unlike upstream raw
+commands, only an independently verified, rechecked local receipt can enter
+historical state deltas. The actual runner supplies at most twelve structural
+historical effects and six fixed local feedback codes to the current planner
+alongside the fresh selected app image and permitted controls. Each ledger is
+one task epoch, pinned to exact existing app grants and bounded deadline. The
+model cannot use historical context to gain authority or assert global task
+completion. No raw screen labels, paths, old pixels, user text or credentials
+are stored in the ledger. New voice input/Stop invalidates old action scope;
+new objectives still receive explicit local review and current preview.
+
+The actual reviewed Live action worker returns bounded local historical
+receipt count, last verified action kind and exact independent-goal boolean
+for the matching current call. Unverified model content cannot manufacture a
+receipt, cancelled/inconsistent result is not successful, no additional
+provider requests or prior screen text are attached. This is real scoped
+conversational progress, not a claim of automatic unrestricted voice-to-action.
+
+`freefall_frame_gate.py` adapts pinned capture/gate.py fit-size, difference and
+heartbeat concepts without copying its weaker grayscale/caret suppression.
+The actual `VisionSession` Live selected-window observer discards only exact
+decoded-pixel duplicates and sends a freshly captured heartbeat or changed
+image; `changed_rect` is advisory local pixel metadata only. On each new
+capture, any superseded delivery token is invalidated. Existing exact same
+selected semantic-state, foreground, identity, bounded consent, no saved
+path, Stop and delivery checks remain. A semantic scope change needs renewed
+review, not automatic authorization. Independent action predispatch and
+postcondition checks never use these visual differences or cached images.
+
+
+### Native marker width causal correction
+
+The actual separate Windows diagnostic run 52699225916 received the exact
+low 32 bits of our full-pointer-size random marker, while native hook flags
+confirmed injection, cursor reached the exact owned target, and the ABI
+reported x64 INPUT 40 bytes, mouse 32/extra offset 24, keyboard 24/extra offset
+16. Full marker equality failed and guard cancelled safely. This demonstrates
+marker high bits were not delivered by that Windows input path; it does not
+identify which OS/host component shortened them. The independent SDK C++
+fixture did not execute because a test-only symbol ambiguity failed compile.
+A positive nonzero random 31-bit process marker (rather than upstream fixed
+constant) is now proposed to survive exact low-width delivery. Full pointer
+marker equality and actual OS injected flags are still both required; there is
+no low-word masking, partial match, or injected-only acceptance. Actual owned
+mouse/keyboard/foreign cancellation acceptance must verify this correction.

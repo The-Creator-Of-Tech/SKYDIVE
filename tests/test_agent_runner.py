@@ -36,6 +36,9 @@ class AgentRunnerTests(unittest.TestCase):
         self.assertEqual([a.kind for a in target.executed],["expand","select"])
         self.assertEqual(len(seen),2)
         self.assertTrue(seen[1]["verified_prior_actions"][0]["verified"])
+        self.assertEqual(seen[1]["verified_prior_actions"][0]["state_deltas"],[{"field":"expanded","before":False,"after":True}])
+        self.assertIn("historical",seen[1]["verified_prior_actions"][0]["trust"])
+        self.assertEqual(seen[1]["remaining_allowed_steps"],7)
         expanded=next(c for c in seen[1]["controls"] if c["id"]==fixture.EID)
         self.assertTrue(expanded["expanded"])
         self.assertEqual(expanded["capabilities"],["collapse"])
@@ -139,3 +142,15 @@ class AgentRunnerTests(unittest.TestCase):
             "scroll",fixture.SID,"down",1,"scroll_changed")))
         self.assertEqual(len(target.executed),4)
         self.assertTrue(broker.completed)
+
+
+    def test_terminal_summary_only_verified_actual_receipts_not_model_done(self):
+        from skydive_assist.conversation_receipt import ConversationReceipt
+        target,broker,review=self.target(GoalCheck(fixture.EID,"expanded",True))
+        summaries=[]
+        self.assertTrue(run_agent(broker,review,Mock(),planner=lambda *_a,**_kw:NextAction("expand",fixture.EID,expected="expanded"),summary_sink=summaries.append))
+        self.assertEqual(summaries,[ConversationReceipt(1,"expand",True)])
+        target,broker,review=self.target()
+        summaries=[]
+        self.assertFalse(run_agent(broker,review,Mock(),planner=lambda *_a,**_kw:NextAction("done","",text="model says success"),summary_sink=summaries.append))
+        self.assertEqual(summaries,[ConversationReceipt(0,"none",False)])

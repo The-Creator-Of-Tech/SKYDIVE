@@ -1,9 +1,18 @@
 """One natural objective, repeated fresh planning and independently verified steps."""
 import time
+from dataclasses import dataclass
+from .conversation_receipt import ConversationReceipt
 from .session import Rejected
 from .agent_planner import plan_step
 
-def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
+@dataclass(frozen=True)
+class AgentRunResult:
+    """Local worker result only: never a model-created authorization."""
+    completed: bool
+    receipt: ConversationReceipt
+
+
+def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summary_sink=None):
     """The caller owns an active native lane and explicit session consent.
 
     No deterministic task script or model-provided success flag. If an
@@ -13,6 +22,7 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
     from .agent_session import PolicyBroker,NextAction,StaleObservation,same_observation,MAX_AGE
     from .agent_task import AgentTaskRouter
     from .freefall_recovery import CycleGuard
+    from .freefall_context import EvidenceContext
     multi=type(broker) is AgentTaskRouter
     if type(broker) is not PolicyBroker and not multi:
         raise Rejected("AGENT: A scoped policy broker is required.")
@@ -24,9 +34,15 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
     def require():
         if not guard():
             raise Rejected("AGENT: Scope stopped or manual activity guard unavailable.")
-    progress=[]
-    recovery=CycleGuard(broker.scope.epoch,tuple(item["id"] for item in broker.app_choices) if multi else ("selected",))
+    epoch=broker.scope.epoch
+    ids=tuple(item["id"] for item in broker.app_choices) if multi else ("selected",)
+    history=EvidenceContext(epoch,ids,deadline=broker.scope.authorized_at+broker.scope.ttl_seconds)
+    recovery=CycleGuard(epoch,ids)
     stale=0
+    verified_steps=0
+    spent=0
+    last_action="none"
+    independently_verified_goal=False
     try:
         require()
         current=broker.observe()
@@ -37,7 +53,9 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
             if time.monotonic()-broker.scope.authorized_at>broker.scope.ttl_seconds:
                 raise Rejected("AGENT: Session time elapsed.")
             emit("thinking","Planning one semantic operation on the reviewed app.",current)
-            kwargs={"remote_consent":True,"progress":tuple(progress),"guard_ok":guard}
+            progress,feedback=history.snapshot(epoch=epoch)
+            kwargs={"remote_consent":True,"progress":progress,"feedback":feedback,"guard_ok":guard,
+                    "remaining_actions":broker.remaining_actions if multi else broker.scope.max_actions-spent}
             if multi:
                 kwargs.update(app_choices=broker.app_choices,active_app=broker.active_grant,remaining_actions=broker.remaining_actions,
                               allow_draft=broker.allow_draft,working_notes=broker.working_notes)
@@ -47,6 +65,7 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
                 stale+=1
                 if stale>2:
                     raise Rejected("AGENT: Provider response arrived after observation expiry repeatedly; no action sent.")
+                history.feedback("observation_expired",epoch=epoch)
                 current=broker.observe()
                 emit("capturing","Observation expired while planning; reobserving, no operation sent.",current)
                 continue
@@ -61,11 +80,13 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
                 stale+=1
                 if stale>2:
                     raise Rejected("AGENT: App changed repeatedly. No stale operation dispatched.")
+                history.feedback("observation_changed",epoch=epoch)
                 current=broker.observe()
                 emit("capturing","App changed before dispatch; replanning on current evidence.",current)
                 continue
             require()  # cancellation also gates verified receipt delivery
             current=receipt.observation
+            spent=receipt.action_count
             if multi and proposal.kind=="note":
                 emit("capturing","Collected bounded unverified model working note for this task (no native input).",current)
                 if receipt.action_count>=broker.scope.max_actions:
@@ -80,17 +101,22 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
                 if receipt.completed:
                     emit("idle","Independent observable goal verified.",current)
                     require()
+                    independently_verified_goal=True
                     return True
                 emit("paused","Review actual state: "+proposal.text,current)
                 return False
             if receipt.needs_review and not receipt.verified:
+                history.feedback("no_verified_effect",epoch=epoch)
                 emit("paused","No independently verified state change. Review the visible result; no further operation authorized.",current)
                 return False
             if not receipt.verified:
                 raise Rejected("AGENT: Native effect was not independently verified.")
-            progress.append({"kind":proposal.kind,"control":proposal.control_id,
-                             "expected":proposal.expected,"verified":True,
-                             "native_dispatched":getattr(receipt,"native_dispatched",True)})
+            if receipt.action != proposal:
+                raise Rejected("AGENT: Verified receipt does not belong to the proposed operation.")
+            history.record(before,receipt,epoch=epoch,before_app=before_app,
+                           after_app=broker.active_grant if multi else "selected",scope=broker.scope)
+            verified_steps+=1
+            last_action=proposal.kind
             label=("Observed app-state transition (no native input): " if proposal.kind=="wait" else
                    "Exact authorized app switch independently verified: " if proposal.kind=="switch" else
                    "Native semantic operation independently verified: ")
@@ -99,6 +125,7 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
                 require()
                 emit("idle","Actual authorized literal readback verified; no post-edit image sent." if proposal.kind=="edit" else "Independently specified observable goal verified.",current)
                 require()
+                independently_verified_goal=True
                 return True
             # MIT-derived Freefall repeated-action algorithm on *independently
             # verified* typed transitions only. Never grants new action or
@@ -107,6 +134,7 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
                 before_app=before_app,after_app=broker.active_grant if multi else "selected")
             if decision.review_required:
                 require()
+                history.feedback("cycle_review",epoch=epoch)
                 emit("paused",decision.reason or "Verified state cycle detected; review before another operation.",current)
                 return False
             if receipt.action_count>=broker.scope.max_actions:
@@ -114,4 +142,9 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
                 return False
         raise Rejected("AGENT: Bounded planning limit reached.")
     finally:
-        broker.close()
+        try:
+            if summary_sink is not None and callable(summary_sink):
+                summary_sink(ConversationReceipt(verified_steps,last_action,independently_verified_goal and guard()))
+        finally:
+            history.close()
+            broker.close()

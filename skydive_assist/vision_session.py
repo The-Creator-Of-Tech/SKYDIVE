@@ -11,8 +11,9 @@ import math
 import threading
 import time
 
-from .desktop_broker import _identity_valid, _same_state, _validate_frame
+from .desktop_broker import MAX_FRAME_AGE, _identity_valid, _same_state, _validate_frame
 from .desktop_native import DesktopTarget
+from .freefall_frame_gate import inspect_fresh
 from .session import Rejected
 
 
@@ -26,12 +27,13 @@ class VisionSession:
     never a saved local filename. No automatic scope expansion or resumption.
     """
     def __init__(self, target, reviewed_frame, *, gate=None, ttl_seconds=300,
-                 interval_seconds=1.0, clock=time.monotonic):
+                 interval_seconds=1.0, change_gate=False, clock=time.monotonic):
         if type(target) is not DesktopTarget or not _identity_valid(target.identity):
             raise Rejected("A verified selected Windows application is required.")
         if (type(ttl_seconds) is not int or not 1 <= ttl_seconds <= 300
                 or type(interval_seconds) not in (int, float)
-                or not math.isfinite(interval_seconds) or not 1 <= interval_seconds <= 10):
+                or not math.isfinite(interval_seconds) or not 1 <= interval_seconds <= 10
+                or type(change_gate) is not bool):
             raise Rejected("Invalid selected-screen observation duration or cadence.")
         now = clock()
         _validate_frame(reviewed_frame, target.identity, now)
@@ -50,6 +52,15 @@ class VisionSession:
         self._pending = False
         self._recent = None
         self._seen = {reviewed_frame.revision}
+        self._change_gate = change_gate
+        self._baseline = None
+        self._activity = None
+
+    @property
+    def activity(self):
+        """Latest local visual activity counters/geometry; not action evidence."""
+        with self._state:
+            return self._activity
 
     @property
     def identity(self):
@@ -73,6 +84,8 @@ class VisionSession:
             self._reviewed = None
             self._recent = None
             self._seen.clear()
+            self._baseline = None
+            self._activity = None
 
     def _check(self):
         if not self.active:
@@ -97,6 +110,9 @@ class VisionSession:
                 if self._pending or self._clock() < self._next:
                     return None
                 self._pending = True
+                # Once a new capture starts, no superseded frame is current
+                # for delivery. A skipped duplicate must not revive it.
+                self._recent = None
             try:
                 self._check()
                 frame = self._target.capture()
@@ -110,10 +126,36 @@ class VisionSession:
                     if (self._reviewed is None or frame.revision in self._seen or frame.saved_path
                             or not _same_state(self._reviewed, frame)):
                         raise Rejected("Selected application content changed; review and authorize again.")
+                    baseline = self._baseline
+                # Perform bounded advisory pixel analysis outside the state
+                # lock; Stop can invalidate immediately during this work.
+                # Only a fresh identity/state-validated frame reaches it.
+                activity = next_baseline = None
+                if self._change_gate:
+                    activity, next_baseline = inspect_fresh(
+                        frame.png, frame.width, frame.height, frame.captured_at, baseline)
+                self._check()
+                with self._state:
+                    # Frame was already strictly validated before analysis
+                    # and DesktopFrame is frozen; recheck freshness instead
+                    # of redundantly decoding/verifying the same immutable PNG.
+                    now = self._clock()
+                    if (self._stop.is_set() or now >= self._deadline
+                            or not 0 <= now-frame.captured_at <= MAX_FRAME_AGE
+                            or self._reviewed is None or self._target.identity != self._identity
+                            or frame.revision in self._seen or frame.saved_path
+                            or not _same_state(self._reviewed, frame)):
+                        raise Rejected("Selected screen observation stopped, stale or changed.")
                     self._seen.add(frame.revision)
-                    self._recent = frame
                     self._next = self._clock() + self._interval
-                return frame
+                    if activity is not None:
+                        self._baseline = next_baseline
+                        self._activity = activity
+                    kept = activity is None or activity.kept
+                    self._recent = frame if kept else None
+                # Return only the current freshly captured image. Neither
+                # matching pixels nor the advisory heartbeat can authorize input.
+                return frame if kept else None
             except Rejected:
                 self.stop()
                 raise

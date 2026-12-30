@@ -563,6 +563,34 @@ class LiveGuidanceTests(unittest.TestCase):
             self.assertNotIn(KEY,repr(ws.sent))
         asyncio.run(probe())
 
+    def test_final_conversation_receipt_is_bound_to_current_call_and_validated(self):
+        stop, outcomes, cancelled = threading.Event(), [], []
+        async def probe():
+            ws = Transport(stop, FakeSD())
+            lane = live._TaskLane(lambda req: True, cancelled.append,
+                                  lambda: outcomes.pop(0) if outcomes else None)
+            await lane.propose(ws, {"functionCalls":[{"id":"current","name":live.TASK_NAME,
+                "args":{"intent":"navigate_selected_app","objective":"Open the second result"}}]},
+                stop, live._Progress(sent_pcm=True, latest_transcript="Open the second result",
+                                    transcript_at=time.monotonic()))
+            outcomes.extend([
+                live.LiveTaskOutcome("other", "completed", live.ConversationReceipt(1,"click",True)),
+                live.LiveTaskOutcome("current", "completed", live.ConversationReceipt(1,"click",False)),
+                live.LiveTaskOutcome("current", "failed", live.ConversationReceipt(1,"private UI content",False)),
+                live.LiveTaskOutcome("current", "failed", live.ConversationReceipt(2,"switch",False)),
+                live.LiveTaskOutcome("current", "completed", live.ConversationReceipt(1,"click",True)),
+            ])
+            for _ in range(5):
+                await lane.flush_outcome(ws, stop)
+            self.assertEqual(len(ws.sent), 2)
+            self.assertEqual(ws.sent[-1]["toolResponse"]["functionResponses"][0]["response"], {
+                "status":"failed", "verified":False, "receipt": {
+                    "verified_steps":2, "last_verified_action":"switch", "independently_verified_goal":False}})
+            self.assertNotIn("private UI content",repr(ws.sent))
+            lane.close()
+            self.assertEqual(cancelled, [])
+        asyncio.run(probe())
+
     def test_outcome_callback_requires_full_review_profile(self):
         with patch.object(live,"_connect") as connect,self.assertRaises(Rejected):
             live.run_live(live.MODEL,None,threading.Event(),lambda _:None,

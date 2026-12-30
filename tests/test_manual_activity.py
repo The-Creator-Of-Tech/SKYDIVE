@@ -16,7 +16,10 @@ from skydive_assist import desktop_native as native
 class ManualActivityTests(unittest.TestCase):
     def test_only_local_os_marked_injection_is_ignored(self):
         self.assertGreater(OUR_TAG,0)
-        self.assertLess(OUR_TAG,1<<(C.sizeof(C.c_size_t)*8))
+        self.assertLess(OUR_TAG,1<<31)
+        if C.sizeof(C.c_size_t)>4:
+            # Never accept a wider marker that merely shares our low bits.
+            self.assertFalse(own_injected_event(0x10,0x10,OUR_TAG | (1<<32)))
         for flag in (0x10,0x01):
             self.assertTrue(own_injected_event(flag,flag,OUR_TAG))
             self.assertFalse(own_injected_event(flag|0x02,flag,OUR_TAG))
