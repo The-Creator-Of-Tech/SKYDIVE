@@ -39,6 +39,7 @@ class ControlSessionChoices:
     allow_followup_reply: bool = False
     output_folder: str | None = None
     direct_file_save: bool = False
+    selected_structural_pair: bool = False
 
     @property
     def max_tasks(self):
@@ -104,14 +105,20 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   allow_local_receipt_speech=False, allow_hands_free=False,
                   hands_free_model_path=None, model_check=_model_dir,
                   allow_live_scoped_frames=False, allow_followup_reply=False,
-                  output_folder=None, folder_check=_ordinary_output_folder, direct_file_save=False):
+                  output_folder=None, folder_check=_ordinary_output_folder, direct_file_save=False,
+                  selected_structural_pair=False, pinned_structural_label=None):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
     public network eligibility, provider authorization or native scope.
     """
-    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply, direct_file_save)):
+    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply, direct_file_save, selected_structural_pair)):
         raise Rejected("Invalid authorization choices.")
+    if selected_structural_pair:
+        if (not selected_structural or not _eligible_pair_labels(selected_structural_label,pinned_structural_label)):
+            raise Rejected("Two-window structural scope requires distinct locally reviewed current and pinned windows.")
+        if allow_live_scoped_frames:
+            raise Rejected("Two-window structural scope permits only task-specific current-app frames, not continuous sharing.")
     if allow_followup_reply and not (allow_hands_free and frames and chrome):
         raise Rejected("A read-only follow-up reply requires hands-free and explicitly approved public Chrome frame sharing.")
     if allow_live_scoped_frames and not (allow_hands_free and frames and (chrome or selected_structural)):
@@ -167,13 +174,18 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  frames and (chrome or selected_structural), voice, selected, domains,
                                  selected_structural, allow_local_receipt_speech, allow_hands_free,
                                  hands_free_model_path, allow_live_scoped_frames, allow_followup_reply,
-                                 output_folder, direct_file_save)
+                                 output_folder, direct_file_save, selected_structural_pair)
 
 
 def _eligible_label(label):
     # The label is local display text, not identity evidence or permission.
     return (type(label) is str and 1 <= len(label) <= 180 and bool(label.strip())
             and all(ch.isprintable() for ch in label))
+
+
+def _eligible_pair_labels(current, pinned):
+    return (_eligible_label(current) and _eligible_label(pinned)
+            and current.strip().casefold()!=pinned.strip().casefold())
 
 
 def _default_wake_model_candidate(resolver=None, check=_model_dir):
@@ -193,7 +205,7 @@ def _default_wake_model_candidate(resolver=None, check=_model_dir):
 
 
 def review_control_session(parent, *, initial_directory=None,
-                           selected_structural_label=None):
+                           selected_structural_label=None, pinned_structural_label=None):
     """Return exact choices ONLY on a deliberate local Arm click, else None.
 
     Separate checkboxes state the speech and selected-window provider sharing
@@ -280,6 +292,7 @@ def review_control_session(parent, *, initial_directory=None,
         variable=notepad)
     notepad_choice.pack(anchor="w")
     structural = tk.BooleanVar(master=dialog, value=False)
+    structural_pair = tk.BooleanVar(master=dialog,value=False)
     if _eligible_label(selected_structural_label):
         def structural_changed():
             if structural.get():
@@ -294,6 +307,19 @@ def review_control_session(parent, *, initial_directory=None,
                         variable=structural, command=structural_changed).pack(anchor="w")
         label("Reviewed target: " + selected_structural_label)
         label("Only safe structural operations (scroll, expand, collapse, focus, wait) on this exact current reviewed app are included. No typing, editing, other mutation, app switch, or unknown target is authorized here. The current target must still pass local structural safety checks. This is a separate scope from Chrome/Notepad; end this session and choose a new scope to switch.")
+    if _eligible_pair_labels(selected_structural_label,pinned_structural_label):
+        pair_choice=ttk.Checkbutton(body,variable=structural_pair,
+            text="Also authorize the exact previously pinned reviewed window")
+        pair_choice.pack(anchor="w")
+        label("Current window: "+selected_structural_label)
+        label("Pinned window: "+pinned_structural_label)
+        label("Off by default. Authorize these two distinct previously reviewed windows only. Address the assistant and say Switch to pinned window or Switch to current window. No app launching, unnamed window selection or other app approval. Both windows share the same session limits; only fresh approved foreground app frames for the current task, never continuous sharing. Changed/expired previews require fresh local review.")
+        def pair_eligible(*_):
+            pair_choice.state(["!disabled"] if structural.get() else ["disabled"])
+            if not structural.get():
+                structural_pair.set(False)
+        structural.trace_add("write",pair_eligible)
+        pair_eligible()
     label("No login/account interaction, passwords, payments, sending, publishing, downloads, form submission, deletion or overwrite authorized here.")
     label("Exact public hosts allowed for Chrome (comma separated; no wildcard)")
     hosts = tk.StringVar(master=dialog, value="www.google.com")
@@ -472,7 +498,7 @@ def review_control_session(parent, *, initial_directory=None,
     label("Optional live scoped frame sharing", headline=True)
     live_frames = tk.BooleanVar(master=dialog, value=False)
     def change_live_frames(*_):
-        eligible = hands_free.get() and frames.get() and (chrome.get() or structural.get())
+        eligible = hands_free.get() and frames.get() and (chrome.get() or structural.get()) and not structural_pair.get()
         live_choice.state(["!disabled"] if eligible else ["disabled"])
         if not eligible:
             live_frames.set(False)
@@ -488,7 +514,7 @@ def review_control_session(parent, *, initial_directory=None,
         text="Share fresh live scoped frames during this hands-free session",
         command=adjust_live_limit)
     live_choice.pack(anchor="w")
-    for var in (hands_free, frames, chrome, structural):
+    for var in (hands_free, frames, chrome, structural, structural_pair):
         var.trace_add("write",change_live_frames)
     change_live_frames()
     label("Off by default; requires hands-free and separate approved app-frame consent, at most 120 seconds. Fresh pixels from the exact current foreground approved isolated public Chrome or reviewed known app may be delivered to Gemini Live. Visible pixels may include sensitive information; do not expose private content. No whole desktop, unrelated windows, background captures or new action authority. Pause mic, Stop, lost scope or expiry ends sharing.")
@@ -535,6 +561,8 @@ def review_control_session(parent, *, initial_directory=None,
                                   notepad=notepad.get(), hosts=hosts.get(),
                                   selected_structural=structural.get(),
                                   selected_structural_label=selected_structural_label,
+                                  selected_structural_pair=structural_pair.get(),
+                                  pinned_structural_label=pinned_structural_label,
                                   allow_local_receipt_speech=local_speech.get(),
                                   allow_hands_free=hands_free.get(),
                                   hands_free_model_path=model_path.get() or None,

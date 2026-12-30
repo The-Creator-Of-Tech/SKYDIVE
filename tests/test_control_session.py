@@ -1,7 +1,8 @@
 import hashlib
+from dataclasses import replace
 import unittest
 from skydive_assist.control_session import (ControlSession, ActionEvidence, VisibleLink, BackEvidence,
-                                            OrganicResult,OrganicRankEvidence,DirectSaveEvidence)
+                                            OrganicResult,OrganicRankEvidence,DirectSaveEvidence,SelectedTargetGrant)
 from skydive_assist.workspace_output import WorkspaceEvidence
 from skydive_assist.session import Rejected
 
@@ -551,6 +552,97 @@ class ControlSessionTests(unittest.TestCase):
                 with self.assertRaises(Rejected):self.session.finish(p,evidence)
                 self.assertNotIn("direct_save",[r.kind for r in self.session.receipts])
                 with self.assertRaises(Rejected):self.command("Save summary directly as report.txt")
+
+    def _pair_ready(self):
+        from test_agent_session import TestNative, IDENTITY
+        first=TestNative(self.clock);second=TestNative(self.clock)
+        first.identity=replace(IDENTITY,hwnd=111,pid=211,executable=r"C:\Windows\System32\mspaint.exe")
+        second.identity=replace(IDENTITY,hwnd=112,pid=212,executable=r"C:\Windows\System32\calc.exe")
+        a,b=first.observe(),second.observe()
+        grants=(SelectedTargetGrant("pinned window",a.identity,a.state_digest,hashlib.sha256(a.png).hexdigest()),
+                SelectedTargetGrant("current window",b.identity,b.state_digest,hashlib.sha256(b.png).hexdigest()))
+        self.session=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,
+                                    selected_structural=True,selected_targets=grants,active_selected_alias="current window",clock=self.clock)
+        self.rev=0
+        return first,second,grants
+
+    def test_pair_exact_active_structural_transition_and_directed_switch(self):
+        from test_agent_session import SID
+        from skydive_assist.agent_session import AgentSession, PolicyBroker, NextAction
+        first,second,grants=self._pair_ready()
+        c=self.command("Scroll down")
+        frame=second.observe()
+        self.assertTrue(self.session.selected_state_current(c,frame))
+        scope=AgentSession(second.identity,"Scroll down",c.epoch,self.clock.now,allowed_ops=("scroll",))
+        broker=PolicyBroker(scope,second,guard_ok=lambda:True,clock=self.clock,cancel=c.cancel)
+        observed=broker.observe()
+        self.session.reserve_structural(c,kind="scroll",role="document",label="",target_identity=second.identity,
+                                        observation=observed,control_id=SID)
+        receipt=broker.step(NextAction("scroll",SID,"down",1,"scroll_changed"),observed)
+        self.assertTrue(self.session.record_selected_transition(c,observed,receipt))
+        self.assertTrue(self.session.selected_state_current(c,second.observe()))
+        self.session.revoke_command()
+        c=self.command("Switch to pinned window")
+        self.assertEqual(c.selected_switch_alias,"pinned window")
+        source=second.observe()
+        p=self.session.reserve_selected_switch(c,second.identity,first.identity,source_observation=source,
+                                                source_verified=True,target_verified=True)
+        self.assertTrue(self.session.selected_switch_current(p))
+        self.assertTrue(self.session.finish_selected_switch(p,first.observe()))
+        self.assertEqual(self.session.active_selected_alias,"pinned window")
+        self.assertFalse(self.session.selected_switch_current(p))
+        self.assertEqual(self.session.max_actions-self.session.remaining_actions,2)
+        self.session.revoke_command()
+        c=self.command("What is visible?")
+        actual=first.observe()
+        self.assertTrue(self.session.selected_state_current(c,actual))
+        self.assertFalse(self.session.reserve_read_only(c,target_identity=first.identity,observation=actual).is_set())
+        with self.assertRaises(Rejected):self.session.reserve_read_only(c,target_identity=first.identity,observation=actual)
+
+    def test_pair_wrong_target_or_destination_drift_invalidates_without_new_authority(self):
+        first,second,grants=self._pair_ready()
+        c=self.command("Scroll down")
+        with self.assertRaises(Rejected):self.session.reserve_structural(c,kind="scroll",role="document",label="",target_identity=first.identity,
+                                                                       observation=first.observe(),control_id=first.controls[0].id)
+        self.assertIsNone(self.session.active_selected_alias)
+        with self.assertRaises(Rejected):self.command("Switch to pinned window")
+        first,second,grants=self._pair_ready()
+        c=self.command("Switch to pinned window")
+        p=self.session.reserve_selected_switch(c,second.identity,first.identity,source_observation=second.observe(),
+                                                source_verified=True,target_verified=True)
+        first.controls=tuple(replace(x,scroll_vertical=90.) if x.role=="document" else x for x in first.controls)
+        with self.assertRaises(Rejected):self.session.finish_selected_switch(p,first.observe())
+        self.assertIsNone(self.session.active_selected_alias)
+        self.assertEqual(self.session.max_actions-self.session.remaining_actions,1)
+        self.assertFalse(self.session.selected_switch_current(p))
+        with self.assertRaises(Rejected):self.command("What is visible?")
+
+    def test_pair_pending_switch_revocation_burns_state_no_replay_or_unrelated_launch(self):
+        first,second,grants=self._pair_ready()
+        for t in ("Open Chrome","Switch to Paint","Switch to pinned window and current window",
+                  "Switch to pinned window then scroll down","Scroll pinned window","Open pinned window"):
+            with self.subTest(t=t),self.assertRaises(Rejected):self.command(t)
+        c=self.command("Switch to pinned window")
+        with self.assertRaises(Rejected):self.session.authorize(c,"launch","chrome")
+        p=self.session.reserve_selected_switch(c,second.identity,first.identity,source_observation=second.observe(),
+                                                source_verified=True,target_verified=True)
+        self.session.revoke_command()
+        self.assertFalse(self.session.selected_switch_current(p))
+        self.assertIsNone(self.session.active_selected_alias)
+        with self.assertRaises(Rejected):self.session.finish_selected_switch(p,first.observe())
+
+    def test_pair_requires_exact_two_unique_known_grants_and_no_live_frames(self):
+        first,second,grants=self._pair_ready()
+        for updates in ({"selected_targets":(grants[0],)}, {"selected_targets":(grants[0],grants[0])},
+                        {"selected_targets":(grants[0],replace(grants[1],identity=grants[0].identity))},
+                        {"selected_targets":(grants[0],replace(grants[1],identity=replace(grants[1].identity,executable=r"C:\Other\unknown.exe")))},
+                        {"allow_live_frames":True,"hands_free_consent":True}, {"active_selected_alias":"other"}):
+            options=dict(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,selected_structural=True,
+                         selected_targets=grants,active_selected_alias="current window")
+            options.update(updates)
+            with self.subTest(updates=updates),self.assertRaises(Rejected):ControlSession(**options)
+        self.session=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,selected_structural=True,clock=self.clock)
+        with self.assertRaises(Rejected):self.command("Switch to pinned window")
 
     def test_direct_app_scope_one_launch_or_exact_switch_never_other_operation(self):
         with self.assertRaises(Rejected):self.command("Switch to Chrome")

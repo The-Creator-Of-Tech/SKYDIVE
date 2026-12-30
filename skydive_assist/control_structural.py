@@ -30,7 +30,7 @@ class StructuralControlRunner:
     reported when there is no independently specified final goal.
     """
 
-    def __init__(self, scope, target, reviewed, *, planner=plan_step, explainer=explain_semantic):
+    def __init__(self, scope, target, reviewed, *, planner=plan_step, explainer=explain_semantic, paired=False):
         if (type(scope) is not ControlSession or not scope.selected_structural or
                 not scope.allow_provider_frames or type(target) is not AgentNativeTarget or
                 target._known_navigation is not True or target.requires_action_review is not False or
@@ -38,6 +38,9 @@ class StructuralControlRunner:
             raise Rejected("Explicit known selected-app structural scope required.")
         validate_observation(reviewed, target.identity, max_age=MAX_APPROVAL_AGE)
         self.scope, self.target, self.reviewed = scope, target, reviewed
+        self._paired=paired is True
+        if self._paired != bool(getattr(scope,"selected_targets",())):
+            raise Rejected("Selected-window pair owner mismatch.")
         self.planner = planner
         self.explainer = explainer
         self._closed = False
@@ -46,7 +49,7 @@ class StructuralControlRunner:
 
     def close(self):
         self._closed = True
-        self.scope.close()
+        if not self._paired:self.scope.close()
         self.target.close()
 
     def _explain_current(self,command,cancel,*,guard_ok,emit):
@@ -60,10 +63,12 @@ class StructuralControlRunner:
                 return False
         if not guard():
             raise Rejected("Focus the exact reviewed selected app before read-only explanation; no focus changed.")
-        self.scope.reserve_read_only(command)
+        if not self._paired:self.scope.reserve_read_only(command)
         current=self.target.observe()
         validate_observation(current,self.target.identity)
-        if not guard() or not same_observation(current,self.reviewed) or current.png!=self.reviewed.png:
+        if self._paired:
+            self.scope.reserve_read_only(command,target_identity=self.target.identity,observation=current)
+        if not guard() or not same_observation(current,self.reviewed) or current.png!=self.reviewed.png or (self._paired and not self.scope.selected_state_current(command,current)):
             self._used=True
             raise Rejected("Selected app changed since the consented preview; no provider transfer.")
         frame=self.target.capture()
@@ -169,7 +174,7 @@ class StructuralControlRunner:
         verified_frames = []
         receipt = []
         try:
-            foreground(self.target, command.cancel)
+            if not self._paired:foreground(self.target, command.cancel)
             if not guard():
                 raise Rejected("Selected app lost the independent native foreground guard.")
             session = AgentSession(self.target.identity, command.transcript, command.epoch,
@@ -185,6 +190,8 @@ class StructuralControlRunner:
                 nonlocal first
                 if not guard():
                     raise Rejected("Selected structural grant revoked before planning.")
+                if self._paired and not self.scope.selected_state_current(command,frame):
+                    raise Rejected("Selected pair state changed; no provider transfer.")
                 if first:
                     # Broker's semantic equality itself is insufficient to
                     # bind consent to the reviewed first provider image.
@@ -203,7 +210,8 @@ class StructuralControlRunner:
                     control=controls[0]
                     if selected_tab is not None and (control.id!=selected_tab.id or control.name!=selected_tab.name or control.role!="tab-item"):
                         raise Rejected("Exact reviewed named tab changed. No select.")
-                    self.scope.reserve_structural(command,kind=proposal.kind,role=control.role,label=control.name)
+                    self.scope.reserve_structural(command,kind=proposal.kind,role=control.role,label=control.name,
+                        **({"target_identity":self.target.identity,"observation":frame,"control_id":proposal.control_id} if self._paired else {}))
                 return proposal
             def report(phase, message, observation):
                 # These prefixes are emitted by the existing trusted runner
@@ -218,7 +226,8 @@ class StructuralControlRunner:
                     verified_frames.append(observation)
                 emit(phase, message)
             run_agent(broker, self.reviewed, report, planner=bounded_planner,
-                      guard_ok=guard, summary_sink=receipt.append)
+                      guard_ok=guard, summary_sink=receipt.append,
+                      **({"verified_receipt_sink":lambda before,result:self.scope.record_selected_transition(command,before,result)} if self._paired else {}))
             if not receipt or receipt[-1].verified_steps != len(verified):
                 raise Rejected("Selected structural verified-step receipt mismatch.")
             if verified_frames and guard():

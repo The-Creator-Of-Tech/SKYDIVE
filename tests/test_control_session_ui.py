@@ -186,6 +186,25 @@ class LocalChoicesTests(unittest.TestCase):
             with self.subTest(change=change),self.assertRaises(Rejected):
                 self.choices(**dict(direct,**change))
 
+    def test_optional_structural_pair_requires_distinct_reviewed_labels_and_no_live_frames(self):
+        primary=dict(chrome=False,notepad=False,selected_structural=True,
+                     selected_structural_label="Reviewed Settings",
+                     pinned_structural_label="Reviewed File Explorer")
+        self.assertFalse(self.choices(**primary).selected_structural_pair)
+        paired=self.choices(**primary,selected_structural_pair=True)
+        self.assertTrue(paired.selected_structural_pair)
+        self.assertTrue(paired.selected_structural)
+        self.assertEqual(paired.applications,())
+        self.assertTrue(paired.allow_provider_frames)
+        for invalid in (None," ","Reviewed Settings"," reviewed settings "):
+            with self.subTest(invalid=invalid),self.assertRaises(Rejected):
+                self.choices(**dict(primary,pinned_structural_label=invalid),selected_structural_pair=True)
+        with self.assertRaises(Rejected):
+            self.choices(**primary,selected_structural_pair="yes")
+        with self.assertRaises(Rejected):
+            self.choices(**primary,selected_structural_pair=True,allow_live_scoped_frames=True,
+                allow_hands_free=True,hands_free_model_path=r"C:\Test\wake",model_check=lambda _:True,ttl="120")
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",
@@ -229,7 +248,7 @@ class ActualConsentModalTests(unittest.TestCase):
             yield child
             yield from ActualConsentModalTests._children(child)
 
-    def _modal_interaction(self, interaction):
+    def _modal_interaction(self, interaction, **review_args):
         errors=[]
         deadline=time.monotonic()+4.0
         def callback():
@@ -257,7 +276,7 @@ class ActualConsentModalTests(unittest.TestCase):
                     if dialog.winfo_exists():
                         dialog.destroy()
         self.root.after(150, callback)
-        self.assertIsNone(review_control_session(self.root))
+        self.assertIsNone(review_control_session(self.root,**review_args))
         if errors:
             raise errors[0]
 
@@ -267,6 +286,38 @@ class ActualConsentModalTests(unittest.TestCase):
             self.assertTrue(btn.winfo_viewable())
             btn.invoke()
         self._modal_interaction(cancel)
+
+    def test_actual_pair_scope_explicit_and_revokes_continuous_frame_option(self):
+        def interact(dialog,children):
+            find=lambda kind,caption:next(w for w in children if isinstance(w,kind)
+                                          and w.cget("text").startswith(caption))
+            structural=find(ttk.Checkbutton,"Allow structural control")
+            pair=find(ttk.Checkbutton,"Also authorize the exact previously pinned")
+            frames=find(ttk.Checkbutton,"Allow fresh frames")
+            hands=find(ttk.Checkbutton,"Allow hands-free microphone")
+            live=find(ttk.Checkbutton,"Share fresh live scoped frames")
+            cancel=find(ttk.Button,"Cancel")
+            titles=[w.cget("text") for w in children if isinstance(w,ttk.Label)]
+            self.assertIn("Current window: Reviewed Settings",titles)
+            self.assertIn("Pinned window: Reviewed File Explorer",titles)
+            self.assertIn("disabled",pair.state())
+            structural.invoke()
+            self.assertNotIn("disabled",pair.state())
+            self.assertNotIn("selected",pair.state())
+            frames.invoke()
+            hands.invoke()
+            self.assertNotIn("disabled",live.state())
+            live.invoke()
+            self.assertIn("selected",live.state())
+            pair.invoke()
+            self.assertIn("disabled",live.state())
+            self.assertNotIn("selected",live.state())
+            structural.invoke()
+            self.assertIn("disabled",pair.state())
+            self.assertNotIn("selected",pair.state())
+            cancel.invoke()
+        self._modal_interaction(interact,selected_structural_label="Reviewed Settings",
+                                pinned_structural_label="Reviewed File Explorer")
 
     def test_actual_direct_mode_requires_frame_consent_and_excludes_editor(self):
         def interact(dialog,children):

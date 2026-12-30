@@ -276,6 +276,32 @@ The file grant is consumed on save; no automatic retry or second file.
 The successfully verified editor identity can remain available for an
 explicit focus-only return, not further edits or saving.
 
+### Optional exact reviewed window pair
+
+The existing Agent panel can pin one exact locally inspected known ordinary
+navigation window and preview a separate second. In Control, explicitly select
+the optional pair authorization. The second preview is `current window`, the
+first pin is `pinned window`. These stable local aliases never enumerate or
+identify arbitrary applications. A deliberate addressed `Switch to pinned
+window` or `Switch to current window` has a separate one-use scope permit and
+one shared action budget. Before dispatch, capture only the active approved
+foreground target and match its retained semantic state and exact PNG digest;
+validate both actual native window identities. Existing normal Windows
+activation verifies actual exact destination foreground, with no injected
+shortcut, focus bypass or third-window activation. The destination's fresh
+capture must equal its retained reviewed/verified state before any later
+provider transfer. If focus changes but state differs, report the focus effect
+separately and require fresh local reviews. No app launch, model-selected
+switch, continuous pair video or automatic activation of an unrelated window.
+
+Each ordinary structural command is restricted to the current exact target;
+the existing semantic broker independently verifies the requested operation.
+Only its typed verified receipt advances that target's retained state; a stale,
+changed, unverified or revoked state cannot inherit another window's authority.
+Portable pair orchestration fixtures use synthetic native/provider boundaries.
+Real owned-window activation is separately tested through the actual normal
+Windows foreground helper, not proof of external selected-app parity.
+
 ### Opt-in direct summary-file output
 
 This alternate, default-off grant intentionally excludes Notepad and fixed

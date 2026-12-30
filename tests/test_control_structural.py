@@ -114,3 +114,93 @@ class StructuralTests(unittest.TestCase):
         runner=StructuralControlRunner(self.scope,self.target,self.reviewed,planner=lambda *a,**kw:self.fail("No verified named tab"))
         with self.assertRaises(Rejected):self.run_command(runner,"Select Home tab")
         self.assertEqual(self.target.executed,[])
+
+
+class StructuralPairTests(unittest.TestCase):
+    """Connected pair owner + real semantic policy; synthetic native/provider boundaries."""
+    def setUp(self):
+        from hashlib import sha256
+        from skydive_assist.control_session import SelectedTargetGrant
+        from skydive_assist.control_structural_pair import StructuralControlPairRunner
+        self.patch=patch("skydive_assist.control_structural.AgentNativeTarget",NativeBoundary)
+        self.patch.start();self.addCleanup(self.patch.stop)
+        self.pinned=NativeBoundary(time.monotonic);self.active=NativeBoundary(time.monotonic)
+        self.pinned.identity=replace(self.pinned.identity,hwnd=101,pid=201,executable=r"C:\Windows\System32\mspaint.exe",window_class="MSPaintApp")
+        self.active.identity=replace(self.active.identity,hwnd=102,pid=202,executable=r"C:\Windows\System32\notepad.exe",window_class="Notepad")
+        self.focused=self.active.identity.hwnd;self.switches=[];self.plans=[]
+        for t in (self.pinned,self.active):
+            t._foreground=lambda:self.focused
+            t._window=lambda t=t:t.identity.hwnd
+        pair=(("pinned window",self.pinned,self.pinned.observe()),("current window",self.active,self.active.observe()))
+        self.scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,
+            selected_structural=True,selected_targets=tuple(SelectedTargetGrant(a,t.identity,f.state_digest,sha256(f.png).hexdigest()) for a,t,f in pair),
+            active_selected_alias="current window",max_actions=8)
+        def switch(old,new,cancel,guard):
+            self.assertTrue(guard());self.assertFalse(cancel.is_set());self.assertEqual(self.focused,old.identity.hwnd)
+            self.switches.append((old.identity.hwnd,new.identity.hwnd));self.focused=new.identity.hwnd
+            return True
+        def planner(session,frame,**kw):
+            self.assertTrue(kw["guard_ok"]());self.assertEqual(frame.identity.hwnd,self.focused)
+            self.plans.append(frame.identity.hwnd)
+            return NextAction("scroll",SID,"down",1,"scroll_changed") if len(self.plans)%2 else NextAction("done","",text="Review")
+        self.runner=StructuralControlPairRunner(self.scope,(pair[0][1],pair[0][2]),(pair[1][1],pair[1][2]),switch_foreground=switch,planner=planner)
+        self.addCleanup(self.runner.close)
+    def run_command(self,text,rev):
+        c=self.scope.begin_command(text,rev,rev,voice_current=lambda:True)
+        return self.runner.run(c,threading.Event(),foreground=lambda *_:self.fail("Pair cannot use arbitrary foreground activation"),
+            guard_ok=lambda:True,bind_broker=lambda _:True,emit=lambda *a:None)
+    def test_switch_and_reusable_scroll_on_both_exact_windows(self):
+        self.assertEqual(self.run_command("Switch to pinned window",1).verified_actions,("switch",))
+        self.assertEqual(self.plans,[])
+        self.assertEqual(self.run_command("Scroll down",2).verified_actions,("scroll",))
+        self.assertEqual(self.run_command("Switch to current window",3).verified_actions,("switch",))
+        self.assertEqual(self.run_command("Scroll down",4).verified_actions,("scroll",))
+        self.assertEqual(self.run_command("Switch to pinned window",5).verified_actions,("switch",))
+        self.assertEqual(self.run_command("Scroll down",6).verified_actions,("scroll",))
+        self.assertEqual(self.switches,[(102,101),(101,102),(102,101)])
+        self.assertEqual(len(self.pinned.executed),2);self.assertEqual(len(self.active.executed),1)
+        self.assertEqual(self.scope.remaining_actions,2)
+    def test_destination_state_drift_no_provider_input_and_rearm(self):
+        image=BytesIO(); Image.new("RGB",(200,100),"black").save(image,format="PNG");self.pinned.png=image.getvalue()
+        with self.assertRaisesRegex(Rejected,"reached foreground"):self.run_command("Switch to pinned window",1)
+        self.assertEqual(self.focused,101);self.assertEqual(self.plans,[])
+        with self.assertRaises(Rejected):self.run_command("Scroll down",2)
+        self.assertEqual(self.pinned.executed,[])
+    def test_unrelated_foreground_never_activated_or_observed(self):
+        self.focused=999
+        with self.assertRaises(Rejected):self.run_command("Switch to pinned window",1)
+        self.assertEqual(self.switches,[]);self.assertEqual(self.plans,[])
+
+    def test_actual_controller_arms_only_exact_reviewed_pair_and_rejects_changed_pin(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from skydive_assist.concurrent_controller import ConcurrentDesktopController
+        for changed in (False,True):
+            with self.subTest(changed=changed):
+                c=object.__new__(ConcurrentDesktopController)
+                c.control_session=None;c.control_runner=None;c.closing=False
+                c.hotkey=SimpleNamespace(available=True);c._busy=lambda:False;c._media_busy=lambda:False
+                c._review_generation=lambda:1;c._review_valid=lambda _:True;c._dialog_parent=lambda:None
+                c._display=Mock();c._close_control=Mock();c._close_scoped_frames=Mock();c._drop_control_reply=Mock()
+                c._cancel_local_receipt=Mock();c.live=Mock(return_value=True);c._compose=Mock()
+                panel=SimpleNamespace(closed=False,target=self.active,frame=self.active.observe(),
+                    pinned=[(self.pinned,self.pinned.observe())],_pin_label=Mock(),_clear_preview=Mock(),status=Mock())
+                c.agent_panel=panel
+                choices=SimpleNamespace(applications=(),domains=(),output_path=None,output_folder=None,
+                    allow_provider_frames=True,allow_provider_speech=True,ttl_seconds=60,max_commands=8,max_actions=8,
+                    selected_structural=True,selected_structural_pair=True,allow_local_receipt_speech=False)
+                def review(parent,**opts):
+                    self.assertIn("selected_structural_label",opts);self.assertIn("pinned_structural_label",opts)
+                    if changed:panel.pinned=[(self.pinned,self.pinned.observe())]
+                    return choices
+                with patch.dict("os.environ",{"GEMINI_API_KEY":"synthetic"}), \
+                     patch("skydive_assist.agent_native.AgentNativeTarget",NativeBoundary), \
+                     patch("skydive_assist.control_session_ui.review_control_session",side_effect=review):
+                    self.assertEqual(c.control_toggle(),not changed)
+                if changed:
+                    self.assertIsNone(c.control_runner);c.live.assert_not_called()
+                    self.assertEqual(len(panel.pinned),1);self.assertIs(panel.target,self.active)
+                else:
+                    self.assertEqual(len(c.control_session.selected_targets),2)
+                    self.assertEqual(panel.pinned,[]);self.assertIsNone(panel.target);c.live.assert_called_once_with(control=True)
+                    c.control_runner.close()

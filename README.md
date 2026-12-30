@@ -142,6 +142,15 @@ public-search primitives run directly under local scope without another model
 planning call. Cross-app return only uses the normal exact two-window scoped
 activation; the successfully saved editor is retained for focus only. Unexpected/uncertain effects stop rather than retry silently.
 
+Optional selected-app pair mode: locally preview and pin one ordinary
+known-navigation window, then preview a second and explicitly authorize the
+pair in Control. The second preview is **Current window**; focus it before
+commands. Deliberately say “Switch to pinned window” or “Switch to current
+window”. Only these exact already-reviewed identities share the finite action
+budget; structural actions and read-only guidance use only the active approved
+window. A changed preview, unrelated foreground or refused Windows activation
+stops the lane. No generic launch, arbitrary click, or continuous pair sharing.
+
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See
 [development evidence and limitations](docs/DELIBERATE-CONTROL.md) and

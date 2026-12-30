@@ -12,7 +12,7 @@ class AgentRunResult:
     receipt: ConversationReceipt
 
 
-def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summary_sink=None):
+def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summary_sink=None,verified_receipt_sink=None):
     """The caller owns an active native lane and explicit session consent.
 
     No deterministic task script or model-provided success flag. If an
@@ -115,6 +115,13 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
                 raise Rejected("AGENT: Verified receipt does not belong to the proposed operation.")
             history.record(before,receipt,epoch=epoch,before_app=before_app,
                            after_app=broker.active_grant if multi else "selected",scope=broker.scope)
+            if verified_receipt_sink is not None:
+                require()
+                if multi or not callable(verified_receipt_sink):
+                    raise Rejected("AGENT: Selected-app verified receipt sink is invalid.")
+                if verified_receipt_sink(before,receipt) is not True:
+                    raise Rejected("AGENT: Local selected-app receipt was not independently retained.")
+                require()
             verified_steps+=1
             last_action=proposal.kind
             label=("Observed app-state transition (no native input): " if proposal.kind=="wait" else

@@ -1,0 +1,119 @@
+"""Exactly two separately reviewed ordinary windows, explicit directed switching.
+
+Only the currently active approved target can enter the existing structural
+broker. Window selection never comes from model output or a foreground scan.
+"""
+from hashlib import sha256
+import threading
+
+from .control_structural import StructuralControlRunner
+from .control_runner import ControlResult
+from .agent_session import validate_observation, same_observation, MAX_APPROVAL_AGE
+from .session import Rejected
+
+
+class StructuralControlPairRunner:
+    def __init__(self,scope,pinned,current,*,switch_foreground,planner=None,explainer=None):
+        if not callable(switch_foreground) or len(scope.selected_targets)!=2 or scope.active_selected_alias!="current window":
+            raise Rejected("Explicit exact selected-window pair and native switch guard required.")
+        options={"paired":True}
+        if planner is not None:options["planner"]=planner
+        if explainer is not None:options["explainer"]=explainer
+        self.scope=scope
+        self._children={}
+        for alias,pair in (("pinned window",pinned),("current window",current)):
+            target,reviewed=pair
+            grants=[g for g in scope.selected_targets if g.alias==alias]
+            if (len(grants)!=1 or grants[0].identity!=target.identity
+                    or grants[0].state_digest!=reviewed.state_digest
+                    or grants[0].png_sha256!=sha256(reviewed.png).hexdigest()):
+                raise Rejected("Exact reviewed pair identity or preview changed before arm.")
+            validate_observation(reviewed,target.identity,max_age=MAX_APPROVAL_AGE)
+            self._children[alias]=StructuralControlRunner(scope,target,reviewed,**options)
+        self._switch_foreground=switch_foreground
+        self._native_lane=threading.Lock()
+        self._closed=False
+
+    def close(self):
+        if self._closed:return
+        self._closed=True
+        self.scope.close()
+        for child in self._children.values():child.close()
+
+    # Pair mode intentionally does not grant persistent frame streaming or
+    # ambient continuation. Read-only tasks capture only the current target.
+    def capture_idle_live_frame(self,cancel):return None
+    def live_frame_target_current(self,sample):return False
+    def reply_offer_target_current(self,offer):return False
+
+    def run(self,command,cancel,*,foreground,guard_ok,bind_broker,emit):
+        if not self._native_lane.acquire(blocking=False):
+            raise Rejected("Exact selected-window operation still running; nothing queued.")
+        def guard():
+            try:return not self._closed and not cancel.is_set() and self.scope.current(command) and guard_ok() is True
+            except Exception:return False
+        try:
+            if not guard():raise Rejected("Selected-window pair command cancelled or expired.")
+            alias=self.scope.active_selected_alias
+            child=self._children.get(alias)
+            if child is None or child._used:
+                self.scope.close();raise Rejected("Selected-window pair needs fresh local review.")
+            requested=getattr(command,"selected_switch_alias",None)
+            if requested is not None:
+                return self._switch(command,cancel,child,alias,requested,guard,emit)
+            # Re-use the existing exact known-app native policy and provider
+            # planning. Pair children cannot activate their own target from
+            # another foreground window or send frames for inactive targets.
+            try:
+                result=child._run_owned(command,cancel,foreground=foreground,guard_ok=guard,
+                                        bind_broker=bind_broker,emit=emit)
+                if child._used:self.scope.close()
+                return result
+            except Exception:
+                if child._used:self.scope.close()
+                raise
+        finally:
+            self._native_lane.release()
+
+    def _switch(self,command,cancel,source,alias,requested,guard,emit):
+        destination=self._children.get(requested)
+        if destination is None or destination._used:
+            raise Rejected("Requested window is not in this exact reviewed pair.")
+        old,new=source.target,destination.target
+        if not guard() or old._foreground()!=old.identity.hwnd or old._window()!=old.identity.hwnd:
+            raise Rejected("Focus the exact active "+alias+" before requesting the pair switch. No activation sent.")
+        observed=old.observe()
+        validate_observation(observed,old.identity)
+        if (not guard() or not self.scope.selected_state_current(command,observed)
+                or not same_observation(observed,source.reviewed) or observed.png!=source.reviewed.png):
+            self.scope.close();raise Rejected("Active window changed since local review. No switch or frame sent.")
+        if requested==alias:
+            return ControlResult((),"Exact requested "+alias+" is already foreground; no activation sent.")
+        if new._window()!=new.identity.hwnd:
+            self.scope.close();raise Rejected("Requested reviewed window identity changed. No activation sent.")
+        permit=self.scope.reserve_selected_switch(command,old.identity,new.identity,
+            source_observation=observed,source_verified=True,target_verified=True)
+        moved=False
+        def switch_guard():return guard() and self.scope.selected_switch_current(permit)
+        try:
+            if not switch_guard():raise Rejected("Exact pair switch revoked before activation.")
+            emit("acting","Switching between the two explicitly reviewed windows.")
+            if self._switch_foreground(old,new,command.cancel,switch_guard) is not True:
+                raise Rejected("Windows refused or interrupted the exact selected-window activation.")
+            if not switch_guard() or new._window()!=new.identity.hwnd or new._foreground()!=new.identity.hwnd:
+                raise Rejected("Exact requested foreground effect unavailable or revoked.")
+            moved=True
+            actual=new.observe()
+            validate_observation(actual,new.identity)
+            if (not switch_guard() or new._foreground()!=new.identity.hwnd
+                    or not same_observation(actual,destination.reviewed) or actual.png!=destination.reviewed.png):
+                raise Rejected("Requested foreground window's retained reviewed state changed.")
+            if self.scope.finish_selected_switch(permit,actual) is not True:
+                raise Rejected("Exact selected-window switch permit did not verify.")
+            destination.reviewed=actual
+            return ControlResult(("switch",),"Exact requested "+requested+" foreground and retained reviewed state independently verified.")
+        except Exception:
+            self.scope.close()
+            if moved:
+                raise Rejected("Exact requested window reached foreground, but its retained reviewed state could not be verified. Review both windows again; no provider frame or second action sent.") from None
+            raise

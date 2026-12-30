@@ -4,6 +4,7 @@ A transcript can revoke a task, not authorize one. The broker is the only
 source of task frames; no independent capture races native execution.
 """
 import os
+from hashlib import sha256
 import queue
 import secrets
 import threading
@@ -350,8 +351,21 @@ class ConcurrentDesktopController(DesktopController):
                     and target._known_navigation is True and not target.requires_action_review
                     and reviewed is not None and reviewed.identity==target.identity
                     and 0<=time.monotonic()-reviewed.captured_at<=30)
+        pins=tuple(getattr(panel,"pinned",())) if panel is not None else ()
+        pinned_target,pinned_reviewed=pins[0] if len(pins)==1 else (None,None)
+        def pair_eligible():
+            return (eligible() and len(pins)==1 and len(getattr(panel,"pinned",()))==1
+                    and panel.pinned[0][0] is pinned_target and panel.pinned[0][1] is pinned_reviewed
+                    and type(pinned_target) is AgentNativeTarget and pinned_target._known_navigation is True
+                    and pinned_target.requires_action_review is False and pinned_reviewed is not None
+                    and pinned_reviewed.identity==pinned_target.identity and pinned_target is not target
+                    and pinned_target.identity.hwnd!=target.identity.hwnd
+                    and pinned_target.identity.label.casefold()!=target.identity.label.casefold()
+                    and 0<=time.monotonic()-pinned_reviewed.captured_at<=45)
         label=target.identity.label if eligible() else None
-        choices=review_control_session(self._dialog_parent(),selected_structural_label=label)
+        opts={"selected_structural_label":label}
+        if pair_eligible():opts["pinned_structural_label"]=pinned_target.identity.label
+        choices=review_control_session(self._dialog_parent(),**opts)
         if choices is None or not self._review_valid(generation):
             return False
         direct_output=None
@@ -377,6 +391,12 @@ class ConcurrentDesktopController(DesktopController):
             if getattr(choices,"direct_file_save",False):
                 from .direct_summary_output import DirectSummaryOutput
                 direct_output=DirectSummaryOutput(folder,confirmed=True)
+            selected_targets=()
+            if getattr(choices,"selected_structural_pair",False):
+                if not pair_eligible():raise Rejected("CONTROL: The exact two locally reviewed previews changed or expired; review both again.")
+                from .control_session import SelectedTargetGrant
+                selected_targets=tuple(SelectedTargetGrant(alias,t.identity,f.state_digest,sha256(f.png).hexdigest())
+                    for alias,t,f in (("pinned window",pinned_target,pinned_reviewed),("current window",target,reviewed)))
             scope=ControlSession(authorized=True,approved_apps=choices.applications,
                 approved_hosts=choices.domains,output_path=choices.output_path,output_folder=folder,
                 allow_provider_frames=choices.allow_provider_frames,ttl_seconds=choices.ttl_seconds,
@@ -385,20 +405,33 @@ class ConcurrentDesktopController(DesktopController):
                 allow_live_frames=getattr(choices,"allow_live_scoped_frames",False),hands_free_consent=getattr(choices,"allow_hands_free",False),
                 allow_reply_slot=getattr(choices,"allow_followup_reply",False),
                 direct_file_save=getattr(choices,"direct_file_save",False),
-                workspace_identity=direct_output.identity_key if direct_output is not None else None)
+                workspace_identity=direct_output.identity_key if direct_output is not None else None,
+                selected_targets=selected_targets,active_selected_alias="current window" if selected_targets else None)
             if choices.selected_structural:
                 if not eligible():
                     scope.close()
                     raise Rejected("CONTROL: Exact locally reviewed ordinary app preview expired or changed; review anew.")
-                from .control_structural import StructuralControlRunner
-                runner=StructuralControlRunner(scope,target,reviewed)
-                # Transfer sole exact target ownership into the control lane.
-                # No new provider frame has been sent; initial state is checked
-                # again by the native broker before its first authorized task.
-                panel.target=None
-                panel._clear_preview()
-                panel.status.set("Exact selected app transferred to the finite Control session.")
-                self.control_runner=runner
+                if selected_targets:
+                    if not pair_eligible():
+                        scope.close();raise Rejected("CONTROL: Both exact reviewed previews must remain current at arm.")
+                    from .control_structural_pair import StructuralControlPairRunner
+                    runner=StructuralControlPairRunner(scope,(pinned_target,pinned_reviewed),(target,reviewed),
+                                                       switch_foreground=self._switch_foreground)
+                    # Sole ownership transferred only after both typed exact
+                    # scopes have been constructed; do not close the detached pin.
+                    self.control_runner=runner
+                    panel.pinned=[]
+                    panel._pin_label()
+                    panel.target=None
+                    panel._clear_preview()
+                    panel.status.set("Two exact reviewed windows transferred. Focus Current window before a command.")
+                else:
+                    from .control_structural import StructuralControlRunner
+                    runner=StructuralControlRunner(scope,target,reviewed)
+                    self.control_runner=runner
+                    panel.target=None
+                    panel._clear_preview()
+                    panel.status.set("Exact selected app transferred to the finite Control session.")
             else:
                 self.control_runner=ControlRunner(scope,output_path=choices.output_path,
                     output_parents=output_parents,switch_foreground=self._switch_foreground,direct_output=direct_output)
