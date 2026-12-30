@@ -485,6 +485,27 @@ class PublicBrowserTarget(native.DesktopTarget):
         finally:
             self._browser_lane.release()
 
+    def observe_live(self,cancel):
+        """Current typed read-only live observation; never mint navigation authority."""
+        if not isinstance(cancel,threading.Event):
+            raise Rejected("A local cancellation event is required for live observation.")
+        if not self._browser_lane.acquire(blocking=False):
+            raise Rejected("Another selected Chrome operation is in progress; no live capture queued.")
+        try:
+            self._pending=None
+            if cancel.is_set():
+                raise Rejected("Selected Chrome live observation stopped.")
+            result=self._capture_browser(cancel)
+            if cancel.is_set():
+                raise Rejected("Selected Chrome live observation stopped.")
+            # `_capture_browser` proves the same exact committed document,
+            # host, foreground and semantic state as observe(); the action
+            # lane's single-use `_pending` remains deliberately empty.
+            return result
+        finally:
+            self._pending=None
+            self._browser_lane.release()
+
     def capture(self):
         """Fresh authorized read-only app capture; does not mint action authority."""
         if not self._browser_lane.acquire(blocking=False):

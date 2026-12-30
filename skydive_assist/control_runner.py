@@ -8,6 +8,7 @@ has issued and consumed an operation-specific permit.
 """
 from dataclasses import dataclass
 import time
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -26,6 +27,7 @@ class ControlResult:
     saved: bool = False
     source: str | None = None
     choices: tuple[str, ...] = ()
+    guide: object | None = None  # local typed teaching offer, never serialized or provider authority
 
 
 def _identity_key(identity):
@@ -58,6 +60,7 @@ class ControlRunner:
         self.browser = None
         self.notepad = None
         self._closed = False
+        self._native_lane=threading.Lock()
 
     def close(self):
         # Only called after the action worker exits. No automatic deletion or
@@ -69,7 +72,43 @@ class ControlRunner:
                 target.close()
         self.browser = self.notepad = None
 
+    def capture_idle_live_frame(self,cancel):
+        """One optional exact public idle observation; never competes with native task input."""
+        if not self._native_lane.acquire(blocking=False):return None
+        try:
+            if self._closed or cancel.is_set() or self.scope.idle_frame_epoch() is None:return None
+            target=self.browser
+            if target is None or self.scope.current_browser_url in ("","about:blank"):return None
+            try:
+                if target._require_foreground()!=target.identity.hwnd:return None
+            except Rejected:return None
+            actual=target.observe_live(cancel)
+            if (cancel.is_set() or self.scope.idle_frame_epoch() is None or target is not self.browser
+                    or actual.frame.identity!=target.identity or actual.url!=self.scope.current_browser_url):
+                raise Rejected("Current isolated public browser source changed; no live frame.")
+            from .scoped_live_frames import LiveFrameSample
+            return LiveFrameSample(target,actual)
+        finally:
+            self._native_lane.release()
+
+    def live_frame_target_current(self,sample):
+        if self._closed or self._native_lane.locked() or sample.target is not self.browser or self.browser is None:
+            return False
+        try:
+            return (sample.observation.frame.identity==self.browser.identity and sample.observation.url==self.scope.current_browser_url
+                    and self.browser._require_foreground()==self.browser.identity.hwnd)
+        except (Rejected,AttributeError):
+            return False
+
     def run(self, command, cancel, *, foreground, guard_ok, bind_broker, emit):
+        if not self._native_lane.acquire(blocking=False):
+            raise Rejected("CONTROL: Local observation still finishing; no competing action.")
+        try:
+            return self._run_owned(command,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
+        finally:
+            self._native_lane.release()
+
+    def _run_owned(self, command, cancel, *, foreground, guard_ok, bind_broker, emit):
         """One deliberate turn; native state retained for subsequent turns.
 
         foreground is the existing restricted normal activation helper; the

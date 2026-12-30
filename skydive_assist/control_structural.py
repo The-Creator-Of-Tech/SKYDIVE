@@ -42,6 +42,7 @@ class StructuralControlRunner:
         self.explainer = explainer
         self._closed = False
         self._used = False
+        self._native_lane = threading.Lock()
 
     def close(self):
         self._closed = True
@@ -83,13 +84,51 @@ class StructuralControlRunner:
             if not guard() or not same_observation(current,after) or current.png!=after.png:
                 raise Rejected("Selected app changed before explanation acceptance.")
             self.reviewed=after
+            offer=None
+            if getattr(command,"teaching_only",False) and explanation.control_id is not None:
+                from .control_teaching import make_teaching_offer
+                offer=make_teaching_offer(self.scope,command,frame,explanation)
             return ControlResult((),"Read-only model explanation of exact observed selected app. No desktop input.",
-                                 summary=explanation.text,source="Selected app")
+                                 summary=explanation.text,source="Selected app",guide=offer)
         except Exception:
             self._used=True
             raise
 
+    def capture_idle_live_frame(self,cancel):
+        if not self._native_lane.acquire(blocking=False):return None
+        try:
+            if self._closed or self._used or cancel.is_set() or self.scope.idle_frame_epoch() is None:return None
+            try:
+                if self.target._foreground()!=self.target.identity.hwnd:return None
+            except Rejected:return None
+            actual=self.target.observe()
+            validate_observation(actual,self.target.identity)
+            if (cancel.is_set() or self.scope.idle_frame_epoch() is None
+                    or not same_observation(actual,self.reviewed) or actual.png!=self.reviewed.png):
+                raise Rejected("Reviewed selected-app state changed; live frames revoked.")
+            from .scoped_live_frames import LiveFrameSample
+            return LiveFrameSample(self.target,actual,self.reviewed)
+        finally:
+            self._native_lane.release()
+
+    def live_frame_target_current(self,sample):
+        if self._closed or self._used or self._native_lane.locked() or sample.target is not self.target or sample.reviewed is not self.reviewed:
+            return False
+        try:
+            return (sample.observation.identity==self.target.identity and same_observation(sample.observation,self.reviewed)
+                    and sample.observation.png==self.reviewed.png and self.target._foreground()==self.target.identity.hwnd)
+        except (Rejected,AttributeError):
+            return False
+
     def run(self, command, cancel, *, foreground, guard_ok, bind_broker, emit):
+        if not self._native_lane.acquire(blocking=False):
+            raise Rejected("CONTROL: Local observation still finishing; no competing action.")
+        try:
+            return self._run_owned(command,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
+        finally:
+            self._native_lane.release()
+
+    def _run_owned(self, command, cancel, *, foreground, guard_ok, bind_broker, emit):
         if self._closed or self._used or not self.scope.current(command) or command.search_query is not None:
             raise Rejected("Selected app preview consumed or command stale; re-arm a fresh exact preview.")
         if command.ordinal_only or command.reference_only:

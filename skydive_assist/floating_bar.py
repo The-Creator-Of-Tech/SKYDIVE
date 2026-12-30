@@ -164,6 +164,7 @@ class _BarState:
         self._levels = deque(maxlen=14)
         self.media_phase = None
         self.control_active = False
+        self.live_scoped_frames = False
 
     def media_caption(self):
         """Separate observed audio lane from the concurrent desktop-task phase."""
@@ -173,7 +174,7 @@ class _BarState:
 
     def active(self):
         """Conservative visibility latch: don't hide a live audio lane."""
-        return self.phase in BUSY_PHASES or self.media_phase in VOICE_PHASES or self.control_active
+        return self.phase in BUSY_PHASES or self.media_phase in VOICE_PHASES or self.control_active or self.live_scoped_frames
 
     def status_update(self, text, phase):
         if phase not in PHASES:
@@ -223,14 +224,14 @@ class FloatingBar:
                  on_capture, on_live, *, on_approve=None, on_reject=None,
                  on_select=None, on_guide=None, on_use_heard=None, on_control=None,
                  on_control_press=None, on_control_release=None, on_control_abort=None,
-                 on_local_mute=None, on_hands_free_pause=None):
+                 on_local_mute=None, on_hands_free_pause=None, on_result_guide=None):
         self.root = root
         self._callbacks = {
             "submit": on_submit, "mic": on_mic, "stop": on_stop,
             "settings": on_settings, "restore": on_restore, "capture": on_capture,
             "live": on_live, "approve": on_approve, "reject": on_reject,
             "select": on_select, "guide": on_guide, "heard": on_use_heard,
-            "control": on_control, "local_mute": on_local_mute, "hands_free_pause": on_hands_free_pause,
+            "control": on_control, "local_mute": on_local_mute, "hands_free_pause": on_hands_free_pause, "result_guide": on_result_guide,
         }
         hold_callbacks = (on_control_press, on_control_release, on_control_abort)
         self._hold_callbacks = hold_callbacks if all(callable(fn) for fn in hold_callbacks) else None
@@ -243,6 +244,7 @@ class FloatingBar:
         self._state = _BarState()
         self._history = ()
         self._control_result = None
+        self._result_guide_available = False
         self._exact_proposal = None
         self._proposal_present = False
         self._guide_available = False
@@ -442,6 +444,11 @@ class FloatingBar:
         self.history_pane = tk.Frame(self.panel, bg=FIELD)
         self.review_pane = tk.Frame(self.panel, bg=SHELL)
         self.result_pane = tk.Frame(self.panel, bg=FIELD)
+        if self._callbacks["result_guide"] is not None:
+            self.result_guide_button = self._button(self.result_pane,
+                "Show selected control highlight", command=self._show_result_guide)
+            self.result_guide_button.pack(side="bottom", anchor="w", padx=4, pady=3)
+            self.result_guide_button.configure(state="disabled")
         result_scroll = tk.Scrollbar(self.result_pane)
         result_scroll.pack(side="right", fill="y")
         self.result_text = tk.Text(self.result_pane, bg=FIELD, fg=TEXT, wrap="word",
@@ -514,6 +521,7 @@ class FloatingBar:
         if action in {"stop", "control"}:
             # Stop/revoke cannot leave a local push-to-talk gesture pending.
             self._abort_hold()
+            self.set_result_guide_available(False)
         if action == "control" and not self._control_allowed("control"):
             return False
         if action == "approve":
@@ -669,6 +677,8 @@ class FloatingBar:
         if (not self._closed and self._state.control_active and self._hold_available
                 and self._hold_callbacks is not None and self._held_input is None):
             self._held_input = source
+            if hasattr(self,"_result_guide_available"):
+                self.set_result_guide_available(False)
             self._hold_button.configure(text="Release")
             try:
                 self._hold_callbacks[0]()
@@ -928,11 +938,44 @@ class FloatingBar:
         if self._closed:
             return
         self._control_result = None
+        self.set_result_guide_available(False)
         self._replace_text(self.result_text, "No current control result.")
         self.result_tab.configure(text="Result", state="disabled")
         self.expand_button.configure(text="Details ▴" if self._expanded else "Details ▾")
         if self._tab == "result":
             self._set_tab("history")
+
+    def _show_result_guide(self):
+        if (self._closed or not self._state.control_active or not self._result_guide_available
+                or self._control_result is None):
+            return False
+        # Consume one explicit local gesture; controller must revalidate marker.
+        self.set_result_guide_available(False)
+        try:
+            return self._callbacks["result_guide"]()
+        except Exception:
+            return False
+
+    def set_result_guide_available(self, value):
+        """Controller's fresh, locally verified ring-only target availability."""
+        if self._closed:
+            return
+        if type(value) is not bool:
+            raise ValueError("Result guide availability must be an exact boolean.")
+        self._result_guide_available = bool(value and self._state.control_active
+            and self._control_result is not None and self._callbacks.get("result_guide") is not None)
+        if hasattr(self, "result_guide_button"):
+            self.result_guide_button.configure(state="normal" if self._result_guide_available else "disabled")
+
+    def set_live_scoped_frames(self, active):
+        """Actual provider frame-stream state, never checkbox-derived permission."""
+        if self._closed:
+            return
+        if type(active) is not bool:
+            raise ValueError("Actual frame stream status must be an exact boolean.")
+        self._state.live_scoped_frames = active
+        self._render_state()
+        self._finish_pending_if_inactive()
 
     def set_preview(self, png):
         if self._closed:
@@ -1029,8 +1072,8 @@ class FloatingBar:
             self._resize_details(EXPANDED_HEIGHT if self._expanded else COMPACT_HEIGHT)
         # Labels remain visible regardless of whether Details is collapsed.
         self.status_label.configure(text=self._state.status)
-        self.privacy_label.configure(text=self._state.privacy,
-                                     fg=AMBER if self._state.media_phase in VOICE_PHASES or self._state.phase in VOICE_PHASES
+        self.privacy_label.configure(text=self._state.privacy + (" • Frames" if self._state.live_scoped_frames else ""),
+                                     fg=AMBER if self._state.live_scoped_frames or self._state.media_phase in VOICE_PHASES or self._state.phase in VOICE_PHASES
                                      or self._state.phase in {"connecting", "capturing",
                                                               "stopping"} else MUTED)
         busy = self._state.phase in BUSY_PHASES

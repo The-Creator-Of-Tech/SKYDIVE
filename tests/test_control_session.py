@@ -224,6 +224,37 @@ class ControlSessionTests(unittest.TestCase):
         with self.assertRaises(Rejected):s.reserve_structural(c,kind="select",role="tab-item",label="Home")
         self.assertFalse(s.reserve_structural(c,kind="scroll",role="document").is_set())
 
+    def test_teaching_is_read_only_with_no_native_or_saved_summary_authority(self):
+        c=self.command("Chrome kholo");self.launch(c)
+        c=self.command("Search lunar observation");source=self.search(c,"lunar observation")
+        for t in ("Teach me how to use this app","Show me how to use this screen","Explain this control","Mujhe ye feature sikhao"):
+            with self.subTest(t=t):
+                c=self.command(t)
+                self.assertTrue(c.teaching_only and c.read_only)
+                with self.assertRaises(Rejected):self.session.authorize(c,"launch","notepad")
+                with self.assertRaises(Rejected):self.session.authorize(c,"search","chrome",value="lunar observation",target_verified=True)
+        text="Visible feature explanation"
+        self.action(c,"summarize","chrome",ActionEvidence("summarize","chrome","native-chrome",True,text=text,sha256=digest(text),source_url=source),target_verified=True)
+        self.assertIsNone(self.session.summary_text)
+        with self.assertRaises(Rejected):self.command("Explain this control and open Notepad")
+
+    def test_live_frame_scope_requires_separate_handsfree_and_no_active_command(self):
+        with self.assertRaises(Rejected):ControlSession(authorized=True,allow_provider_frames=True,allow_live_frames=True)
+        with self.assertRaises(Rejected):ControlSession(authorized=True,allow_live_frames=True,hands_free_consent=True)
+        s=ControlSession(authorized=True,allow_provider_frames=True,allow_live_frames=True,hands_free_consent=True,clock=self.clock)
+        self.assertEqual(s.idle_frame_epoch(),0)
+        c=s.begin_command("Open Chrome",1,1,voice_current=lambda:True)
+        self.assertIsNone(s.idle_frame_epoch())
+        p=s.authorize(c,"launch","chrome");s.claim(p)
+        s.finish(p,ActionEvidence("launch","chrome","native",True,url="about:blank",blank=True))
+        self.assertEqual(s.current_target_identity("chrome"),"native")
+        self.assertIsNone(s.idle_frame_epoch())
+        s.revoke_command()
+        self.assertIsInstance(s.idle_frame_epoch(),int)
+        s.close()
+        self.assertIsNone(s.idle_frame_epoch())
+        self.assertIsNone(s.current_target_identity("chrome"))
+
     def test_explicit_search_only_query_not_action_authority(self):
         cmd=self.command("Search how to send email")
         self.launch(cmd)

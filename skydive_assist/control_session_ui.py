@@ -33,6 +33,7 @@ class ControlSessionChoices:
     allow_local_receipt_speech: bool = False
     allow_hands_free: bool = False
     hands_free_model_path: str | None = None
+    allow_live_scoped_frames: bool = False
 
     @property
     def max_tasks(self):
@@ -81,14 +82,19 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   chrome, notepad, hosts, path_exists=os.path.lexists,
                   selected_structural=False, selected_structural_label=None,
                   allow_local_receipt_speech=False, allow_hands_free=False,
-                  hands_free_model_path=None, model_check=_model_dir):
+                  hands_free_model_path=None, model_check=_model_dir,
+                  allow_live_scoped_frames=False):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
     public network eligibility, provider authorization or native scope.
     """
-    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free)):
+    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames)):
         raise Rejected("Invalid authorization choices.")
+    if allow_live_scoped_frames and not (allow_hands_free and frames and (chrome or selected_structural)):
+        raise Rejected("Live scoped frames require hands-free and explicit approved selected-app frame sharing.")
+    if allow_live_scoped_frames and _bounded_int(ttl, 1, 300) > 120:
+        raise Rejected("Live scoped frame mode has a maximum session of 120 seconds.")
     if allow_hands_free:
         if not model_check(hands_free_model_path):
             raise Rejected("Choose an existing local extracted Vosk model folder with an am subfolder for hands-free.")
@@ -123,7 +129,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  _bounded_int(actions, 1, 64),
                                  frames and (chrome or selected_structural), voice, selected, domains,
                                  selected_structural, allow_local_receipt_speech, allow_hands_free,
-                                 hands_free_model_path)
+                                 hands_free_model_path, allow_live_scoped_frames)
 
 
 def _eligible_label(label):
@@ -272,6 +278,30 @@ def review_control_session(parent, *, initial_directory=None,
 
     ttk.Button(body, text="Choose offline Vosk model…", command=choose_model).pack(anchor="w",pady=(2,4))
 
+    label("Optional live scoped frame sharing", headline=True)
+    live_frames = tk.BooleanVar(master=dialog, value=False)
+    def change_live_frames(*_):
+        eligible = hands_free.get() and frames.get() and (chrome.get() or structural.get())
+        live_choice.state(["!disabled"] if eligible else ["disabled"])
+        if not eligible:
+            live_frames.set(False)
+    def adjust_live_limit():
+        if live_frames.get():
+            try:
+                if _bounded_int(values[0].get(),1,300) > 120:
+                    values[0].set("120")
+            except Rejected:
+                pass
+            status.set("Live scoped frames: this session has a maximum of 120 seconds; Pause mic or Stop ends frame sharing.")
+    live_choice = ttk.Checkbutton(body, variable=live_frames,
+        text="Share fresh live scoped frames during this hands-free session",
+        command=adjust_live_limit)
+    live_choice.pack(anchor="w")
+    for var in (hands_free, frames, chrome, structural):
+        var.trace_add("write",change_live_frames)
+    change_live_frames()
+    label("Off by default; requires hands-free and separate approved app-frame consent, at most 120 seconds. Fresh pixels from the exact current foreground approved isolated public Chrome or reviewed known app may be delivered to Gemini Live. Visible pixels may include sensitive information; do not expose private content. No whole desktop, unrelated windows, background captures or new action authority. Pause mic, Stop, lost scope or expiry ends sharing.")
+
     label("Optional local spoken status", headline=True)
     local_speech = tk.BooleanVar(master=dialog, value=False)
     ttk.Checkbutton(body, variable=local_speech,
@@ -295,7 +325,8 @@ def review_control_session(parent, *, initial_directory=None,
                                   selected_structural_label=selected_structural_label,
                                   allow_local_receipt_speech=local_speech.get(),
                                   allow_hands_free=hands_free.get(),
-                                  hands_free_model_path=model_path.get() or None)
+                                  hands_free_model_path=model_path.get() or None,
+                                  allow_live_scoped_frames=live_frames.get())
         except Rejected as exc:
             status.set(str(exc))
             return

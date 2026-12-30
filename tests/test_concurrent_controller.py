@@ -440,3 +440,25 @@ class LiveModeTests(unittest.TestCase):
         c.bar.clear_control_result.assert_called()
         self.assertTrue(c.control_hands_free_pause(False));self.assertFalse(c.command_turn.hands_free_paused)
         self.assertEqual(c._command_press(),'break') # Hold unavailable in this explicit hands-free session
+
+    def test_opted_scoped_live_frames_connected_at_real_controller_entry(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from skydive_assist.control_session import ControlSession
+        c=self.controller('unused')
+        c.control_session=ControlSession(authorized=True,approved_apps=('chrome',),
+            allow_provider_frames=True,allow_live_frames=True,hands_free_consent=True,ttl_seconds=30)
+        c.control_choices=SimpleNamespace(ttl_seconds=30,allow_hands_free=True,
+            hands_free_model_path=r'C:\LocalModel',allow_local_receipt_speech=False)
+        c.control_runner=Mock();c.control_final_pending=None
+        with patch.dict('os.environ',{'GEMINI_API_KEY':'synthetic-not-real-key'}),patch('skydive_assist.concurrent_controller.run_live') as run:
+            self.assertTrue(c.live(control=True));c.media_worker.join(2)
+            self.assertFalse(c.media_worker.is_alive());run.assert_called_once()
+            kwargs=run.call_args.kwargs
+            self.assertIsNone(run.call_args.args[1])
+            self.assertIs(kwargs['hands_free_frames_consent'],True)
+            self.assertTrue(callable(kwargs['frame_source']))
+            self.assertTrue(callable(kwargs['screen_guard']))
+            self.assertIsNone(kwargs['task_request'])
+            self.assertIsNone(kwargs['frame_source']())
+            self.assertFalse(kwargs['screen_guard'](b'forged'))

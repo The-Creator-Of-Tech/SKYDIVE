@@ -114,7 +114,8 @@ class DesktopController:
                              on_control_release=getattr(self,"_command_release",None),
                              on_control_abort=getattr(self,"_command_abort",None),
                              on_local_mute=getattr(self,"control_local_mute",None),
-                             on_hands_free_pause=getattr(self,"control_hands_free_pause",None))
+                             on_hands_free_pause=getattr(self,"control_hands_free_pause",None),
+                             on_result_guide=getattr(self,"control_show_result_guide",None))
         self.hotkey=EmergencyHotkey(self.emergency_stop)
         hotkey_ok=self.hotkey.start()
         self.panel_requested=threading.Event()

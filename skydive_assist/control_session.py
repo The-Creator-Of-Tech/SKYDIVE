@@ -54,6 +54,7 @@ class ControlCommand:
     read_only: bool = False
     ordinal_only: bool = False
     reference_only: bool = False
+    teaching_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -221,11 +222,21 @@ def _read_only_request(text):
         r"(?:मेरी )?स्क्रीन (?:देखो|समझाओ)|स्क्रीन पर क्या दिख रहा है)",n))
 
 
+def _teaching_request(text):
+    """Exact visible-context instructional request, no action permission."""
+    n=_norm(_addressed_text(text)).strip(" .?!")
+    n=re.sub(r"^(?:(?:please|kindly|ab|now|कृपया|अब)\b[ ,:]+)+","",n)
+    return bool(re.fullmatch(r"(?:(?:teach me|show me|explain) how to use (?:this|the current) (?:app|application|screen|feature|control)|"
+        r"explain (?:this|the current) (?:feature|control)|"
+        r"(?:mujhe |mujhko )?(?:ye|yeh|is) (?:feature|app|control|screen) (?:sikhao|sikhado|sikha do|samjhao)|"
+        r"(?:मुझे )?(?:ये|यह|इस) (?:फीचर|ऐप|स्क्रीन|कंट्रोल) (?:सिखाओ|सिखा दो|समझाओ))",n))
+
+
 def _mixed_read_only(text):
     # A description request must not smuggle an additional action through the
     # ordinary imperative branch. Mixed objectives can use separate turns.
     for match in re.finditer(r"\s+(?:and(?:\s+then)?|then|aur|और|phir|फिर)\s+|[;,.!?]",text,re.I):
-        if text[match.end():].strip() and _read_only_request(text[:match.start()]):
+        if text[match.end():].strip() and (_read_only_request(text[:match.start()]) or _teaching_request(text[:match.start()])):
             return True
     return False
 
@@ -434,10 +445,14 @@ class ControlSession:
     def __init__(self, *, authorized, approved_apps=("chrome","notepad"),
                  approved_hosts=("www.google.com",), output_path=None,
                  allow_provider_frames=False, ttl_seconds=600, max_commands=8,
-                 max_actions=24, selected_structural=False, clock=time.monotonic):
+                 max_actions=24, selected_structural=False, allow_live_frames=False,
+                 hands_free_consent=False, clock=time.monotonic):
         if (authorized is not True or type(allow_provider_frames) is not bool or
                 type(selected_structural) is not bool or
+                type(allow_live_frames) is not bool or type(hands_free_consent) is not bool or
                 type(approved_apps) is not tuple or (not approved_apps and not selected_structural) or
+                (allow_live_frames and (not allow_provider_frames or not hands_free_consent or
+                                        (not selected_structural and "chrome" not in approved_apps))) or
                 (selected_structural and (approved_apps or approved_hosts or output_path is not None or not allow_provider_frames)) or
                 any(type(x) is not str or x not in APPS for x in approved_apps) or len(set(approved_apps))!=len(approved_apps) or
                 type(approved_hosts) is not tuple or len(approved_hosts)>16 or
@@ -462,6 +477,8 @@ class ControlSession:
         self._approved_apps=approved_apps
         self._approved_hosts=approved_hosts
         self._allow_provider_frames=allow_provider_frames
+        self._allow_live_frames=allow_live_frames
+        self._hands_free_consent=hands_free_consent
         self._selected_structural=selected_structural
         self._max_actions=max_actions
         self._max_commands=max_commands
@@ -501,6 +518,10 @@ class ControlSession:
     @property
     def allow_provider_frames(self): return self._allow_provider_frames
     @property
+    def allow_live_frames(self): return self._allow_live_frames
+    @property
+    def hands_free_consent(self): return self._hands_free_consent
+    @property
     def selected_structural(self): return self._selected_structural
     @property
     def max_actions(self): return self._max_actions
@@ -526,6 +547,19 @@ class ControlSession:
     def current_browser_url(self):
         with self._lock:
             return self._browser_url
+
+    def current_target_identity(self, app):
+        """Locally pinned identity key from independently verified launch."""
+        with self._lock:
+            return self._identities.get(app) if self._live() and type(app) is str else None
+
+    def idle_frame_epoch(self):
+        """No image delivery scope while any command/native permit is active."""
+        with self._lock:
+            if (not self._live() or not self.allow_live_frames or not self.hands_free_consent or
+                    not self.allow_provider_frames or self._command is not None or self._pending is not None):
+                return None
+            return self._epoch
 
     @property
     def remaining_seconds(self):
@@ -656,7 +690,8 @@ class ControlSession:
             except Exception:
                 valid=False
             interpreted=_addressed_text(transcript)
-            read_only=_read_only_request(interpreted)
+            teaching_only=_teaching_request(interpreted)
+            read_only=teaching_only or _read_only_request(interpreted)
             direct_query=_direct_search_query(interpreted)
             correction_query=_correction_query(interpreted)
             verified_correction=(correction_query is not None and self._last_search and bool(self._browser_url))
@@ -676,7 +711,7 @@ class ControlSession:
                     (not read_only and not reference_only and direct_query is None and not _positive(interpreted))):
                 raise Rejected("Command is not an exact deliberate authorized ordinary task.")
             command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,
-                self._clock(),secrets.token_hex(24),threading.Event(),direct_query,read_only,ordinal_only,reference_only)
+                self._clock(),secrets.token_hex(24),threading.Event(),direct_query,read_only,ordinal_only,reference_only,teaching_only)
             self._command=command
             self._voice_current=voice_current
             return command

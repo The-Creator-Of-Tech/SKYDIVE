@@ -205,6 +205,37 @@ class FloatingStateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bar.set_hands_free(1,False)
 
+    def test_actual_live_frames_independently_latch_visibility(self):
+        state=f._BarState(lambda:0.0)
+        self.assertFalse(state.active())
+        state.live_scoped_frames=True
+        self.assertTrue(state.active())
+        state.control_active=False
+        state.status_update("Stopped","stopped")
+        self.assertTrue(state.active())
+        state.live_scoped_frames=False
+        self.assertFalse(state.active())
+
+    def test_result_guide_consumes_one_local_gesture_and_requires_current_result(self):
+        seen=[]
+        bar=f.FloatingBar.__new__(f.FloatingBar)
+        bar._closed=False
+        bar._state=f._BarState()
+        bar._callbacks={"result_guide":lambda:seen.append("ring")}
+        bar._control_result=None
+        bar._result_guide_available=False
+        bar.set_result_guide_available(True)
+        self.assertFalse(bar._show_result_guide())
+        bar._state.control_active=True
+        bar._control_result="Verified local control"
+        bar.set_result_guide_available(True)
+        bar._show_result_guide()
+        self.assertFalse(bar._show_result_guide())
+        self.assertEqual(seen,["ring"])
+        bar._control_result=None
+        bar.set_result_guide_available(True)
+        self.assertFalse(bar._show_result_guide())
+
     def test_waveform_display_is_monotonic_scaling_of_real_samples(self):
         levels = [0, .002, .02, .1, .5, 1]
         heights = [f._meter_half_height(level) for level in levels]
@@ -392,6 +423,49 @@ class NativeFloatingTests(unittest.TestCase):
         self.root.update()
         self.assertFalse(other.hands_free_button.winfo_viewable())
         self.assertTrue(other._buttons["live"].winfo_viewable())
+
+    def test_native_live_frame_indicator_remains_until_actual_stream_stops(self):
+        self.bar.set_control_session(True)
+        self.bar.set_live_scoped_frames(True)
+        self.root.update()
+        self.assertTrue(self.bar.privacy_label.winfo_viewable())
+        self.assertIn("Frames",self.bar.privacy_label.cget("text"))
+        self.bar.set_control_session(False)
+        self.bar.hide()
+        self.root.update()
+        self.assertTrue(self.bar.visible)
+        self.assertEqual(self.events[-1],("stop",()))
+        self.bar.set_live_scoped_frames(False)
+        self.root.update()
+        self.assertFalse(self.bar.visible)
+
+    def test_native_result_guide_is_one_explicit_action_without_click_authority(self):
+        def record(name):
+            return lambda *args:self.events.append((name,args))
+        other=f.FloatingBar(self.root,record("submit"),record("mic"),record("stop"),
+                            record("settings"),record("restore"),record("capture"),record("live"),
+                            on_control=record("control"),on_result_guide=record("ring"))
+        def close():
+            if not other._closed:
+                other.set_live_scoped_frames(False)
+                other.set_control_session(False)
+                other.set_status("Stopped","stopped")
+                other.close()
+        self.addCleanup(close)
+        other.show()
+        other.set_control_session(True)
+        self.assertTrue(other.set_control_result(explanation="Current control observed",source="Selected app"))
+        other.set_result_guide_available(True)
+        other.expand()
+        other.result_tab.invoke()
+        self.root.update()
+        self.assertTrue(other.result_guide_button.winfo_viewable())
+        self.assertEqual(self.events,[])
+        other.result_guide_button.invoke()
+        other.result_guide_button.invoke()
+        self.assertEqual(self.events,[("ring",())])
+        other.clear_control_result()
+        self.assertEqual(str(other.result_guide_button.cget("state")),"disabled")
 
     def test_native_held_control_only_visible_while_grant_active(self):
         def record(name):

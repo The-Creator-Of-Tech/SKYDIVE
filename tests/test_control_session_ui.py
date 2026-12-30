@@ -88,6 +88,18 @@ class LocalChoicesTests(unittest.TestCase):
         self.assertTrue(choice.allow_hands_free)
         self.assertEqual(choice.hands_free_model_path,model)
 
+    def test_live_scoped_frame_mode_requires_separate_consent_and_120s(self):
+        opts=dict(allow_hands_free=True, hands_free_model_path=r"C:\Test\model",
+                  model_check=lambda _:True, ttl="120")
+        self.assertFalse(self.choices(**opts).allow_live_scoped_frames)
+        self.assertTrue(self.choices(**opts,allow_live_scoped_frames=True).allow_live_scoped_frames)
+        for changes in ({"ttl":"121"}, {"allow_hands_free":False}, {"frames":False},
+                        {"chrome":False,"notepad":True}):
+            with self.subTest(changes=changes), self.assertRaises(Rejected):
+                self.choices(**dict(opts,**changes),allow_live_scoped_frames=True)
+        with self.assertRaises(Rejected):
+            self.choices(**opts,allow_live_scoped_frames=1)
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",

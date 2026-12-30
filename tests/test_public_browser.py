@@ -198,6 +198,23 @@ class PublicBrowserTests(unittest.TestCase):
             h.target.search("hello", old, h.cancel, guard_ok=lambda: True)
         self.assertEqual(h.insertions, [])
 
+    def test_live_observation_never_authorizes_search_or_open(self):
+        h=PublicBrowserHarness();h.committed=browser.native._search_url("Python tutorials")
+        old=h.observation();live=replace(old,frame=replace(old.frame,revision="live-revision"))
+        with patch.object(h.target,"_capture_browser",return_value=live) as capture:
+            self.assertIs(h.target.observe_live(h.cancel),live)
+            capture.assert_called_once_with(h.cancel)
+            self.assertIsNone(h.target._pending)
+        for observed in (old,live):
+            with self.assertRaises(Rejected):h.target.search("Python tutorials",observed,h.cancel,guard_ok=lambda:True)
+            with self.assertRaises(Rejected):h.target.open_link(observed.links[0].id,observed,h.cancel,guard_ok=lambda:True)
+        h.target._pending=old;h.cancel.set()
+        with patch.object(h.target,"_capture_browser") as capture:
+            with self.assertRaises(Rejected):h.target.observe_live(h.cancel)
+            capture.assert_not_called()
+            self.assertIsNone(h.target._pending)
+        self.assertEqual(h.insertions,[])
+
 
 class PublicBrowserHarness:
     """Simulates Win32/UIA dependencies only, exercises real scoped router."""

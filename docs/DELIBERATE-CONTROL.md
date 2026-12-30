@@ -127,3 +127,37 @@ state; document tab names remain private. Actual external Paint unavailable
 on hosted environment; no real selection claim. Deictic "open that result"
 without an independent selected reference displays current safe exact titles
 for clarification; never infers rank or model-selected target authority.
+
+## Optional concurrent scoped vision and teaching (development)
+
+A separate unchecked consent enables selected-app Live frames during the
+hands-free session (maximum 120 seconds). It sends only fresh, approved
+foreground browser pages or the exact reviewed known application and its
+verified state, not the entire desktop or unrelated apps. Visible pixels may
+contain sensitive data; inspect the selected app before consenting. The
+native action lane and idle capture lane are serialized. Fresh frame tickets
+are one-use, checked again immediately before transmission, and changed
+authority, stale state or capture failure prevents delivery. Freefall's
+licensed frame-change gate suppresses identical images until a fresh heartbeat.
+The frame source runs at most once per second while native tasks are idle.
+Pause mic ends the optional frame stream, and Stop or session expiry revokes
+it; resuming microphone does not silently reauthorize frames. A floating
+privacy indicator is activated only after a successful guarded transport send.
+This is context sharing, not model action authority.
+
+For a separately authorized known-app structural scope, ask a read-only
+teaching question, for example "Teach me how to use this screen". When the
+model cites one exact visible semantic control and a fresh local readback
+matches, the Result pane can offer **Show selected control highlight**.
+The user may manually refocus the same unchanged app; one bounded local
+offer draws a ring using the existing verified native guide. It cannot click,
+type, change focus, or execute a model coordinate; a changed window/frame,
+new utterance, Stop or expired offer cancels it. This is not general visual
+grounding across all apps, and no independently verified organic browser rank
+or ungrounded deictic action is implied.
+
+Portable tests exercise scoped ticket, controller/transport routing,
+cancellation and teaching boundaries with synthetic native/provider inputs.
+Actual simultaneous Gemini/microphone/video and installed Windows visible
+guide acceptance remain unverified; do not interpret these tests as evidence
+of live provider access or complete product parity.
