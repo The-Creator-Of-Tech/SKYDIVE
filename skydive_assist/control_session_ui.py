@@ -138,6 +138,22 @@ def _eligible_label(label):
             and all(ch.isprintable() for ch in label))
 
 
+def _default_wake_model_candidate(resolver=None, check=_model_dir):
+    """Return only the bundled fixed-path candidate; never search or download.
+
+    Actual resource integrity and model loading are checked by the local wake
+    engine before microphone activation. UI selection is not authorization.
+    """
+    try:
+        if resolver is None:
+            from .installed_wake_model import bundled_model_dir
+            resolver = bundled_model_dir
+        candidate = resolver()
+        return candidate if type(candidate) is str and check(candidate) else None
+    except (ImportError, OSError, ValueError, RuntimeError):
+        return None
+
+
 def review_control_session(parent, *, initial_directory=None,
                            selected_structural_label=None):
     """Return exact choices ONLY on a deliberate local Arm click, else None.
@@ -147,28 +163,67 @@ def review_control_session(parent, *, initial_directory=None,
     before this function returns.
     """
     dialog = tk.Toplevel(parent)
+    dialog.withdraw()  # Construct every consent control before showing.
     dialog.title("Authorize one bounded computer-control session")
-    dialog.geometry("730x700")
-    dialog.minsize(600, 460)
+    # Fit small hosted and real displays; reserve chrome/taskbar space.
+    width = max(320,min(730,parent.winfo_screenwidth()-64))
+    height = max(280,min(700,parent.winfo_screenheight()-96))
+    dialog.geometry(f"{width}x{height}")
+    dialog.minsize(min(600,width),min(460,height))
     dialog.transient(parent)
     shell = ttk.Frame(dialog, padding=10)
     shell.pack(fill="both", expand=True)
+    shell.columnconfigure(0,weight=1)
+    shell.rowconfigure(0,weight=1)
+    # Fixed footer rows cannot be displaced by a tall scrollable body.
     buttons = ttk.Frame(shell)
-    buttons.pack(side="bottom", fill="x", pady=(5, 0))
+    buttons.grid(row=2,column=0,sticky="ew",pady=(5,0))
     status = tk.StringVar(master=dialog, value="No control session, microphone or screen sharing has started.")
-    ttk.Label(shell, textvariable=status, wraplength=580, foreground="#854000").pack(side="bottom", fill="x", pady=4)
-    canvas = tk.Canvas(shell, highlightthickness=0)
-    scroll = ttk.Scrollbar(shell, orient="vertical", command=canvas.yview)
+    ttk.Label(shell, textvariable=status, wraplength=max(240,width-68), foreground="#854000").grid(row=1,column=0,sticky="ew",pady=4)
+    viewport = ttk.Frame(shell)
+    viewport.grid(row=0,column=0,sticky="nsew")
+    viewport.columnconfigure(0,weight=1)
+    viewport.rowconfigure(0,weight=1)
+    canvas = tk.Canvas(viewport, highlightthickness=0, width=1, height=1)
+    scroll = ttk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
     canvas.configure(yscrollcommand=scroll.set)
-    scroll.pack(side="right", fill="y")
-    canvas.pack(side="left", fill="both", expand=True)
+    scroll.grid(row=0,column=1,sticky="ns")
+    canvas.grid(row=0,column=0,sticky="nsew")
     body = ttk.Frame(canvas, padding=8)
     window_id = canvas.create_window((0, 0), window=body, anchor="nw")
     body.bind("<Configure>", lambda _ev: canvas.configure(scrollregion=canvas.bbox("all")))
     canvas.bind("<Configure>", lambda ev: canvas.itemconfigure(window_id, width=ev.width))
 
+    def wheel(event):
+        if event.delta:
+            canvas.yview_scroll(-1 if event.delta > 0 else 1,"units")
+        return "break"
+
+    def reveal_focus(event):
+        # Tab traversal should not focus a control hidden below the viewport.
+        widget = event.widget
+        try:
+            top=widget.winfo_rooty()-body.winfo_rooty()
+            visible_top=canvas.canvasy(0)
+            visible_bottom=visible_top+canvas.winfo_height()
+            extent=max(1,body.winfo_height())
+            if top < visible_top:
+                canvas.yview_moveto(max(0,top-4)/extent)
+            elif top+widget.winfo_height() > visible_bottom:
+                canvas.yview_moveto(max(0,top+widget.winfo_height()-canvas.winfo_height()+4)/extent)
+        except tk.TclError:
+            pass
+
+    def bind_body_tree(widget):
+        widget.bind("<MouseWheel>",wheel,add="+")
+        widget.bind("<FocusIn>",reveal_focus,add="+")
+        for child in widget.winfo_children():
+            bind_body_tree(child)
+
+    canvas.bind("<MouseWheel>",wheel,add="+")
+
     def label(message, *, headline=False):
-        value = ttk.Label(body, text=message, wraplength=560, justify="left",
+        value = ttk.Label(body, text=message, wraplength=max(220,width-86), justify="left",
                           font=("Segoe UI", 14, "bold") if headline else ("Segoe UI", 10))
         value.pack(anchor="w", fill="x", pady=(7 if headline else 2, 5))
         return value
@@ -258,8 +313,15 @@ def review_control_session(parent, *, initial_directory=None,
     ttk.Checkbutton(body, variable=hands_free,
         text="Allow hands-free microphone commands during this exact session").pack(anchor="w")
     label("Off by default. After explicit start, this bounded mode locally processes microphone audio using voice activity detection and an installed extracted Vosk model. Begin every deliberate command with Aero or Cloudy. Only locally wake-matched candidate clips go to Gemini Live and a separate Gemini speech-to-text request; the provider transcript must also match the wake prefix before command processing. Unaddressed candidates are not uploaded. False activation is possible, nearby voices may be captured, and the prefix is not speaker authentication. Use in a private setting. The offline model is selected locally; no automatic download or model path upload. Playback and a quiet period block wake capture; this is not a guarantee of echo cancellation. Pause mic or Stop at any time; no background permission beyond this session.")
-    model_path = tk.StringVar(master=dialog, value="")
+    bundled_candidate = _default_wake_model_candidate()
+    model_path = tk.StringVar(master=dialog, value=bundled_candidate or "")
+    model_caption = tk.StringVar(master=dialog, value=(
+        "Bundled offline English model preselected after package validation. Integrity is checked again before activation. Hands-free remains off."
+        if bundled_candidate else
+        "No bundled model candidate available. Choose an extracted local Vosk model to use hands-free; Hold-to-talk stays available."))
+    ttk.Label(body, textvariable=model_caption, wraplength=560, justify="left").pack(anchor="w",fill="x")
     ttk.Label(body, textvariable=model_path, wraplength=560).pack(anchor="w", fill="x")
+    label("The bundled wake model is English-only. It recognizes the address prefix; accuracy for Hindi/Hinglish speech and mixed-language commands is not guaranteed. No automatic model download.")
 
     def choose_model():
         try:
@@ -269,9 +331,11 @@ def review_control_session(parent, *, initial_directory=None,
                 value = value.replace("/", "\\") if os.name == "nt" else value
                 if not _model_dir(value):
                     model_path.set("")
+                    model_caption.set("No eligible local model selected.")
                     status.set("Choose a local existing extracted Vosk model directory containing am.")
                 else:
                     model_path.set(value)
+                    model_caption.set("Locally chosen model override; loading and eligibility verified before activation.")
                     status.set("Local model folder selected; hands-free remains off until explicitly armed and started.")
         except (OSError, tk.TclError):
             status.set("Could not inspect the local model folder.")
@@ -334,11 +398,22 @@ def review_control_session(parent, *, initial_directory=None,
 
     ttk.Button(buttons, text="Arm this exact session", command=arm).pack(side="left")
     ttk.Button(buttons, text="Cancel", command=lambda: finish(None)).pack(side="right")
+    bind_body_tree(body)
     dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
     dialog.bind("<Escape>", lambda _ev: finish(None))
     try:
+        # Explicitly map the fully built dialog and flush geometry before
+        # taking the grab. No user interaction with a partially built form.
+        dialog.update_idletasks()
+        dialog.deiconify()
+        dialog.update_idletasks()
         dialog.grab_set()
         parent.wait_window(dialog)
     except tk.TclError:
+        try:
+            if dialog.winfo_exists():
+                dialog.destroy()
+        except tk.TclError:
+            pass
         return None
     return selected[0]

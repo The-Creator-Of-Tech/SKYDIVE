@@ -1,11 +1,12 @@
 """Portable validation and actual Windows Tk consent dialog tests."""
 from pathlib import PureWindowsPath
 import sys
+import time
 import tkinter as tk
 from tkinter import ttk
 import unittest
 
-from skydive_assist.control_session_ui import build_choices, review_control_session, ControlSessionChoices
+from skydive_assist.control_session_ui import build_choices, review_control_session, ControlSessionChoices, _default_wake_model_candidate
 from skydive_assist.session import Rejected
 
 
@@ -100,6 +101,22 @@ class LocalChoicesTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             self.choices(**opts,allow_live_scoped_frames=1)
 
+    def test_bundled_candidate_is_only_prefill_not_consent(self):
+        candidate=r"C:\Program Files\Aero\models\vosk-model-small-en-us-0.15"
+        self.assertEqual(_default_wake_model_candidate(lambda:candidate,
+            check=lambda path:path==candidate),candidate)
+        self.assertIsNone(_default_wake_model_candidate(lambda:None,
+            check=lambda _:self.fail("No candidate should touch local path")))
+        self.assertIsNone(_default_wake_model_candidate(lambda:candidate,
+            check=lambda _:False))
+        def offline():
+            raise OSError("No model resource")
+        self.assertIsNone(_default_wake_model_candidate(offline))
+        choice=self.choices(hands_free_model_path=candidate,
+            model_check=lambda _:self.fail("No opt-in, no model loading"))
+        self.assertFalse(choice.allow_hands_free)
+        self.assertIsNone(choice.hands_free_model_path)
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",
@@ -145,10 +162,18 @@ class ActualConsentModalTests(unittest.TestCase):
 
     def _modal_interaction(self, interaction):
         errors=[]
+        deadline=time.monotonic()+3.0
         def callback():
             dialogs=[w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel)]
+            # Wait for the real OS/Tk map event, not a fixed arbitrary delay.
+            # Unmapped UI must still fail within a finite test deadline.
+            if (len(dialogs)==1 and not dialogs[0].winfo_viewable()
+                    and time.monotonic()<deadline):
+                self.root.after(25,callback)
+                return
             try:
                 self.assertEqual(len(dialogs),1)
+                self.assertTrue(dialogs[0].winfo_viewable(),"Consent modal never mapped")
                 interaction(dialogs[0],list(self._children(dialogs[0])))
             except BaseException as exc:
                 errors.append(exc)
@@ -174,6 +199,13 @@ class ActualConsentModalTests(unittest.TestCase):
             cancel=next(w for w in children if isinstance(w,ttk.Button) and w.cget("text")=="Cancel")
             self.assertTrue(arm.winfo_viewable())
             self.assertTrue(cancel.winfo_viewable())
+            # Viewable alone does not prove the footer is inside the client.
+            for btn in (arm,cancel):
+                self.assertGreater(btn.winfo_width(),1)
+                self.assertGreater(btn.winfo_height(),1)
+                self.assertGreaterEqual(btn.winfo_rooty(),dialog.winfo_rooty())
+                self.assertLessEqual(btn.winfo_rooty()+btn.winfo_height(),
+                                     dialog.winfo_rooty()+dialog.winfo_height())
             arm.invoke()
             self.assertTrue(dialog.winfo_exists())
             cancel.invoke()

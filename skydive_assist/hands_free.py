@@ -31,6 +31,8 @@ def load_wake_model(directory):
             or "\0" in directory):
         raise Rejected("Hands-free requires an explicitly selected offline local Vosk model.")
     path=Path(directory)
+    from .installed_wake_model import verify_selected_bundled_path
+    verify_selected_bundled_path(directory)
     if not path.is_absolute() or not path.is_dir() or not (path/"am").is_dir():
         raise Rejected("Select an extracted offline local Vosk model directory.")
     try:

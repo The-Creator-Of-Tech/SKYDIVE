@@ -105,6 +105,29 @@ try {
         Assert-True ((Get-FileHash -LiteralPath $workspaceImage -Algorithm SHA256).Hash.ToLowerInvariant() -eq $report.workspace_output_image_sha256) 'Workspace output evidence hash mismatch.'
         $checks.Add('actual app-only reviewed local workspace output screenshot hash verified')
     }
+    # Run a separate installed frozen acoustic wake verification. The fixed
+    # model is resolved from this actual package; no source/env model path.
+    $installedWakeModel=Join-Path $installRoot 'models\vosk-model-small-en-us-0.15'
+    $installedWakeManifest=Join-Path $installRoot 'models\vosk-model-small-en-us-0.15.sha256.json'
+    Assert-True (Test-Path -LiteralPath $installedWakeModel -PathType Container) 'Expected exact installed offline wake model directory missing.'
+    Assert-True (Test-Path -LiteralPath $installedWakeManifest -PathType Leaf) 'Expected exact installed offline wake model manifest missing.'
+    $wakeSelftest=Join-Path $testRoot ('AeroWorkbench-selftest-'+[guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $wakeSelftest | Out-Null
+    $wakeProcess=Start-Process -FilePath $app -ArgumentList @('--self-test-wake',('"{0}"' -f $wakeSelftest)) -WorkingDirectory $testRoot -PassThru
+    try {
+        Wait-OwnProcess $wakeProcess 90000 'Installed offline wake acoustic self-test'
+    } finally {
+        $wakeReportPath=Join-Path $wakeSelftest 'report.json'
+        if (Test-Path -LiteralPath $wakeReportPath -PathType Leaf) {
+            Copy-Item -LiteralPath $wakeReportPath -Destination (Join-Path $evidence 'wake-acoustic-report.json')
+        }
+    }
+    Assert-True (Test-Path -LiteralPath $wakeReportPath -PathType Leaf) 'Installed wake acoustic self-test omitted report.'
+    $wakeReport=Get-Content -LiteralPath $wakeReportPath -Raw | ConvertFrom-Json
+    Assert-True ($wakeReport.result -eq 'passed' -and $wakeReport.frozen -eq $true -and $wakeReport.mode -eq 'installed offline wake acoustic acceptance') 'Installed exact bundled Vosk acoustic self-test failed.'
+    Assert-True ($wakeReport.model -eq 'vosk-model-small-en-us-0.15' -and $wakeReport.installed_manifest_verified -eq $true -and $wakeReport.expected_build_archive_sha256 -eq '30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498') 'Installed model identity or file integrity did not verify.'
+    Assert-True ($wakeReport.checks.Count -eq 2 -and $wakeReport.microphone_recording_tested -eq $false -and $wakeReport.real_provider_tested -eq $false -and $wakeReport.speaker_playback_tested -eq $false -and $wakeReport.actual_native_external_apps_tested -eq $false) 'Unexpected installed acoustic self-test evidence scope.'
+    $checks.Add('installed exact model manifest and actual SAPI memory to native Vosk addressed/unaddressed checks verified; not microphone/provider playback')
     $doc=Join-Path $testRoot 'unrelated-outside-file.txt'
     [IO.File]::WriteAllText($doc,'preserve outside user file')
     $docHash=(Get-FileHash -LiteralPath $doc -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -117,6 +140,9 @@ try {
     $uninstaller=$null
     Start-Sleep -Seconds 2
     Assert-True (-not (Test-Path -LiteralPath $app)) 'GUI executable remains after uninstall.'
+    Assert-True (-not (Test-Path -LiteralPath $installedWakeModel)) 'Exact bundled offline wake model remains after uninstall.'
+    Assert-True (-not (Test-Path -LiteralPath $installedWakeManifest)) 'Exact bundled offline wake model manifest remains after uninstall.'
+    $checks.Add('actual uninstall removed exact bundled wake model and manifest')
     Assert-True (-not (Test-Path -LiteralPath $child)) 'Native child remains after uninstall.'
     Assert-True (-not (Test-Path -LiteralPath $shortcut)) 'Start menu shortcut remains after uninstall.'
     Assert-True (-not (Test-Path -LiteralPath $controlsShortcut)) 'Controls shortcut remains after uninstall.'
@@ -129,7 +155,7 @@ try {
     $checks.Add('actual scoped uninstall removed binaries, shortcut and registration')
     $checks.Add('unrelated in-folder and outside files preserved')
     $checks.Add('user and machine PATH unchanged')
-    @{result='passed'; installer_sha256=(Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant();checks=$checks; selftest=$report} |
+    @{result='passed'; installer_sha256=(Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant();checks=$checks; selftest=$report; wake_acoustic_selftest=$wakeReport} |
         ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'installer-validation.json') -Encoding UTF8
     Write-Output 'ACTUAL INSTALL / REAL FLOATING CONTROLLER / HOTKEY / EXIT / UNINSTALL PASS'
 } finally {

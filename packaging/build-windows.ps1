@@ -38,6 +38,15 @@ $appDir=Join-Path $mainDist 'AeroWorkbench'
 if (-not (Test-Path -LiteralPath (Join-Path $appDir 'AeroWorkbench.exe') -PathType Leaf)) {
     throw 'Expected desktop GUI executable missing.'
 }
+# Optional offline hands-free model, bundled as installer-owned static data.
+# No runtime download, no microphone consent or provider configuration here.
+$wakeArchive=Join-Path $root 'vosk-model-small-en-us-0.15.zip'
+Invoke-WebRequest -Uri 'https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip' -OutFile $wakeArchive -TimeoutSec 120
+if ((Get-FileHash -LiteralPath $wakeArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498') {
+    throw 'Pinned official offline wake model checksum mismatch.'
+}
+& $py packaging/bundle_wake_model.py $wakeArchive $appDir
+if ($LASTEXITCODE -ne 0) { throw 'Official offline wake model extraction failed.' }
 # No practice workspace executable is bundled in this real desktop candidate.
 $docs=Join-Path $appDir 'docs'
 New-Item -ItemType Directory -Path $docs | Out-Null
@@ -55,6 +64,13 @@ Copy-Item -LiteralPath (Join-Path $repo 'THIRD_PARTY_NOTICES.md') -Destination (
 $sourceNotice=Join-Path $docs 'third-party-notices\freefall-source'
 New-Item -ItemType Directory -Path $sourceNotice | Out-Null
 Copy-Item -LiteralPath $upstreamNotice -Destination (Join-Path $sourceNotice 'LICENSE')
+$wakeNotice=Join-Path $docs 'third-party-notices\vosk-offline-model'
+New-Item -ItemType Directory -Path $wakeNotice | Out-Null
+# Include a full Apache-2.0 license text independently of whether the upstream
+# ZIP includes its own LICENSE/NOTICE. Original archive files remain intact.
+& $py -c "from pathlib import Path; import hashlib; assert hashlib.sha256(Path('third_party/VOSK-MODEL-LICENSE.txt').read_bytes().replace(b'\r\n',b'\n')).hexdigest()=='cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'"
+if ($LASTEXITCODE -ne 0) { throw 'Reviewed full Apache-2.0 license text mismatch.' }
+Copy-Item -LiteralPath (Join-Path $repo 'third_party\VOSK-MODEL-LICENSE.txt') -Destination (Join-Path $wakeNotice 'LICENSE.txt')
 
 & $py -m pip freeze | Set-Content -LiteralPath (Join-Path $docs 'build-dependencies.txt') -Encoding UTF8
 $installer=Join-Path $out 'Aero-Workbench-Windows-Setup.exe'

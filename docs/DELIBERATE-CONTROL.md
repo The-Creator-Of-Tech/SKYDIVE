@@ -161,3 +161,22 @@ cancellation and teaching boundaries with synthetic native/provider inputs.
 Actual simultaneous Gemini/microphone/video and installed Windows visible
 guide acceptance remain unverified; do not interpret these tests as evidence
 of live provider access or complete product parity.
+
+## Packaged offline wake model
+
+Windows candidate packaging now downloads the exact official
+`vosk-model-small-en-us-0.15` archive at build time only, verifies its pinned
+SHA-256, extracts the complete original regular-file tree without alteration,
+preserves notices, and includes the Apache-2.0 license. The installed immutable
+versioned model location is prefilled only after local manifest/file validation;
+there is no runtime download. Hands-free stays explicitly opt-in, and the
+user can still select a separately obtained local model. The bundled model is
+US English; Hindi/Hinglish accent and actual microphone recognition rates are
+not established. Local awake-word confidence is not speaker authentication.
+
+Installer verification now requires the installed **actual frozen executable**
+to resolve and load the installed bundle, synthesize fixed addressed and
+unaddressed English speech into local SAPI memory PCM, pass production VAD and
+Vosk recognition, and deny unaddressed input. No provider, actual microphone,
+speaker output or desktop input is used by that test; it cannot establish
+full voice-to-desktop acceptance.
