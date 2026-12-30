@@ -34,11 +34,25 @@ class BundleWakeModelTests(unittest.TestCase):
 
     def test_traversal_windows_alias_and_case_collision_rejected(self):
         for name in ("../escape","/absolute","C:/absolute",bundle.MODEL+"/../escape",bundle.MODEL+"/a:stream",
-                     bundle.MODEL+"/a\\evil",bundle.MODEL+"/file.",bundle.MODEL+"/file ",bundle.MODEL+"/AUX.txt",
+                     bundle.MODEL+"/file.",bundle.MODEL+"/file ",bundle.MODEL+"/AUX.txt",
                      bundle.MODEL+"/AM/final2.mdl",bundle.MODEL+"/readme",bundle.MODEL+"/README/subfile",
                      bundle.MODEL+"/CON .txt",bundle.MODEL+"/NUL .txt",bundle.MODEL+"/AUX .abc",
                      bundle.MODEL+"/COM1 .bin",bundle.MODEL+"/LPT2 .txt"):
             with self.subTest(name=name),self.assertRaises(ValueError):self.entries(archive(((name,b"bad"),)))
+
+    def test_raw_backslash_zip_member_rejected_on_all_platforms(self):
+        # ZipInfo/writestr may normalize '\\' when constructing a fixture on
+        # Windows. Replace the same-length filename in both raw ZIP headers,
+        # so the regression tests the actual malformed archive, not its writer.
+        safe=(bundle.MODEL+"/a/evil").encode("ascii")
+        malformed=(bundle.MODEL+"/a\\evil").encode("ascii")
+        data=archive(((safe.decode("ascii"),b"bad"),))
+        self.assertEqual(data.count(safe),2)
+        data=data.replace(safe,malformed)
+        self.assertEqual(data.count(malformed),2)
+        with zipfile.ZipFile(BytesIO(data)) as parsed:
+            self.assertIn(malformed.decode("ascii"),[member.orig_filename for member in parsed.infolist()])
+            with self.assertRaises(ValueError):bundle._entries(parsed)
 
     def test_links_reparse_and_missing_required_components_rejected(self):
         for attributes in ((stat.S_IFLNK|0o777)<<16,0x400,(stat.S_IFIFO|0o600)<<16):
