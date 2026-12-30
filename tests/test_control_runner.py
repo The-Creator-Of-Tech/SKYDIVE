@@ -217,6 +217,11 @@ class NamedOutputFixtureTests(unittest.TestCase):
 
     def run_case(self,folder,*,corrupt=False,existing=False,fixed=False):
         from skydive_assist.document_workflow import _parent_snapshot
+        # This fixture creates and owns its temporary directory. On Windows
+        # tempfile may supply a short-name alias; select the actual canonical
+        # directory just as the production explicit local chooser must. Keep
+        # the independent parent identity and no-alias validation unchanged.
+        folder=folder.resolve(strict=True)
         browser=FakeBrowser();editor=self.Editor();contexts=[];focused=[None];switches=[]
         def current(target):
             if focused[0]!=target.identity.hwnd:raise Rejected("Fixture exact window not foreground.")
