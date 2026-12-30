@@ -354,6 +354,7 @@ class ConcurrentDesktopController(DesktopController):
         choices=review_control_session(self._dialog_parent(),selected_structural_label=label)
         if choices is None or not self._review_valid(generation):
             return False
+        direct_output=None
         try:
             folder=getattr(choices,"output_folder",None)
             if choices.output_path is not None and folder is not None:
@@ -373,13 +374,18 @@ class ConcurrentDesktopController(DesktopController):
                 output_parents=_parent_snapshot(selected) if selected else None
             if choices.allow_provider_speech is not True:
                 raise Rejected("CONTROL: Deliberate speech consent required.")
+            if getattr(choices,"direct_file_save",False):
+                from .direct_summary_output import DirectSummaryOutput
+                direct_output=DirectSummaryOutput(folder,confirmed=True)
             scope=ControlSession(authorized=True,approved_apps=choices.applications,
                 approved_hosts=choices.domains,output_path=choices.output_path,output_folder=folder,
                 allow_provider_frames=choices.allow_provider_frames,ttl_seconds=choices.ttl_seconds,
                 max_commands=choices.max_commands,max_actions=choices.max_actions,
                 selected_structural=choices.selected_structural,
                 allow_live_frames=getattr(choices,"allow_live_scoped_frames",False),hands_free_consent=getattr(choices,"allow_hands_free",False),
-                allow_reply_slot=getattr(choices,"allow_followup_reply",False))
+                allow_reply_slot=getattr(choices,"allow_followup_reply",False),
+                direct_file_save=getattr(choices,"direct_file_save",False),
+                workspace_identity=direct_output.identity_key if direct_output is not None else None)
             if choices.selected_structural:
                 if not eligible():
                     scope.close()
@@ -395,7 +401,9 @@ class ConcurrentDesktopController(DesktopController):
                 self.control_runner=runner
             else:
                 self.control_runner=ControlRunner(scope,output_path=choices.output_path,
-                    output_parents=output_parents,switch_foreground=self._switch_foreground)
+                    output_parents=output_parents,switch_foreground=self._switch_foreground,direct_output=direct_output)
+                direct_output=None  # exact resource ownership transferred to the runner
+
             self._close_scoped_frames()
             self._drop_control_reply()
             self.control_guide_offer=None
@@ -410,6 +418,8 @@ class ConcurrentDesktopController(DesktopController):
             self._compose()
             return True
         except Rejected as exc:
+            if direct_output is not None:
+                direct_output.close()
             self._close_control()
             self._display("error",str(exc))
             return False
@@ -456,7 +466,7 @@ class ConcurrentDesktopController(DesktopController):
                 or type(result.verified_actions) is not tuple
                 or any(type(x) is not str for x in result.verified_actions)):
             return False
-        if result.saved is True and "save" in result.verified_actions:
+        if result.saved is True and ("save" in result.verified_actions or "direct_save" in result.verified_actions):
             status=ReceiptSpeechStatus.SAVED_VERIFIED
         elif result.source is not None and result.choices:
             if presented is not True:

@@ -170,6 +170,22 @@ class LocalChoicesTests(unittest.TestCase):
             lookup.return_value.st_file_attributes=0x400
             self.assertFalse(_ordinary_output_folder(r"C:\Users\Test\Output"))
 
+    def test_direct_file_scope_explicit_default_off_chrome_only_and_folder(self):
+        folder=r"C:\Users\Test\Output"
+        self.assertFalse(self.choices().direct_file_save)
+        direct=dict(notepad=False,output_path=None,output_folder=folder,
+                    folder_check=lambda path:path==folder,direct_file_save=True)
+        value=self.choices(**direct)
+        self.assertTrue(value.direct_file_save)
+        self.assertEqual(value.applications,("chrome",))
+        self.assertEqual(value.output_folder,folder)
+        self.assertIsNone(value.output_path)
+        for change in ({"notepad":True},{"chrome":False},{"frames":False},
+                       {"output_folder":None},{"output_path":r"C:\out.txt"},
+                       {"folder_check":lambda _:False},{"direct_file_save":"yes"}):
+            with self.subTest(change=change),self.assertRaises(Rejected):
+                self.choices(**dict(direct,**change))
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",
@@ -251,6 +267,33 @@ class ActualConsentModalTests(unittest.TestCase):
             self.assertTrue(btn.winfo_viewable())
             btn.invoke()
         self._modal_interaction(cancel)
+
+    def test_actual_direct_mode_requires_frame_consent_and_excludes_editor(self):
+        def interact(dialog,children):
+            find=lambda kind,caption:next(w for w in children if isinstance(w,kind)
+                                          and w.cget("text").startswith(caption))
+            direct=find(ttk.Checkbutton,"Optional direct summary file")
+            editor=find(ttk.Checkbutton,"Fresh blank Notepad")
+            frames=find(ttk.Checkbutton,"Allow fresh frames")
+            folder=find(ttk.Button,"Choose existing dedicated folder")
+            exact=find(ttk.Button,"Choose exact new .txt")
+            cancel=find(ttk.Button,"Cancel")
+            self.assertIn("disabled",direct.state())
+            self.assertIn("selected",editor.state())
+            frames.invoke()
+            self.assertNotIn("disabled",direct.state())
+            direct.invoke()
+            self.assertIn("selected",direct.state())
+            self.assertIn("disabled",editor.state())
+            self.assertNotIn("selected",editor.state())
+            self.assertIn("disabled",exact.state())
+            self.assertNotIn("disabled",folder.state())
+            frames.invoke()
+            self.assertIn("disabled",direct.state())
+            self.assertNotIn("selected",direct.state())
+            self.assertIn("disabled",folder.state())
+            cancel.invoke()
+        self._modal_interaction(interact)
 
     def test_arm_button_visible_but_unchecked_consent_does_not_return(self):
         def interact(dialog, children):

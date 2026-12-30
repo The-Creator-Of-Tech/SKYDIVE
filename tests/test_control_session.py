@@ -1,7 +1,8 @@
 import hashlib
 import unittest
 from skydive_assist.control_session import (ControlSession, ActionEvidence, VisibleLink, BackEvidence,
-                                            OrganicResult,OrganicRankEvidence)
+                                            OrganicResult,OrganicRankEvidence,DirectSaveEvidence)
+from skydive_assist.workspace_output import WorkspaceEvidence
 from skydive_assist.session import Rejected
 
 
@@ -483,6 +484,73 @@ class ControlSessionTests(unittest.TestCase):
         for opts in ({"output_folder":"C:\\"},{"output_folder":r"C:\Users\Owner\Desktop","output_path":r"C:\Users\Owner\Desktop\one.txt"},
                      {"output_folder":r"C:\Users\Owner\Desktop","approved_apps":("chrome",)}):
             with self.subTest(opts=opts),self.assertRaises(Rejected):ControlSession(authorized=True,**opts)
+
+    def _direct_file_ready(self,*,text=None):
+        folder=r"C:\Users\Owner\Desktop"
+        self.session=ControlSession(authorized=True,approved_apps=("chrome",),allow_provider_frames=True,
+                                    output_folder=folder,direct_file_save=True,workspace_identity="local-root-key",
+                                    hands_free_consent=True,allow_reply_slot=True,max_commands=20,clock=self.clock)
+        if text is None:text=self._summary_ready()
+        else:
+            self.rev=0
+            c=self.command("Open Chrome");self.launch(c)
+            c=self.command("Search lunar observation");source=self.search(c,"lunar observation")
+            c=self.command("Summarize this page")
+            self.action(c,"summarize","chrome",ActionEvidence("summarize","chrome","native-chrome",True,
+                        text=text,sha256=digest(text.replace("\r\n","\n")),source_url=source),target_verified=True)
+        return folder,text
+
+    def test_direct_file_requires_separate_exact_chrome_only_folder_and_pinned_root(self):
+        for updates in ({"workspace_identity":None},{"approved_apps":("chrome","notepad")},{"allow_provider_frames":False},
+                        {"output_folder":None},{"output_path":r"C:\Users\Owner\Desktop\fixed.txt"}):
+            options=dict(authorized=True,approved_apps=("chrome",),allow_provider_frames=True,
+                         output_folder=r"C:\Users\Owner\Desktop",direct_file_save=True,workspace_identity="root")
+            options.update(updates)
+            with self.subTest(updates=updates),self.assertRaises(Rejected):ControlSession(**options)
+        with self.assertRaises(Rejected):ControlSession(authorized=True,workspace_identity="unexpected")
+        self._summary_ready()
+        with self.assertRaises(Rejected):self.command("Save summary directly as learning notes.txt")
+
+    def test_direct_file_exact_literal_summary_path_native_receipt_and_no_fallback(self):
+        folder,text=self._direct_file_ready(text="Line one\r\nLine two")
+        for rejected in ("Save summary", "Save summary as report.txt", "Save directly as report.txt",
+                         "Save summary directly as ../report.txt", "Save summary directly as report.docx",
+                         "Save summary directly as report.txt then open Chrome"):
+            with self.subTest(rejected=rejected),self.assertRaises(Rejected):self.command(rejected)
+        c=self.command("Save summary directly as learning notes.txt")
+        self.assertTrue(c.direct_file_save and c.summary_save and c.save_only)
+        path=folder+r"\learning notes.txt"
+        self.assertEqual(self.session.save_command_path(c),path)
+        self.assertEqual(self.session.workspace_identity,"local-root-key")
+        for kind,app in (("launch","notepad"),("search","chrome"),("draft","notepad"),("save","notepad")):
+            with self.subTest(kind=kind),self.assertRaises(Rejected):self.session.authorize(c,kind,app,target_verified=True)
+        for value,url,key in (("wrong",path,"local-root-key"),(text,folder+r"\other.txt","local-root-key"),(text,path,"wrong-root")):
+            with self.subTest(value=value,url=url,key=key),self.assertRaises(Rejected):self.session.authorize(c,"direct_save","workspace",value=value,url=url,target_verified=True,workspace_identity=key)
+        p=self.session.authorize(c,"direct_save","workspace",value=text,url=path,target_verified=True,workspace_identity="local-root-key")
+        self.session.claim(p)
+        raw=text.encode("utf-8")
+        receipt=self.session.finish(p,DirectSaveEvidence("local-root-key",WorkspaceEvidence(("learning notes.txt",),"text",len(raw),hashlib.sha256(raw).hexdigest())))
+        self.assertEqual((receipt.kind,receipt.app),("direct_save","workspace"))
+        self.assertIsNone(self.session.end_addressed_turn(c,offer_reply=True))
+        with self.assertRaises(Rejected):self.command("Save summary directly as another.txt")
+
+    def test_direct_file_invalid_or_stale_native_receipt_burns_no_repeat(self):
+        for variant in ("wrong-root","wrong-bytes","ordinary-evidence","stale"):
+            with self.subTest(variant=variant):
+                folder,text=self._direct_file_ready()
+                c=self.command("Save summary directly as report.txt")
+                path=folder+r"\report.txt"
+                p=self.session.authorize(c,"direct_save","workspace",value=text,url=path,target_verified=True,workspace_identity="local-root-key")
+                self.session.claim(p)
+                raw=text.encode("utf-8");native=WorkspaceEvidence(("report.txt",),"text",len(raw),hashlib.sha256(raw).hexdigest())
+                evidence=DirectSaveEvidence("local-root-key",native)
+                if variant=="wrong-root":evidence=DirectSaveEvidence("wrong-root",native)
+                elif variant=="wrong-bytes":evidence=DirectSaveEvidence("local-root-key",WorkspaceEvidence(("report.txt",),"text",len(raw)+1,native.sha256))
+                elif variant=="ordinary-evidence":evidence=ActionEvidence("direct_save","workspace","local-root-key",True,path=path,sha256=native.sha256)
+                else:self.session.revoke_command()
+                with self.assertRaises(Rejected):self.session.finish(p,evidence)
+                self.assertNotIn("direct_save",[r.kind for r in self.session.receipts])
+                with self.assertRaises(Rejected):self.command("Save summary directly as report.txt")
 
     def test_direct_app_scope_one_launch_or_exact_switch_never_other_operation(self):
         with self.assertRaises(Rejected):self.command("Switch to Chrome")

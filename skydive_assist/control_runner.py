@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .control_planner import ControlProposal, plan_control_step
-from .control_session import ControlSession, ActionEvidence, VisibleLink, _text_digest
+from .control_session import ControlSession, ActionEvidence, VisibleLink, DirectSaveEvidence, _text_digest
 from .desktop_broker import _LinkedCancellation, DesktopAction, DesktopBroker, DesktopReceipt, TaskAuthorization, _same_path, _draft_hashes, _normalize_newlines
 from .document_workflow import _selected_path, _parent_snapshot, _verify_saved_bytes
 from .session import Rejected
@@ -53,9 +53,16 @@ def _observation_same(a, b):
 
 class ControlRunner:
     def __init__(self, scope: ControlSession, *, output_path=None, output_parents=None,
-                 planner=plan_control_step, switch_foreground=None):
+                 planner=plan_control_step, switch_foreground=None, direct_output=None):
         if type(scope) is not ControlSession:
             raise Rejected("CONTROL: Actual local session grant required.")
+        from .direct_summary_output import DirectSummaryOutput
+        direct_mode=getattr(scope,"direct_file_save",False)
+        if (direct_mode and (type(direct_output) is not DirectSummaryOutput
+                or os.path.normcase(direct_output.root)!=os.path.normcase(scope.output_directory)
+                or direct_output.identity_key!=scope.workspace_identity)) or (not direct_mode and direct_output is not None):
+            raise Rejected("CONTROL: Exact selected direct-file capability required.")
+        self.direct_output=direct_output
         self.scope = scope
         self.output_path = output_path
         self.output_parents = output_parents
@@ -71,6 +78,9 @@ class ControlRunner:
         # termination of any external application, including an isolated one.
         self._closed = True
         self.scope.close()
+        if self.direct_output is not None:
+            self.direct_output.close()
+            self.direct_output=None
         for target in (self.browser, self.notepad):
             if target is not None:
                 target.close()
@@ -234,6 +244,35 @@ class ControlRunner:
             if actual.frame.identity != self.browser.identity or actual.url != self.scope.current_browser_url:
                 raise Rejected("CONTROL: Current browser location changed outside the approved task. Start a fresh session.")
             return actual
+
+        def direct_summary_save():
+            # Deliberate scope plus exact local leaf; never send retained text
+            # or filename to a model, launch an editor, or substitute lanes.
+            text=self.scope.summary_text
+            destination=self.scope.save_command_path(command)
+            leaf=command.output_name
+            if self.direct_output is None or not destination or not leaf or not _text_digest(text):
+                raise Rejected("CONTROL: Exact local direct-summary grant is unavailable.")
+            check()
+            self.direct_output.check()
+            pending=permit("direct_save","workspace",value=text,url=destination,target_verified=True,
+                           workspace_identity=self.direct_output.identity_key)
+            native_started=False;native_returned=False
+            try:
+                report("acting","Creating one new plain-text summary directly in the selected folder. No editor will open.")
+                check()
+                native_started=True
+                evidence=self.direct_output.create(leaf,text,native_cancel,
+                    guard_ok=lambda:guard() and self.scope.permit_current(pending))
+                native_returned=True
+                check()
+                finish(pending,DirectSaveEvidence(self.direct_output.identity_key,evidence))
+                return ControlResult(tuple(actions),"Saved verified new text file directly: "+leaf+". Exact file bytes verified; Notepad was not opened.",saved=True)
+            except Exception as exc:
+                self.scope.fail(pending)
+                if native_returned or (native_started and not isinstance(exc,Rejected)):
+                    raise Rejected("CONTROL: Direct file operation did not yield a current verified receipt. Inspect the selected folder; a file may have been created. No retry or cleanup.") from None
+                raise
 
         def save_summary():
             text = self.scope.summary_text
@@ -514,6 +553,8 @@ class ControlRunner:
                 return direct_app_turn()
             if command.search_query is not None:
                 return direct_search_turn()
+            if getattr(command,"direct_file_save",False):
+                return direct_summary_save()
             if getattr(command,"summary_save",False) or getattr(command,"output_name",None) is not None:
                 # Exact addressed summary save is local. The user-selected
                 # path and retained verified summary never require a second

@@ -130,7 +130,14 @@ New document saving verifies exact native readback and independently rereads
 the actual new file bytes. With a dedicated folder grant, say “Save summary as
 learning notes.txt”; the exact literal safe name is locally derived and one new
 file is permitted. A different name cannot silently override a preselected file.
-No overwrite or model-chosen output path. Exact addressed app open/return and
+A separate default-off **direct summary-file** grant selects one ordinary local
+folder, Chrome with frame consent, and no Notepad/editor authority. After a
+retained source-bound summary, deliberately say “Save summary directly as
+learning notes.txt”. Windows creates one exclusive new UTF-8 file through the
+pinned native workspace handle and verifies actual readback; it does not open
+Notepad. Generic saves or editor commands never substitute for this mode, and
+no name/path is sent to the model. No overwrite or model-chosen output path.
+Exact addressed app open/return and
 public-search primitives run directly under local scope without another model
 planning call. Cross-app return only uses the normal exact two-window scoped
 activation; the successfully saved editor is retained for focus only. Unexpected/uncertain effects stop rather than retry silently.

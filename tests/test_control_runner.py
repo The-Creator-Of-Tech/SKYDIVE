@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import sys
 import threading
 import tempfile
 from dataclasses import replace
@@ -318,6 +319,68 @@ class NamedOutputFixtureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:self.run_case(Path(tmp),existing=True)
     def test_false_native_receipt_cannot_attest_wrong_actual_file_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:self.run_case(Path(tmp),corrupt=True)
+
+
+@unittest.skipUnless(sys.platform=="win32","Actual Windows native direct-summary file boundary")
+class ActualWindowsDirectSummaryTests(unittest.TestCase):
+    """Real native NTFS output through ControlRunner. Browser/model source is synthetic."""
+    def run_case(self,folder,*,existing=False,pre_cancel=False):
+        from skydive_assist.direct_summary_output import DirectSummaryOutput
+        folder=folder.resolve(strict=True)
+        target=folder/"learning notes.txt"
+        output=DirectSummaryOutput(str(folder),confirmed=True)
+        self.addCleanup(output.close)
+        scope=ControlSession(authorized=True,approved_apps=("chrome",),
+            approved_hosts=("www.google.com","docs.python.org"),allow_provider_frames=True,
+            output_folder=str(folder),direct_file_save=True,workspace_identity=output.identity_key)
+        browser=FakeBrowser();contexts=[]
+        source_text="अभ्यास • Python\nBonjour 😀"
+        def planner(transcript,context,**kw):
+            self.assertTrue(kw["pre_send"]());contexts.append(context)
+            return ControlProposal("summarize",source_text)
+        runner=ControlRunner(scope,direct_output=output,planner=planner)
+        self.addCleanup(runner.close)
+        stop=threading.Event()
+        def run(text,rev):
+            command=scope.begin_command(text,rev,rev,voice_current=lambda:True)
+            return runner.run(command,stop,foreground=lambda *a:None,guard_ok=lambda:True,
+                              bind_broker=lambda *_:self.fail("No editor broker authorized in direct mode"),emit=lambda *a:None)
+        with patch("skydive_assist.public_browser.launch_public_browser",return_value=browser), \
+             patch("skydive_assist.desktop_native.launch_fresh_app") as editor:
+            run("Search Python",1);run("Summarize this page",2)
+            self.assertEqual(scope.summary_text,source_text)
+            for text in ("Save summary as learning notes.txt","Save summary in Notepad","Save summary directly as ../escape.txt"):
+                with self.assertRaises(Rejected):run(text,3)
+            self.assertFalse(target.exists())
+            if existing:target.write_bytes(b"preserve existing")
+            if pre_cancel:stop.set()
+            if existing or pre_cancel:
+                with self.assertRaises(Rejected):run("Save summary directly as learning notes.txt",4)
+                self.assertNotIn("direct_save",[r.kind for r in scope.receipts])
+            else:
+                result=run("Save summary directly as learning notes.txt",4)
+                self.assertEqual(result.verified_actions,("direct_save",));self.assertTrue(result.saved)
+                self.assertIn("Notepad was not opened",result.message)
+                self.assertEqual(target.read_bytes(),source_text.encode("utf-8"))
+                self.assertEqual(sha256(target.read_bytes()).hexdigest(),sha256(source_text.encode("utf-8")).hexdigest())
+                with self.assertRaises(Rejected):run("Save summary directly as another.txt",5)
+                self.assertFalse((folder/"another.txt").exists())
+            editor.assert_not_called()
+        self.assertEqual(len(contexts),1)  # only synthetic browser summary, no save planner
+        if existing:self.assertEqual(target.read_bytes(),b"preserve existing")
+        if pre_cancel:self.assertFalse(target.exists())
+        runner.close()
+
+    def _test_folder(self):
+        tmp=tempfile.TemporaryDirectory(prefix="AeroDirect")
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name)
+    def test_actual_native_summary_new_utf8_file_from_scoped_runner(self):
+        self.run_case(self._test_folder())
+    def test_actual_native_existing_file_never_overwritten(self):
+        self.run_case(self._test_folder(),existing=True)
+    def test_actual_native_cancel_before_creation(self):
+        self.run_case(self._test_folder(),pre_cancel=True)
 
 
 class PlanningAndCancellationTests(unittest.TestCase):

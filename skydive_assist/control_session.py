@@ -23,10 +23,10 @@ from pathlib import PureWindowsPath, PurePosixPath
 from urllib.parse import parse_qs, urlsplit
 
 from .session import Rejected
-from .workspace_output import validate_parts
+from .workspace_output import validate_parts, validate_text, WorkspaceEvidence
 
 APPS = frozenset({"chrome", "notepad"})
-KINDS = frozenset({"launch", "search", "open_link", "back", "summarize", "draft", "save", "structural", "switch"})
+KINDS = frozenset({"launch", "search", "open_link", "back", "summarize", "draft", "save", "direct_save", "structural", "switch"})
 STRUCTURAL = frozenset({"scroll", "expand", "collapse", "focus", "wait"})
 # This extra operation is available only through the separate selected-app
 # semantic broker, never through the generic browser/document permit lane.
@@ -67,6 +67,14 @@ class ControlCommand:
     direct_app_mode: str | None = None
     save_only: bool = False
     summary_save: bool = False
+    direct_file_save: bool = False
+
+
+@dataclass(frozen=True)
+class DirectSaveEvidence:
+    """Exact pinned workspace adapter identity plus its actual native receipt."""
+    identity_key: str = field(repr=False)
+    result: WorkspaceEvidence = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -199,7 +207,10 @@ def _named_summary(text):
         m=re.fullmatch(r"(?:(?:iska|is page ka|ye|yeh|uska)\s+)?summary\s+(?:notepad\s+(?:mein|me)\s+)?"
                        +_FILENAME+r"\s+(?:naam se\s+)?save\s+(?:karo|kar do)[.!]?",value,re.I)
     if m is None:return None
-    stem=m.group("stem")
+    return _validated_filename(m.group("stem"))
+
+
+def _validated_filename(stem):
     if (not 1<=len(stem)<=80 or _word(_norm(stem),("and","then","aur","phir","open","launch","delete","remove",
             "send","save","search","click","type","write","draft","pay","purchase","publish","post","login",
             "overwrite","switch","stop","cancel","not","never","kholo","likho","bhejo","hatado","karo"))):
@@ -208,6 +219,17 @@ def _named_summary(text):
     try:validate_parts((name,),"text")
     except (Rejected,ValueError):return None
     return name
+
+
+def _direct_named_summary(text):
+    """Exact explicitly addressed direct-file mode, never ordinary Save As."""
+    value=_addressed_text(text).strip()
+    if any(ch in value for ch in "\r\n\t"):
+        return None
+    value=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",value,flags=re.I)
+    match=re.fullmatch(r"save\s+(?:(?:this|that|the|current|actual|page)\s+)*summary\s+directly\s+as\s+"+
+                       _FILENAME+r"[.!]?",value,re.I)
+    return _validated_filename(match.group("stem")) if match is not None else None
 
 
 def _save_word(text):
@@ -644,11 +666,16 @@ class ControlSession:
                  approved_hosts=("www.google.com",), output_path=None, output_folder=None,
                  allow_provider_frames=False, ttl_seconds=600, max_commands=8,
                  max_actions=24, selected_structural=False, allow_live_frames=False,
-                 hands_free_consent=False, allow_reply_slot=False, clock=time.monotonic):
+                 hands_free_consent=False, allow_reply_slot=False, direct_file_save=False,
+                 workspace_identity=None, clock=time.monotonic):
         if (authorized is not True or type(allow_provider_frames) is not bool or
                 type(selected_structural) is not bool or
-                type(allow_live_frames) is not bool or type(hands_free_consent) is not bool or type(allow_reply_slot) is not bool or
+                type(allow_live_frames) is not bool or type(hands_free_consent) is not bool or type(allow_reply_slot) is not bool or type(direct_file_save) is not bool or
                 type(approved_apps) is not tuple or (not approved_apps and not selected_structural) or
+                (direct_file_save and (approved_apps!=("chrome",) or not allow_provider_frames or
+                                       output_path is not None or output_folder is None or selected_structural or
+                                       not _plain(workspace_identity,256))) or
+                (not direct_file_save and workspace_identity is not None) or
                 (allow_live_frames and (not allow_provider_frames or not hands_free_consent or
                                         (not selected_structural and "chrome" not in approved_apps))) or
                 (allow_reply_slot and (not allow_provider_frames or not hands_free_consent or "chrome" not in approved_apps)) or
@@ -674,7 +701,7 @@ class ControlSession:
             self._root=_root(output_folder)
             test_leaf=(ntpath.join(output_folder,"_scope-check.txt") if self._root[0]=="windows"
                        else str(PurePosixPath(output_folder)/"_scope-check.txt"))
-            if ("notepad" not in approved_apps or output_folder.endswith(("/","\\")) or
+            if ((not direct_file_save and "notepad" not in approved_apps) or output_folder.endswith(("/","\\")) or
                     not _safe_output(test_leaf,self._root)):
                 raise Rejected("Named local output requires one exact approved non-root directory and blank editor scope.")
         else:
@@ -688,6 +715,8 @@ class ControlSession:
         self._allow_live_frames=allow_live_frames
         self._hands_free_consent=hands_free_consent
         self._allow_reply_slot=allow_reply_slot
+        self._direct_file_save=direct_file_save
+        self._workspace_identity=workspace_identity
         self._selected_structural=selected_structural
         self._max_actions=max_actions
         self._max_commands=max_commands
@@ -738,6 +767,12 @@ class ControlSession:
     def hands_free_consent(self): return self._hands_free_consent
     @property
     def allow_reply_slot(self): return self._allow_reply_slot
+    @property
+    def direct_file_save(self): return self._direct_file_save
+    @property
+    def workspace_identity(self):
+        """Exact local pinned adapter key; never include in a provider payload."""
+        return self._workspace_identity
     @property
     def selected_structural(self): return self._selected_structural
     @property
@@ -1038,13 +1073,22 @@ class ControlSession:
                 raise Rejected("The exact requested app is not available in this locally authorized mode.")
             requested_rank=(_rank_request(interpreted) if ordinal_only and
                             _verified_search_source(self._browser_url,self.approved_hosts) else None)
-            output_name=None;save_only=False;summary_save=False
+            output_name=None;save_only=False;summary_save=False;direct_save=False
             if direct_query is None and _save_word(interpreted):
                 save_only=True
-                output_name=_named_summary(interpreted)
+                direct_name=_direct_named_summary(interpreted)
+                if self.direct_file_save:
+                    if direct_name is None or self._summary is None or self.output_folder is None or self._save_used:
+                        raise Rejected("Direct-file mode requires a current retained summary and an exact 'save summary directly as <filename>.txt' instruction.")
+                    direct_save=True;output_name=direct_name
+                else:
+                    if direct_name is not None:
+                        raise Rejected("Direct-file save is a separate explicitly authorized mode; no Notepad fallback.")
+                    output_name=_named_summary(interpreted)
                 if output_name is not None:
                     summary_save=True
-                    if self._summary is None or "notepad" not in self.approved_apps or self.output_directory is None or self._save_used:
+                    if (self._summary is None or (not direct_save and "notepad" not in self.approved_apps) or
+                            self.output_directory is None or self._save_used):
                         raise Rejected("Named output requires an actual retained summary and a current explicit local output grant.")
                     named=(ntpath.join(self.output_directory,output_name) if self._root[0]=="windows"
                            else str(PurePosixPath(self.output_directory)/output_name))
@@ -1077,7 +1121,7 @@ class ControlSession:
             command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,
                 self._clock(),secrets.token_hex(24),threading.Event(),direct_query,read_only,ordinal_only,reference_only,teaching_only,back_only,
                 output_name=output_name,requested_rank=requested_rank,direct_app=direct_app,direct_app_mode=direct_app_mode,
-                save_only=save_only,summary_save=summary_save)
+                save_only=save_only,summary_save=summary_save,direct_file_save=direct_save)
             self._command=command
             self._voice_current=voice_current
             return command
@@ -1097,7 +1141,7 @@ class ControlSession:
         return matched=={ordinal}
 
     def authorize(self, command, kind, app, *, value="", url="", title="", ordinal=0,
-                  evidence=None, target_verified=False):
+                  evidence=None, target_verified=False, workspace_identity=None):
         """Validate one typed proposal against the exact live command and grant.
 
         target_verified is a fresh local native check, NOT a planner field.
@@ -1107,8 +1151,11 @@ class ControlSession:
             if not self._current_locked(command):
                 if self._command is command:self._revoke_locked()
                 raise Rejected("Control command is stale or cancelled.")
+            workspace_request=(self.direct_file_save and command.direct_file_save and kind=="direct_save" and app=="workspace" and
+                               workspace_identity==self._workspace_identity and type(workspace_identity) is str)
             if (self._pending is not None or self._actions>=self.max_actions or type(kind) is not str or kind not in KINDS or
-                    type(app) is not str or app not in self.approved_apps or type(target_verified) is not bool or
+                    type(app) is not str or (app not in self.approved_apps and not workspace_request) or type(target_verified) is not bool or
+                    (workspace_identity is not None and not workspace_request) or
                     not _plain(value,MAX_TEXT,empty=True,multiline=True) or not _plain(url,4096,empty=True) or
                     not _plain(title,500,empty=True) or type(ordinal) is not int or not 0<=ordinal<=20):
                 raise Rejected("Invalid or exhausted scoped operation.")
@@ -1118,9 +1165,13 @@ class ControlSession:
                 if (self._last_receipt_command is command or app!=command.direct_app or kind!=required or
                         (required=="launch" and command.direct_app_mode!="open")):
                     raise Rejected("Direct app command authorizes only exact approved launch or focus.")
-            if command.output_name is not None and (app!="notepad" or kind not in {"launch","draft","save"}):
+            if command.direct_file_save and not workspace_request:
+                raise Rejected("Exact direct-file command grants only the pinned workspace output, no other action.")
+            if not command.direct_file_save and kind=="direct_save":
+                raise Rejected("No explicit direct-file summary command authority.")
+            if not command.direct_file_save and command.output_name is not None and (app!="notepad" or kind not in {"launch","draft","save"}):
                 raise Rejected("Named summary output grants only the exact local Notepad save workflow.")
-            if command.save_only and (app!="notepad" or kind not in {"launch","draft","save"}):
+            if not command.direct_file_save and command.save_only and (app!="notepad" or kind not in {"launch","draft","save"}):
                 raise Rejected("Exact save command grants only the approved local Notepad document workflow.")
             if (self.output_folder is not None and app=="notepad" and command.output_name is None and
                     not (command.direct_app=="notepad" and kind=="switch" and self._saved_verified and self._identities.get("notepad"))):
@@ -1137,7 +1188,7 @@ class ControlSession:
             if (command.search_query is not None and self._last_receipt_command is command and self._receipts and
                     self._receipts[-1].kind=="search"):
                 raise Rejected("Exact deliberate search has already completed; a new command is required.")
-            current=self._identities.get(app, "")
+            current=self._workspace_identity if workspace_request else self._identities.get(app, "")
             # Every current-window action uses the actual local target identity;
             # launch is separately verified afterward as an exact fresh blank.
             if kind!="launch" and (not target_verified or not current):
@@ -1210,6 +1261,13 @@ class ControlSession:
                 ok=(app=="notepad" and not self._save_used and self._draft is not None and
                     value==self._draft[1] and _text_digest(value)==self._draft[2] and _same_output(url,self.save_command_path(command),self._root) and
                     _word(heard,("save","सेव","सहेज","सहेजो")) and not title and ordinal==0 and evidence is None)
+            elif kind=="direct_save":
+                summary=self._summary
+                expected_source=self._browser_url
+                ok=(workspace_request and command.save_only and command.summary_save and not self._save_used and
+                    summary is not None and summary[0]==expected_source and expected_source not in ("","about:blank") and
+                    value==summary[1] and _text_digest(value)==summary[2] and bool(validate_text(value)) and
+                    _same_output(url,self.save_command_path(command),self._root) and not title and ordinal==0 and evidence is None)
             elif kind=="structural":
                 # No unrestricted clicks, shortcuts or model text. Existing
                 # broker remains responsible for exact control/foreground and
@@ -1237,7 +1295,7 @@ class ControlSession:
             self._claimed=True
             self._actions+=1
             if permit.kind=="summarize" and self._command.read_only:self._observation_reserved=True
-            if permit.kind=="save":self._save_used=True # no retry after uncertain creation
+            if permit.kind in {"save","direct_save"}:self._save_used=True # no retry after uncertain creation
             return permit.cancel
 
     def permit_current(self, permit):
@@ -1263,9 +1321,23 @@ class ControlSession:
                     not self._current_locked(self._command)):
                 if self._pending is permit:self._revoke_locked()
                 raise Rejected("Action completion is stale or unverified.")
-            valid=(type(evidence) is ActionEvidence and evidence.kind==permit.kind and evidence.app==permit.app and
-                evidence.verified is True and _plain(evidence.identity_key,256) and
-                (not permit.expected_identity or evidence.identity_key==permit.expected_identity))
+            if permit.kind=="direct_save":
+                command=self._command
+                result=evidence.result if type(evidence) is DirectSaveEvidence else None
+                raw=validate_text(permit.value)
+                exact=(ntpath.join(self.output_folder,command.output_name) if self._root[0]=="windows"
+                       else str(PurePosixPath(self.output_folder)/command.output_name))
+                valid=(self.direct_file_save and command.direct_file_save and permit.app=="workspace" and self._save_used and
+                       type(evidence) is DirectSaveEvidence and evidence.identity_key==permit.expected_identity==self._workspace_identity and
+                       self._summary is not None and self._summary[0]==permit.expected_source==self._browser_url and
+                       self._summary[1]==permit.value and _same_output(permit.url,exact,self._root) and
+                       type(result) is WorkspaceEvidence and type(result.parts) is tuple and result.parts==(command.output_name,) and
+                       type(result.kind) is str and result.kind=="text" and type(result.size) is int and result.size==len(raw) and
+                       type(result.sha256) is str and result.sha256==sha256(raw).hexdigest())
+            else:
+                valid=(type(evidence) is ActionEvidence and evidence.kind==permit.kind and evidence.app==permit.app and
+                    evidence.verified is True and _plain(evidence.identity_key,256) and
+                    (not permit.expected_identity or evidence.identity_key==permit.expected_identity))
             if valid:
                 kind=permit.kind
                 if kind=="launch":
@@ -1314,6 +1386,8 @@ class ControlSession:
                     valid=(digest is not None and _text_digest(evidence.text)==digest and evidence.sha256 in candidate_hashes and
                            _same_output(evidence.path,permit.url,self._root))
                     if valid:self._saved_verified=True
+                elif kind=="direct_save":
+                    self._saved_verified=True
                 elif kind in {"structural","switch"}:
                     # Native broker supplies actual verified semantic effect.
                     valid=not any((evidence.query,evidence.text,evidence.path,evidence.sha256))

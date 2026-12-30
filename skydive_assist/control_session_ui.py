@@ -38,6 +38,7 @@ class ControlSessionChoices:
     allow_live_scoped_frames: bool = False
     allow_followup_reply: bool = False
     output_folder: str | None = None
+    direct_file_save: bool = False
 
     @property
     def max_tasks(self):
@@ -103,13 +104,13 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   allow_local_receipt_speech=False, allow_hands_free=False,
                   hands_free_model_path=None, model_check=_model_dir,
                   allow_live_scoped_frames=False, allow_followup_reply=False,
-                  output_folder=None, folder_check=_ordinary_output_folder):
+                  output_folder=None, folder_check=_ordinary_output_folder, direct_file_save=False):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
     public network eligibility, provider authorization or native scope.
     """
-    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply)):
+    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply, direct_file_save)):
         raise Rejected("Invalid authorization choices.")
     if allow_followup_reply and not (allow_hands_free and frames and chrome):
         raise Rejected("A read-only follow-up reply requires hands-free and explicitly approved public Chrome frame sharing.")
@@ -136,7 +137,12 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
     domains = _domains(hosts) if chrome else ()
     if chrome and "www.google.com" not in domains:
         raise Rejected("Chrome public search requires the exact www.google.com host in the scope.")
-    if notepad:
+    if direct_file_save:
+        if not (chrome and frames) or notepad or selected_structural:
+            raise Rejected("Direct file summary scope requires approved public Chrome only, without Notepad.")
+        if output_path is not None or output_folder is None or not folder_check(output_folder):
+            raise Rejected("Direct file summary scope requires one exact existing dedicated output folder.")
+    elif notepad:
         if output_folder is not None:
             if not (chrome and frames):
                 raise Rejected("A dedicated output folder requires approved public Chrome and Notepad scope.")
@@ -161,7 +167,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  frames and (chrome or selected_structural), voice, selected, domains,
                                  selected_structural, allow_local_receipt_speech, allow_hands_free,
                                  hands_free_model_path, allow_live_scoped_frames, allow_followup_reply,
-                                 output_folder)
+                                 output_folder, direct_file_save)
 
 
 def _eligible_label(label):
@@ -295,7 +301,12 @@ def review_control_session(parent, *, initial_directory=None,
     host_field.pack(fill="x", pady=(0, 4))
     label("Opening a result on an unlisted host requires fresh local review.")
     label("One new local .txt output", headline=True)
+    direct_file=tk.BooleanVar(master=dialog,value=False)
     output_mode=tk.StringVar(master=dialog,value="exact")
+    direct_choice=ttk.Checkbutton(body,variable=direct_file,
+        text="Optional direct summary file (without opening Notepad)")
+    direct_choice.pack(anchor="w")
+    label("Off by default. Direct mode requires approved public Chrome frame consent and an explicitly chosen dedicated local folder, with Notepad excluded. Say Save summary directly as learning notes.txt. Creates one new named text file directly from the verified retained summary; no editor fallback, model-chosen filename, overwrite or other file access.")
     exact_mode_choice=ttk.Radiobutton(body,text="Choose the exact new filename now (default)",
                     variable=output_mode,value="exact")
     exact_mode_choice.pack(anchor="w")
@@ -344,24 +355,47 @@ def review_control_session(parent, *, initial_directory=None,
             status.set("Could not inspect the selected output folder.")
     folder_choice=ttk.Button(body,text="Choose existing dedicated folder…",command=choose_folder)
     folder_choice.pack(anchor="w",pady=(2,4))
+    changing_output=[False]
     def output_mode_changed(*_):
-        enabled=notepad.get()
-        folder_eligible=enabled and chrome.get() and frames.get()
-        if not folder_eligible and output_mode.get()=="folder":
-            output_mode.set("exact")
-        folder_mode=output_mode.get()=="folder"
-        exact_mode_choice.state(["!disabled"] if enabled else ["disabled"])
-        folder_mode_choice.state(["!disabled"] if folder_eligible else ["disabled"])
-        file_choice.state(["!disabled"] if enabled and not folder_mode else ["disabled"])
-        folder_choice.state(["!disabled"] if folder_eligible and folder_mode else ["disabled"])
-        if folder_mode or not enabled:
-            result_path.set("")
-        if not folder_mode or not enabled:
-            result_folder.set("")
-    output_mode.trace_add("write",output_mode_changed)
-    notepad.trace_add("write",output_mode_changed)
-    chrome.trace_add("write",output_mode_changed)
-    frames.trace_add("write",output_mode_changed)
+        if changing_output[0]:
+            return
+        changing_output[0]=True
+        try:
+            direct_eligible=chrome.get() and frames.get() and not structural.get()
+            direct_choice.state(["!disabled"] if direct_eligible else ["disabled"])
+            if not direct_eligible and direct_file.get():
+                direct_file.set(False)
+                result_folder.set("")
+            is_direct=direct_file.get()
+            if is_direct:
+                notepad.set(False)
+                notepad_choice.state(["disabled"])
+                output_mode.set("folder")
+            elif not structural.get():
+                notepad_choice.state(["!disabled"])
+            enabled=notepad.get() and not is_direct
+            folder_eligible=direct_eligible and (enabled or is_direct)
+            if not folder_eligible and output_mode.get()=="folder":
+                output_mode.set("exact")
+            folder_mode=output_mode.get()=="folder"
+            exact_mode_choice.state(["!disabled"] if enabled else ["disabled"])
+            folder_mode_choice.state(["!disabled"] if folder_eligible and not is_direct else ["disabled"])
+            file_choice.state(["!disabled"] if enabled and not folder_mode else ["disabled"])
+            folder_choice.state(["!disabled"] if folder_eligible and folder_mode else ["disabled"])
+            if folder_mode or not enabled:
+                result_path.set("")
+            if not folder_mode or not folder_eligible:
+                result_folder.set("")
+        finally:
+            changing_output[0]=False
+    def direct_changed():
+        # No authority carries from an editor-mode folder choice into direct mode.
+        result_folder.set("")
+        result_path.set("")
+        output_mode_changed()
+    direct_choice.configure(command=direct_changed)
+    for variable in (output_mode,notepad,chrome,frames,structural):
+        variable.trace_add("write",output_mode_changed)
     output_mode_changed()
     label("Limits", headline=True)
     label("The current provider session can last at most 300 seconds. Expiry ends this grant; fresh local consent is required.")
@@ -494,6 +528,7 @@ def review_control_session(parent, *, initial_directory=None,
         try:
             value = build_choices(output_path=result_path.get() or None,
                                   output_folder=result_folder.get() or None,
+                                  direct_file_save=direct_file.get(),
                                   ttl=values[0].get(), commands=values[1].get(),
                                   actions=values[2].get(), voice=voice.get(),
                                   frames=frames.get(), chrome=chrome.get(),

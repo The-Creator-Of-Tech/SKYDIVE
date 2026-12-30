@@ -276,6 +276,29 @@ The file grant is consumed on save; no automatic retry or second file.
 The successfully verified editor identity can remain available for an
 explicit focus-only return, not further edits or saving.
 
+### Opt-in direct summary-file output
+
+This alternate, default-off grant intentionally excludes Notepad and fixed
+editor output. It requires Chrome plus explicit frame consent, one ordinary
+existing local folder and exact addressed “Save summary directly as learning
+notes.txt” (safe single leaf only). The dedicated Windows native workspace
+backend pins the real canonical local directory and ancestors when the grant
+is armed, not at model proposal time. Scope binds the opaque handle identity,
+actual current source-bound retained summary, exact locally parsed filename,
+UTF-8 byte count and hash. The one-use permit is spent before exclusive create;
+actual `NtCreateFile FILE_CREATE`, handle write/flush/rewind/ReadFile and native
+identity/canonical checks provide independent file evidence. An existing file,
+unsafe path, conflicting or generic save, changed/revoked scope or stale source
+cannot expand the grant. No provider call, editor launch, arbitrary path,
+overwrite, retry, or destructive cleanup. Before dispatch cancellation stops
+creation; after a possible native dispatch without verified current receipt,
+inspect the folder manually. No automatic opening of the result is claimed.
+
+Windows acceptance fixture uses the actual ControlRunner direct-file lane,
+real native NTFS exclusive creation/readback, independent new-file bytes,
+existing-file rejection and pre-dispatch cancellation; its browser source and
+model summary are synthetic, not actual Gemini/Chrome or microphone proof.
+
 Exact addressed simple app open/focus and direct literal public search
 requests now run through existing independent local permits without a
 second provider planning request. This is a reusable primitive path, not
