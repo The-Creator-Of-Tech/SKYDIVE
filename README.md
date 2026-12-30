@@ -56,7 +56,14 @@ focus, click, search, save or perform structural operations. Local Result
 shows a bounded, source-qualified model explanation. A generic screen answer
 is not automatically retained as a writable document summary. If the exact
 foreground/consented source changed, explanation stops rather than exposing
-a different frame. No additional spoken result claim.
+a different frame. Optional **local status voice** is unchecked by default.
+If explicitly enabled for this Control grant, only fixed verified-status or
+clarification/explanation-ready phrases use an installed Microsoft Windows
+English SAPI voice, through the same existing speaker stream. No page/model
+text, paths, secrets or receipt text are sent to a speech provider. Mute,
+Stop, expired scope or a new Hold cancels pending speech; unmute never replays
+an old receipt. Installed voice/audio availability and actual audible output
+are not guaranteed; the local Result panel remains authoritative.
 The separate legacy Live review workflow is still available.
 
 The held audio is sent to Gemini Live and a separate one-shot recognition

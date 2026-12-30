@@ -64,6 +64,13 @@ class LocalChoicesTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             self.choices(**dict(only, selected_structural=False))
 
+    def test_optional_local_receipt_speech_defaults_off_and_requires_exact_boolean(self):
+        self.assertFalse(self.choices().allow_local_receipt_speech)
+        self.assertTrue(self.choices(allow_local_receipt_speech=True).allow_local_receipt_speech)
+        for malformed in (1, "yes", None):
+            with self.subTest(malformed=malformed), self.assertRaises(Rejected):
+                self.choices(allow_local_receipt_speech=malformed)
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",

@@ -11,6 +11,7 @@ import binascii
 import json
 from io import BytesIO
 import logging
+import math
 import os
 import queue
 import ssl
@@ -24,6 +25,7 @@ from typing import Callable
 from .session import Rejected
 from .command_turn import CommandTurn
 from .remote_dictation import COMMAND_TRANSCRIPT_MODEL, transcribe_command_pcm
+from .local_receipt_speech import ReceiptSpeechStatus, SpeechReceipt, synthesize_receipt
 from .conversation_receipt import ConversationReceipt, receipt_fields
 from .voice_activity import LocalVoiceActivity, append_review_fragment, has_review_words, is_stop_only
 
@@ -40,6 +42,7 @@ FRAME_CALLBACK_TIMEOUT = 0.5
 _FRAME_SLOT = threading.Lock()
 # No queued/flooded ASR requests or overlapping worker after Stop.
 _COMMAND_ASR_SLOT = threading.Lock()
+_LOCAL_RECEIPT_WORKER_SLOT = threading.Lock()
 COMMAND_ASR_TIMEOUT = 28.
 MAX_MESSAGE_BYTES = 1_048_576
 MAX_TRANSCRIPT_CHARS = 1024
@@ -158,6 +161,26 @@ class FinalVoiceCommand:
     """
     revision: int
     transcript: str
+
+
+@dataclass(frozen=True)
+class LocalReceiptRequest:
+    """Trusted local fixed status only; never arbitrary speech or authority."""
+    revision: int
+    status: ReceiptSpeechStatus
+    cancel: threading.Event
+    deadline: float
+
+
+def _receipt_current(request, gate, stop):
+    return (type(request) is LocalReceiptRequest and type(request.revision) is int
+            and type(request.status) is ReceiptSpeechStatus
+            and request.status in {ReceiptSpeechStatus.VERIFIED_STEPS,ReceiptSpeechStatus.SAVED_VERIFIED,
+                                   ReceiptSpeechStatus.EXPLANATION_READY,ReceiptSpeechStatus.CLARIFICATION_NEEDED}
+            and type(request.cancel) is threading.Event and not request.cancel.is_set()
+            and type(request.deadline) is float and math.isfinite(request.deadline)
+            and time.monotonic() < request.deadline and not stop.is_set()
+            and gate is not None and gate.valid_final(request.revision))
 
 
 @dataclass(frozen=True)
@@ -337,6 +360,12 @@ class _Audio:
         self.failure = "microphone_overflow"
         self.mic = queue.Queue(maxsize=32)  # 640 ms at 20 ms/block
         self.output = bytearray()
+        # One physical output callback, never simultaneous provider and local
+        # speech. A receipt reserves this same lane for its exact turn.
+        self.output_revision = None
+        self.local_request = None
+        self.local_revision = None
+        self.local_enqueued = False
         self.lock = threading.Lock()
         self.streams = []
 
@@ -367,6 +396,53 @@ class _Audio:
             self.failure = "microphone_callback"
             self.failed.set()
 
+    def _sync_output_locked(self):
+        gate = self.command_turn
+        if gate is not None and gate.final_capture:
+            current = gate.provider_playback_revision()
+            if self.output_revision != current or current is None:
+                self.output.clear()
+                self.output_revision = current
+            if self.local_request is not None and not _receipt_current(self.local_request, gate, self.stop):
+                self.output.clear()
+                self.local_request = None
+            # Keep local_revision until a true new turn; a muted/cancelled
+            # receipt cannot fall through to old provider audio in its turn.
+            return current
+        return None
+
+    def reserve_receipt(self, request):
+        with self.lock:
+            self._sync_output_locked()
+            if (self.closed.is_set() or not _receipt_current(request,self.command_turn,self.stop)
+                    or self.local_revision == request.revision):
+                return False
+            self.output.clear()
+            self.output_revision = request.revision
+            self.local_request = request
+            self.local_revision = request.revision
+            self.local_enqueued = False
+            return True
+
+    def enqueue_receipt(self, request, pcm):
+        with self.lock:
+            self._sync_output_locked()
+            if (self.closed.is_set() or self.local_request is not request or self.local_enqueued
+                    or not _receipt_current(request,self.command_turn,self.stop)
+                    or type(pcm) is not bytes or not 2400<=len(pcm)<=24000*2*8
+                    or len(pcm)%2 or not any(pcm) or pcm[:4] in (b"RIFF",b"RIFX",b"RF64",b"WAVE")
+                    or pcm[8:12]==b"WAVE"):
+                return False
+            self.local_enqueued = True  # one accepted bounded PCM per exact reserved request, even after drain
+            self.output.extend(pcm)
+            return True
+
+    def cancel_receipt(self, request):
+        with self.lock:
+            if self.local_request is request:
+                self.local_request = None
+                self.output.clear()
+
     def _speaker_callback(self, outdata, frames, time_info, status):
         # Return silence after local stop, even if a network task is stalled.
         outdata[:] = bytes(len(outdata))
@@ -375,14 +451,27 @@ class _Audio:
         with self.lock:
             if self.closed.is_set() or self.stop.is_set():
                 return
-            if self.command_turn is not None and self.command_turn.blocks_playback():
+            revision = self._sync_output_locked()
+            gate = self.command_turn
+            if gate is not None and gate.blocks_playback():
                 self.output.clear()
                 return
             length = min(len(outdata), len(self.output))
+            if length and gate is not None:
+                local = self.local_request is not None
+                if not gate.reserve_playback(revision=revision,local=local):
+                    self.output.clear()
+                    return
+                # The atomic quiet marker prevents a racing successful hold.
+                # Recheck local cancellation and exact current revision after
+                # reserving. No claim to recall already submitted device PCM.
+                if (self.closed.is_set() or self.stop.is_set()
+                        or (gate.final_capture and gate.provider_playback_revision()!=revision)
+                        or (local and not _receipt_current(self.local_request,gate,self.stop))):
+                    self.output.clear()
+                    return
             outdata[:length] = self.output[:length]
             del self.output[:length]
-            if length and self.command_turn is not None:
-                self.command_turn.note_playback()
             if length and self.local_activity is not None:
                 self.local_activity.playback()
             if self.meter is not None:
@@ -440,14 +529,20 @@ class _Audio:
         if len(pcm) % 2:
             raise Rejected("Live guidance received invalid audio.")
         with self.lock:
+            revision = self._sync_output_locked()
             if self.command_turn is not None and self.command_turn.blocks_playback():
                 return
+            if self.command_turn is not None and self.command_turn.final_capture:
+                if revision is None or revision == self.local_revision:
+                    return
             if len(self.output) + len(pcm) > MAX_PLAYBACK_BYTES:
                 raise Rejected("Voice playback queue overflowed. Restart guidance.")
             self.output.extend(pcm)
 
-    def clear_playback(self):
+    def clear_playback(self, *, provider_only=False):
         with self.lock:
+            if provider_only and self.local_request is not None:
+                return
             self.output.clear()
 
     def close(self):
@@ -779,6 +874,73 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
                 _emit(emit, "Held command recognition timed out; no task authorized.")
 
 
+async def _local_receipts(audio, gate, stop, source, emit, synthesizer=None):
+    """Poll one optional local fixed status, never send it to the provider."""
+    if synthesizer is None:
+        synthesizer = synthesize_receipt
+    latest = 0
+    while not stop.is_set() and not gate.closed:
+        try:
+            request = source()
+        except Exception:
+            _emit(emit,"Local receipt status unavailable; read the Result panel.")
+            # This optional lane cannot resolve a broken source by itself;
+            # keep other Live workers active. Never retry its failed source.
+            while not stop.is_set() and not gate.closed:
+                await asyncio.sleep(.1)
+            return
+        if (not _receipt_current(request,gate,stop)
+                or request.revision <= latest or not audio.reserve_receipt(request)):
+            await asyncio.sleep(.05)
+            continue
+        latest = request.revision
+        if not _LOCAL_RECEIPT_WORKER_SLOT.acquire(blocking=False):
+            audio.cancel_receipt(request)
+            _emit(emit,"Local receipt voice busy; read the Result panel.")
+            continue
+        result = queue.Queue(maxsize=1)
+        synth_cancel = threading.Event()
+        def run(req=request, cancellation=synth_cancel, output=result):
+            try:
+                try:
+                    value = synthesizer(req.status,cancellation,language="en")
+                except Exception:
+                    value = None
+                if not cancellation.is_set():
+                    output.put_nowait(value)
+            finally:
+                _LOCAL_RECEIPT_WORKER_SLOT.release()
+        try:
+            try:
+                threading.Thread(target=run,daemon=True,name="aero-local-receipt").start()
+            except BaseException:
+                _LOCAL_RECEIPT_WORKER_SLOT.release()
+                raise
+            # Underlying synthesize_receipt has its own bounded worker slot;
+            # poll local cancellation independently of COM or provider.
+            deadline = min(request.deadline,time.monotonic()+9.)
+            while _receipt_current(request,gate,stop) and time.monotonic()<deadline:
+                try:
+                    receipt = result.get_nowait()
+                except queue.Empty:
+                    await asyncio.sleep(.02)
+                    continue
+                if (type(receipt) is SpeechReceipt and receipt.status=="completed_synthesis"
+                        and audio.enqueue_receipt(request,receipt.pcm)):
+                    _emit(emit,"Local receipt audio queued; Result panel is authoritative.")
+                else:
+                    audio.cancel_receipt(request)
+                    _emit(emit,"Local receipt speech unavailable; read the Result panel.")
+                break
+            else:
+                audio.cancel_receipt(request)
+        except Exception:
+            audio.cancel_receipt(request)
+        finally:
+            synth_cancel.set()
+        await asyncio.sleep(.05)
+
+
 async def _local_voice_activity(detector, stop, progress, user_event):
     """Independent local VAD signal lane: no remote receive/send required."""
     while not stop.is_set():
@@ -1094,7 +1256,7 @@ async def _speaker(ws, audio, stop, emit, progress, user_event=None, task_lane=N
         if stop.is_set():
             break
         if content.get("interrupted"):
-            audio.clear_playback()
+            audio.clear_playback(provider_only=True)
             continue
         turn = content.get("modelTurn")
         if not turn:
@@ -1131,7 +1293,7 @@ def _setup_profile(frame, user_event, task_lane=None, command_turn=None):
         "+transcription" if user_event is not None else "") + ("+task-review" if task_lane is not None else "") + ("+sealed-command" if command_turn is not None and command_turn.final_capture else "+hold-command" if command_turn is not None else "")
 
 
-async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None, final_command=None, command_model=None):
+async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None, final_command=None, command_model=None, local_receipt=None):
     if stop.is_set():
         return
     stage = "connect"
@@ -1215,6 +1377,8 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                 if final_command is not None:
                     workers.append(asyncio.create_task(_final_commands(
                         command_turn, stop, emit, final_command, command_model, key)))
+                    if local_receipt is not None:
+                        workers.append(asyncio.create_task(_local_receipts(audio,command_turn,stop,local_receipt,emit)))
                 if task_lane is not None and task_lane.outcome is not None:
                     workers.append(asyncio.create_task(_outcomes(ws, stop, task_lane)))
                 if frame_source is not None:
@@ -1247,9 +1411,9 @@ async def _stopper(stop, seconds):
         await asyncio.sleep(0.02)
 
 
-async def _run(model, frame, key, stop, emit, seconds, sd, frame_source, meter=None, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None, final_command=None, command_model=None):
+async def _run(model, frame, key, stop, emit, seconds, sd, frame_source, meter=None, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None, final_command=None, command_model=None, local_receipt=None):
     progress = _Progress()
-    session = asyncio.create_task(_session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model))
+    session = asyncio.create_task(_session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model, local_receipt))
     watcher = asyncio.create_task(_stopper(stop, seconds))
     try:
         done, _ = await asyncio.wait((session, watcher),
@@ -1292,7 +1456,8 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
              command_turn: CommandTurn | None = None,
              final_command: Callable[[FinalVoiceCommand], bool] | None = None,
              command_model: str | None = None,
-             final_consent: bool = False) -> None:
+             final_consent: bool = False,
+             local_receipt: Callable[[], LocalReceiptRequest | None] | None = None) -> None:
     """Run on a worker thread, after explicit one-session remote/media consent.
 
     Optional user_event additionally requires explicit transcription consent.
@@ -1325,6 +1490,11 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
     current session lease and separately authorized low-risk scope on dispatch.
     A new local hold, Stop or session cancellation invalidates old results.
     No ambient, playback, screen or conversation history goes to the ASR request.
+    Optional local_receipt is a nonblocking fixed-status-only source enabled
+    by explicit local UI consent. It uses an installed supported English
+    Windows voice and the same audio output callback, not Gemini or another
+    speaker device. No receipt text, screenshots or filenames are sent.
+    The local Result panel remains authoritative; synthesis is not playback proof.
     Optional task_outcome additionally requires explicit consent to share only
     the matching call id, terminal status and optional fixed counts/action-kind
     summary. Its nonblocking source is trusted controller output: completed
@@ -1365,13 +1535,14 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
             if (not callable(task_request) or not callable(task_cancel) or not callable(user_event)
                     or (task_outcome is not None and not callable(task_outcome))):
                 raise _failure("task_review_sink", "local", "Task review requires explicit input, review and cancellation callbacks.")
-        final_mode = (final_command is not None or command_model is not None
+        final_mode = (final_command is not None or command_model is not None or local_receipt is not None
                       or final_consent is not False
                       or (type(command_turn) is CommandTurn and command_turn.final_capture))
         if final_mode:
             if (type(command_turn) is not CommandTurn or command_turn.closed
                     or not command_turn.final_capture or not callable(final_command)
                     or command_model != COMMAND_TRANSCRIPT_MODEL or final_consent is not True
+                    or (local_receipt is not None and not callable(local_receipt))
                     or any(x is not None for x in (task_request, task_cancel, task_outcome))):
                 raise _failure("command_capture", "local",
                     "Terminal held-command recognition requires exact local capture, explicit session consent and no provider task tools.")
@@ -1415,7 +1586,7 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
                            "Live audio support is unavailable. Reinstall Aero and check Windows audio support.") from None
         _emit(emit, "Connecting to Gemini Live. Stop cancels this session.")
         try:
-            asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source, meter, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model))
+            asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source, meter, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model, local_receipt))
         except Rejected:
             raise
         except Exception:

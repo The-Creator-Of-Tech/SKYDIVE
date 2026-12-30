@@ -164,3 +164,40 @@ class ActualControllerIngressTests(unittest.TestCase):
         ctl.bar.set_control_result.assert_called_once_with(explanation='Visible heading',source='www.google.com',choices=())
         ctl.command_turn.press();self.assertFalse(ctl._accept_control_result(ctl.media_lease,value))
         ctl.bar.set_control_result.assert_called_once()
+
+    def test_optional_local_receipt_queue_is_exact_enum_once_and_mute_revokes(self):
+        from types import SimpleNamespace
+        from skydive_assist.concurrent_controller import ConcurrentDesktopController
+        from skydive_assist.session_coordinator import ConcurrentSessionCoordinator
+        from skydive_assist.live_guidance import FinalVoiceCommand,LocalReceiptRequest
+        from skydive_assist.command_turn import CommandTurn
+        from skydive_assist.control_runner import ControlResult
+        from skydive_assist.local_receipt_speech import ReceiptSpeechStatus
+        from tests.test_final_voice_command import seal
+        ctl=ConcurrentDesktopController.__new__(ConcurrentDesktopController)
+        ctl.coordinator=ConcurrentSessionCoordinator();ctl.media_lease=ctl.coordinator.start('media')
+        ctl.control_session=ControlSession(authorized=True,approved_apps=('chrome',),allow_provider_frames=True)
+        ctl.control_runner=Mock();ctl.bar=Mock();ctl.bar.set_control_result.return_value=True
+        ctl.control_choices=SimpleNamespace(allow_local_receipt_speech=False)
+        ctl.local_receipt_lock=threading.RLock();ctl.local_receipt_pending=None;ctl.local_receipt_active=None
+        ctl.local_receipt_muted=False;ctl.local_receipt_last_revision=-1;ctl._compose=Mock()
+        ctl.voice_revision=4;ctl.generation=12;ctl.cancel=threading.Event();ctl.stop_requested=False
+        ctl.command_turn=CommandTurn(final_capture=True)
+        rev=seal(ctl.command_turn);turn=ctl.command_turn.take_sealed()
+        self.assertTrue(ctl.command_turn.complete_final(turn,'What is visible?'))
+        dto=FinalVoiceCommand(rev,'What is visible?')
+        result=ControlResult((),'Untrusted page text',summary='Untrusted private-looking content',source='www.google.com')
+        value=(ctl.control_session,ctl.control_runner,dto,4,12,result)
+        self.assertTrue(ctl._accept_control_result(ctl.media_lease,value))
+        self.assertIsNone(ctl._take_local_receipt(ctl.media_lease,ctl.control_session,ctl.command_turn))
+        ctl.control_choices.allow_local_receipt_speech=True
+        self.assertTrue(ctl._accept_control_result(ctl.media_lease,value))
+        req=ctl._take_local_receipt(ctl.media_lease,ctl.control_session,ctl.command_turn)
+        self.assertIs(type(req),LocalReceiptRequest);self.assertIs(req.status,ReceiptSpeechStatus.EXPLANATION_READY)
+        self.assertEqual(req.revision,rev);self.assertFalse(req.cancel.is_set())
+        self.assertIsNone(ctl._take_local_receipt(ctl.media_lease,ctl.control_session,ctl.command_turn))
+        self.assertTrue(ctl._accept_control_result(ctl.media_lease,value))
+        self.assertIsNone(ctl._take_local_receipt(ctl.media_lease,ctl.control_session,ctl.command_turn))
+        self.assertTrue(ctl.control_local_mute(True));self.assertTrue(req.cancel.is_set())
+        self.assertTrue(ctl.control_local_mute(False))
+        self.assertIsNone(ctl._take_local_receipt(ctl.media_lease,ctl.control_session,ctl.command_turn))

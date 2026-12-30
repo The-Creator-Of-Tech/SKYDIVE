@@ -34,7 +34,10 @@ browser and new-document native adapters, result readback, and local Stop.
    save or structurally mutate. A separately consented fresh selected frame
    is re-observed after model explanation; changed pixels/source revoke it.
    The local, scrollable Result tab shows source-qualified model text, not a
-   native success or spoken-result receipt. Only an explicit public summary
+   native success or factual verification receipt. Optional local speech
+   remains off unless explicitly consented for this Control session; it may
+   announce only fixed status enums (e.g. explanation ready), never arbitrary
+   model-generated text, filenames or URLs. Only an explicit public summary
    request can retain text for a later separately authorized new-file save.
    Factual accuracy is not independently established by source/digest binding.
 7. Request saving the earlier summary into new Notepad. Existing native broker
@@ -69,11 +72,20 @@ authorized. No mixed structural and browser/editor grants.
 | Fresh selected public visible page source-bound model summary | Implemented but unverified with real provider/current external desktop |
 | Actual native Notepad new-file readback through connected control lane | Implemented but end-to-end unverified |
 | Correction / Stop / outer cancellation | Connected local tests; full voice and physical desktop acceptance unverified |
-| Continuous two-way actual speech with verified task-result narration | Partial: held speech and conversational Live output; verified task feedback local only. No extra transmission of private result text |
+| Continuous two-way actual speech with verified task-result narration | Partial: optional local fixed-status SAPI PCM through existing single speaker path, default off; no arbitrary model/page/receipt text sent to speech provider, no claimed audible proof, full natural task narration unverified |
 | Read-only deliberate selected-app screen explanation | Implemented with exact reviewed PNG/identity and separate provider frame consent; no desktop input and no retained writable summary; actual provider/interactive acceptance unverified |
 | Reusable exact known-app structural planning/native broker | Implemented but unverified with actual provider and ordinary interactive desktop; bounded explicit structural verbs only |
 | Continuous desktop observation across arbitrary apps, passive unheld command authority, unrestricted application control | Missing / outside current approved scope |
 | Real installed blind tasks / full parity | Blocked pending interactive standard-user Windows and current authorized provider access |
+
+Optional Windows local receipt speech uses only installed supported Microsoft
+SAPI voices and 24 kHz mono 16-bit memory PCM. The separate hosted SAPI smoke
+checks actual nonzero raw PCM synthesis; it is **not** proof of audible
+playback, an attached audio endpoint, or Hindi/Hinglish voice quality. No
+voice download or cloud TTS fallback. Existing Live audio device and held
+command gate arbitrate playback; a new deliberate press, Mute, Stop or expiry
+invalidates pending receipt audio. Samples already handed to an audio device
+cannot be recalled.
 
 Portable tests explicitly use synthetic provider/native fixtures, not evidence
 of actual voice-controlled external tasks. Hosted Windows package lifecycle is

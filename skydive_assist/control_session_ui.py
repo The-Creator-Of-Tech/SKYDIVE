@@ -30,6 +30,7 @@ class ControlSessionChoices:
     applications: tuple[str, ...]
     domains: tuple[str, ...]
     selected_structural: bool = False
+    allow_local_receipt_speech: bool = False
 
     @property
     def max_tasks(self):
@@ -61,13 +62,14 @@ def _bounded_int(value, lo, hi):
 
 def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   chrome, notepad, hosts, path_exists=os.path.lexists,
-                  selected_structural=False, selected_structural_label=None):
+                  selected_structural=False, selected_structural_label=None,
+                  allow_local_receipt_speech=False):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
     public network eligibility, provider authorization or native scope.
     """
-    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural)):
+    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech)):
         raise Rejected("Invalid authorization choices.")
     if not voice:
         raise Rejected("Explicitly allow deliberate held-command speech before arming.")
@@ -97,7 +99,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  _bounded_int(commands, 1, 20),
                                  _bounded_int(actions, 1, 64),
                                  frames and (chrome or selected_structural), voice, selected, domains,
-                                 selected_structural)
+                                 selected_structural, allow_local_receipt_speech)
 
 
 def _eligible_label(label):
@@ -221,6 +223,12 @@ def review_control_session(parent, *, initial_directory=None,
         text="Allow fresh frames and visible text from the approved selected targets to Gemini").pack(anchor="w")
     label("Only the current approved public Chrome or exact reviewed structural target can be observed and shared; this may expose its visible content. No whole desktop, saved files, unrelated windows or private login screens are authorized.")
 
+    label("Optional local spoken status", headline=True)
+    local_speech = tk.BooleanVar(master=dialog, value=False)
+    ttk.Checkbutton(body, variable=local_speech,
+        text="Speak locally verified status on this device").pack(anchor="w")
+    label("Uses fixed English status phrases and an installed Windows voice, if available. No page or model text, and no extra provider disclosure. A new Hold-to-talk, Mute or Stop cancels local playback. Off by default.")
+
     selected = [None]
 
     def finish(value):
@@ -235,7 +243,8 @@ def review_control_session(parent, *, initial_directory=None,
                                   frames=frames.get(), chrome=chrome.get(),
                                   notepad=notepad.get(), hosts=hosts.get(),
                                   selected_structural=structural.get(),
-                                  selected_structural_label=selected_structural_label)
+                                  selected_structural_label=selected_structural_label,
+                                  allow_local_receipt_speech=local_speech.get())
         except Rejected as exc:
             status.set(str(exc))
             return

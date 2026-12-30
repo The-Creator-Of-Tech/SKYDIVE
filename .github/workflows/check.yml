@@ -37,6 +37,10 @@ jobs:
           python-version: '3.12'
       - shell: pwsh
         run: ./install.ps1
+      - name: Actual local Windows SAPI fixed receipt memory synthesis (not audible proof)
+        env:
+          AERO_TEST_LOCAL_RECEIPT_SAPI: "1"
+        run: ./.venv/Scripts/python.exe -m unittest discover -s tests -p test_local_receipt_speech.py -v
 
   windows-legacy-regression:
     # Historical practice fixtures are retained and their real failures are

@@ -66,9 +66,10 @@ class FloatingStateTests(unittest.TestCase):
             ("First tutorial", "Second tutorial https://docs.python.org/private", "तीसरा"))
         self.assertIn(explanation,value)
         self.assertIn("Source: docs.python.org",value)
-        self.assertIn("1. First tutorial\n2. Second tutorial [address omitted]\n3. तीसरा",value)
+        self.assertIn("• First tutorial\n• Second tutorial [address omitted]\n• तीसरा",value)
         self.assertNotIn("/private",value)
         self.assertIn("not buttons",value)
+        self.assertIn("Unranked list",value)
         self.assertIn("Not proof of an action or a spoken reply",value)
 
     def test_control_result_rejects_unbounded_or_malformed_fields(self):
@@ -154,6 +155,32 @@ class FloatingStateTests(unittest.TestCase):
         bar._hold_available=False
         bar._hold_press("mouse")
         self.assertEqual(len(events),4)
+
+    def test_local_mute_dispatch_never_creates_authority_or_claims_state(self):
+        seen=[]
+        bar=f.FloatingBar.__new__(f.FloatingBar)
+        bar._closed=False
+        bar._state=f._BarState()
+        bar._callbacks={"local_mute":lambda val:seen.append(val), "stop":lambda:seen.append("stop")}
+        bar._receipt_voice_authorized=False
+        bar._receipt_voice_muted=True
+        bar._state.control_active=True
+        self.assertFalse(bar._toggle_local_mute())
+        self.assertEqual(seen,[])
+        bar.set_local_receipt_voice(authorized=True,muted=False)
+        bar._toggle_local_mute()
+        self.assertEqual(seen,[True])
+        self.assertFalse(bar._receipt_voice_muted)  # Controller must report state.
+        bar.set_local_receipt_voice(True,True)
+        bar._toggle_local_mute()
+        self.assertEqual(seen,[True,False])
+        bar._state.control_active=False
+        bar.set_local_receipt_voice(True,False)
+        self.assertFalse(bar._receipt_voice_authorized)
+        self.assertTrue(bar._receipt_voice_muted)
+        self.assertFalse(bar._toggle_local_mute())
+        with self.assertRaises(ValueError):
+            bar.set_local_receipt_voice(1,False)
 
     def test_waveform_display_is_monotonic_scaling_of_real_samples(self):
         levels = [0, .002, .02, .1, .5, 1]
@@ -256,8 +283,9 @@ class NativeFloatingTests(unittest.TestCase):
         self.assertTrue(self.bar.result_text.winfo_viewable())
         self.assertEqual(str(self.bar.result_text.cget("state")),"disabled")
         value=self.bar.result_text.get("1.0","end")
-        self.assertIn("Visible details "*40,value)
-        self.assertIn("1. First\n2. Second",value)
+        self.assertIn(("Visible details "*40).strip(),value)
+        self.assertEqual(value.count("Visible details"),40)
+        self.assertIn("• First\n• Second",value)
         self.assertEqual(self.events,[])
         self.assertTrue(self.bar.control_button.winfo_viewable())
         self.assertTrue(self.bar.privacy_label.winfo_viewable())
@@ -265,6 +293,43 @@ class NativeFloatingTests(unittest.TestCase):
         self.assertNotIn("Visible details",self.bar.result_text.get("1.0","end"))
         self.assertEqual(str(self.bar.result_tab.cget("state")),"disabled")
         self.assertEqual(self.bar._tab,"history")
+
+    def test_native_status_mute_visible_only_during_current_control_grant(self):
+        def record(name):
+            return lambda *args:self.events.append((name,args))
+        other=f.FloatingBar(self.root,record("submit"),record("mic"),record("stop"),
+                            record("settings"),record("restore"),record("capture"),record("live"),
+                            on_control=record("control"),on_local_mute=record("local_mute"))
+        def close():
+            if not other._closed:
+                other.set_control_session(False)
+                other.set_status("Stopped","stopped")
+                other.close()
+        self.addCleanup(close)
+        other.show()
+        self.root.update()
+        self.assertFalse(other.local_mute_button.winfo_viewable())
+        other.set_control_session(True)
+        self.root.update()
+        self.assertTrue(other.local_mute_button.winfo_viewable())
+        self.assertEqual(other.local_mute_button.cget("text"),"Local status off")
+        self.assertEqual(str(other.local_mute_button.cget("state")),"disabled")
+        other.local_mute_button.invoke()
+        self.assertEqual(self.events,[])
+        other.set_local_receipt_voice(True,False)
+        other.local_mute_button.invoke()
+        self.assertEqual(self.events,[("local_mute",(True,))])
+        self.assertEqual(other.local_mute_button.cget("text"),"Mute status")
+        other.set_local_receipt_voice(True,True)
+        other.local_mute_button.invoke()
+        self.assertEqual(self.events[-1],("local_mute",(False,)))
+        self.root.update()
+        self.assertTrue(other.privacy_label.winfo_viewable())
+        self.assertTrue(other.control_button.winfo_viewable())
+        self.assertTrue(other._buttons["stop"].winfo_viewable())
+        other.set_control_session(False)
+        self.root.update()
+        self.assertFalse(other.local_mute_button.winfo_viewable())
 
     def test_native_held_control_only_visible_while_grant_active(self):
         def record(name):

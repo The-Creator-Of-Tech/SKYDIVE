@@ -154,6 +154,32 @@ class CommandTurn:
         with self._lock:
             return self._state in {"held", "draining", "failed", "closed"}
 
+    def provider_playback_revision(self):
+        """Final mode provider PCM belongs only to a released local turn."""
+        with self._lock:
+            return self._revision if self._final_capture and self._state == "review" else None
+
+    def reserve_playback(self, *, revision=None, local=False):
+        """Atomically mark imminent device playback before copying PCM.
+
+        A competing local press must see the quiet-period marker and cannot
+        open mic capture. A previously held/draining turn wins instead and
+        no new audio is submitted. Already delivered driver PCM cannot be
+        recalled. Local receipts require a currently recognized final turn.
+        """
+        with self._lock:
+            if self._state in {"held","draining","failed","closed"}:
+                return False
+            if self._final_capture:
+                if type(revision) is not int or self._state != "review" or revision != self._revision:
+                    return False
+                if local and self._final_text is None:
+                    return False
+            elif local:
+                return False
+            self._last_playback = self._clock()
+            return True
+
     def note_playback(self):
         """Called only when the audio callback actually emits model PCM."""
         with self._lock:

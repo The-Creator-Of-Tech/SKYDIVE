@@ -129,8 +129,8 @@ def _control_result_text(explanation=None, source=None, choices=()):
     if explanation:
         sections.append(explanation)
     if titles:
-        sections.append("Visible approved titles at the last observation (may now have changed). These are text only, not buttons; no result has been chosen here. Give a new deliberate instruction to choose one by its title.")
-        sections.append("\n".join(f"{i}. {title}" for i, title in enumerate(titles, 1)))
+        sections.append("Visible approved titles at the last observation (may now have changed). Unranked list; these are text only, not buttons, and no result has been chosen here. Give a new deliberate instruction to choose one by its title.")
+        sections.append("\n".join(f"• {title}" for title in titles))
     return "\n\n".join(sections)
 
 
@@ -222,19 +222,22 @@ class FloatingBar:
     def __init__(self, root, on_submit, on_mic, on_stop, on_settings, on_restore,
                  on_capture, on_live, *, on_approve=None, on_reject=None,
                  on_select=None, on_guide=None, on_use_heard=None, on_control=None,
-                 on_control_press=None, on_control_release=None, on_control_abort=None):
+                 on_control_press=None, on_control_release=None, on_control_abort=None,
+                 on_local_mute=None):
         self.root = root
         self._callbacks = {
             "submit": on_submit, "mic": on_mic, "stop": on_stop,
             "settings": on_settings, "restore": on_restore, "capture": on_capture,
             "live": on_live, "approve": on_approve, "reject": on_reject,
             "select": on_select, "guide": on_guide, "heard": on_use_heard,
-            "control": on_control,
+            "control": on_control, "local_mute": on_local_mute,
         }
         hold_callbacks = (on_control_press, on_control_release, on_control_abort)
         self._hold_callbacks = hold_callbacks if all(callable(fn) for fn in hold_callbacks) else None
         self._held_input = None
         self._hold_available = False
+        self._receipt_voice_authorized = False
+        self._receipt_voice_muted = True
         self._state = _BarState()
         self._history = ()
         self._control_result = None
@@ -399,6 +402,10 @@ class FloatingBar:
         self.privacy_label.pack(side="right")
         self.status_label = tk.Label(footer, bg=SHELL, fg=MUTED,
                                      width=1, anchor="w", font=("Segoe UI",9))
+        if self._callbacks["local_mute"] is not None:
+            self.local_mute_button = self._button(footer, "Local status off",
+                command=self._toggle_local_mute)
+            self.local_mute_button.configure(state="disabled")
         self.status_label.pack(side="left", fill="x", expand=True, padx=(7,2))
 
     def _build_expansion(self):
@@ -730,7 +737,10 @@ class FloatingBar:
         if not active:
             self._hold_available = False
             self.clear_control_result()
+            self._receipt_voice_authorized = False
+            self._receipt_voice_muted = True
         self._sync_hold_control()
+        self._sync_local_voice_control()
         caption = _single_line(status, 180)
         self.control_status_label.configure(
             text=("Control authorized: " if active else "Control off: ") +
@@ -747,6 +757,42 @@ class FloatingBar:
                 if active else "No pending action. Nothing executes without approval.")
         self._render_state()
         self._finish_pending_if_inactive()
+
+    def _toggle_local_mute(self):
+        if (self._closed or not self._state.control_active
+                or not self._receipt_voice_authorized):
+            return False
+        try:
+            return self._callbacks["local_mute"](not self._receipt_voice_muted)
+        except Exception:
+            # Failure is not proof of muting; ask the controller to stop.
+            self._invoke("stop")
+            return False
+
+    def _sync_local_voice_control(self):
+        if not hasattr(self,"local_mute_button"):
+            return
+        button = self.local_mute_button
+        if not self._state.control_active:
+            button.pack_forget()
+            return
+        if not button.winfo_manager():
+            button.pack(side="right", padx=(4,0), before=self.status_label)
+        if not self._receipt_voice_authorized:
+            button.configure(text="Local status off", state="disabled")
+        else:
+            button.configure(text="Unmute status" if self._receipt_voice_muted else "Mute status",
+                             state="normal")
+
+    def set_local_receipt_voice(self, authorized, muted):
+        """Controller's receipt-speech consent/mute state, not playback state."""
+        if self._closed:
+            return
+        if type(authorized) is not bool or type(muted) is not bool:
+            raise ValueError("Local receipt-speech state must use exact booleans.")
+        self._receipt_voice_authorized = authorized and self._state.control_active
+        self._receipt_voice_muted = muted or not self._receipt_voice_authorized
+        self._sync_local_voice_control()
 
     def set_current_status(self,live,task):
         """Current state is separate from timestamped historical activity."""

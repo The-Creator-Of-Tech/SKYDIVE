@@ -24,6 +24,11 @@ class ConcurrentDesktopController(DesktopController):
         self.control_runner=None
         self.control_final_pending=None
         self.control_choices=None
+        self.local_receipt_lock=threading.RLock()
+        self.local_receipt_pending=None
+        self.local_receipt_active=None
+        self.local_receipt_muted=True
+        self.local_receipt_last_revision=-1
         self.command_turn=None
         self.command_revision=None
         self.coordinator=ConcurrentSessionCoordinator()
@@ -372,6 +377,9 @@ class ConcurrentDesktopController(DesktopController):
                     output_parents=_parent_snapshot(selected) if selected else None)
             self.control_choices=choices
             self.control_session=scope
+            self._cancel_local_receipt()
+            self.local_receipt_muted=not choices.allow_local_receipt_speech
+            self.local_receipt_last_revision=-1
             if not self.live(control=True):
                 self._close_control()
                 return False
@@ -382,11 +390,94 @@ class ConcurrentDesktopController(DesktopController):
             self._display("error",str(exc))
             return False
 
+    def _local_receipt_authorized(self):
+        scope=getattr(self,"control_session",None)
+        choices=getattr(self,"control_choices",None)
+        return (scope is not None and scope.remaining_seconds>0 and
+                getattr(choices,"allow_local_receipt_speech",False) is True and not self.stop_requested)
+
+    def _cancel_local_receipt(self):
+        lock=getattr(self,"local_receipt_lock",None)
+        if lock is None:
+            return
+        with lock:
+            active=self.local_receipt_active
+            if active is not None:
+                active.cancel.set()
+            self.local_receipt_pending=None
+            self.local_receipt_active=None
+
+    def control_local_mute(self,muted):
+        """Only local UI mute. Unmute never creates new speech authority."""
+        if type(muted) is not bool or not self._local_receipt_authorized():
+            return False
+        with self.local_receipt_lock:
+            self.local_receipt_muted=muted
+            if muted:
+                self._cancel_local_receipt()
+        self._compose()
+        return True
+
+    def _queue_local_receipt(self,scope,dto,result,*,presented=False):
+        # Only fixed typed, independently earned statuses cross this locally
+        # owned queue. Never send result.message, page/summary text, URL or a
+        # model-selected phrase to synthesis. No full objective claim.
+        if not self._local_receipt_authorized() or not hasattr(self,"local_receipt_lock"):
+            return False
+        from .local_receipt_speech import ReceiptSpeechStatus
+        from .live_guidance import LocalReceiptRequest
+        from .control_runner import ControlResult
+        if (type(result) is not ControlResult or scope is not self.control_session
+                or type(result.verified_actions) is not tuple
+                or any(type(x) is not str for x in result.verified_actions)):
+            return False
+        if result.saved is True and "save" in result.verified_actions:
+            status=ReceiptSpeechStatus.SAVED_VERIFIED
+        elif result.source is not None and result.choices:
+            if presented is not True:
+                return False
+            status=ReceiptSpeechStatus.CLARIFICATION_NEEDED
+        elif result.source is not None and result.summary:
+            if presented is not True:
+                return False
+            status=ReceiptSpeechStatus.EXPLANATION_READY
+        elif result.verified_actions and all(x in {"launch","search","open_link","draft","save","scroll","expand","collapse","focus","wait","switch"} for x in result.verified_actions):
+            status=ReceiptSpeechStatus.VERIFIED_STEPS
+        else:
+            return False
+        with self.local_receipt_lock:
+            gate=self.command_turn
+            if (self.local_receipt_muted or gate is None or not gate.valid_final(dto.revision,dto.transcript)
+                    or not self._local_receipt_authorized() or dto.revision<=self.local_receipt_last_revision):
+                return False
+            self._cancel_local_receipt()
+            request=LocalReceiptRequest(dto.revision,status,threading.Event(),scope.deadline)
+            self.local_receipt_last_revision=dto.revision
+            self.local_receipt_active=request
+            self.local_receipt_pending=request
+            return True
+
+    def _take_local_receipt(self,lease,scope,gate):
+        """Called by actual Live media lane; one current request only."""
+        with self.local_receipt_lock:
+            request=self.local_receipt_pending
+            self.local_receipt_pending=None
+            if request is None:
+                return None
+            if (scope is not self.control_session or lease is not self.media_lease or gate is not self.command_turn
+                    or gate is None or not self.coordinator.current(lease) or self.local_receipt_muted or not self._local_receipt_authorized()
+                    or request.cancel.is_set() or not gate.valid_final(request.revision)):
+                request.cancel.set()
+                return None
+            return request
+
     def _close_control(self):
         """Revoke immediately, only dispose native targets after workers stop."""
+        self._cancel_local_receipt()
         scope=getattr(self,"control_session",None)
         if scope is not None:
             scope.close()
+        self.local_receipt_muted=True
         self.control_final_pending=None
         if hasattr(self.bar,"clear_control_result"):
             self.bar.clear_control_result()
@@ -408,7 +499,7 @@ class ConcurrentDesktopController(DesktopController):
         return True
 
     def _accept_control_result(self,lease,value):
-        """Local UI-only result; never a new action, speech or provider send."""
+        """Local UI result; only fixed optional local status speech, never a new action or provider send."""
         from .control_runner import ControlResult
         scope,runner,dto,revision,generation,result=value
         gate=getattr(self,"command_turn",None)
@@ -419,7 +510,11 @@ class ConcurrentDesktopController(DesktopController):
                 or gate is None or not gate.valid_final(dto.revision,dto.transcript)
                 or type(result) is not ControlResult):
             return False
-        return self.bar.set_control_result(explanation=result.summary,source=result.source,choices=result.choices)
+        displayed=False
+        if result.source is not None and (result.summary or result.choices):
+            displayed=self.bar.set_control_result(explanation=result.summary,source=result.source,choices=result.choices)
+        queued=self._queue_local_receipt(scope,dto,result,presented=displayed is True)
+        return displayed or queued
 
     def _dispatch_control_final(self):
         pending=self.control_final_pending
@@ -455,8 +550,7 @@ class ConcurrentDesktopController(DesktopController):
                     emit=lambda phase,msg:self._emit(generation,phase,msg))
                 if type(result) is not ControlResult or cancel.is_set() or not current():
                     return False
-                if result.source is not None and (result.summary or result.choices):
-                    self.media_events.put((lease,"control_result",(scope,runner,dto,revision,generation,result)))
+                self.media_events.put((lease,"control_result",(scope,runner,dto,revision,generation,result)))
                 self._emit(generation,"idle",result.message)
                 return False  # Verified steps are not an independently proven entire objective.
             finally:
@@ -467,6 +561,7 @@ class ConcurrentDesktopController(DesktopController):
             scope.revoke_command()
 
     def _manual_takeover(self):
+        self._cancel_local_receipt()
         scope=getattr(self,"control_session",None)
         if scope is not None:
             scope.revoke_command()
@@ -475,6 +570,7 @@ class ConcurrentDesktopController(DesktopController):
             self._invalidate_action()
 
     def emergency_stop(self):
+        self._cancel_local_receipt()
         scope=getattr(self,"control_session",None)
         if scope is not None:
             scope.close()
@@ -498,6 +594,7 @@ class ConcurrentDesktopController(DesktopController):
         Exact input recognition remains a review, not desktop authority.
         """
         from .live_guidance import LiveUserEvent
+        self._cancel_local_receipt()  # even a press refused due to recent playback revokes queued local PCM
         gate=getattr(self,"command_turn",None)
         lease=getattr(self,"media_lease",None)
         if (gate is None or gate.closed or not self.coordinator.current(lease)
@@ -530,6 +627,7 @@ class ConcurrentDesktopController(DesktopController):
         return "break"
 
     def _command_abort(self):
+        self._cancel_local_receipt()
         # Losing the deliberate local hold cannot leave an open mic turn.
         if getattr(self,"command_revision",None) is not None:
             self.command_revision=None
@@ -910,12 +1008,14 @@ class ConcurrentDesktopController(DesktopController):
                 def status(msg):
                     lower=msg.lower()
                     phase=("idle" if any(x in lower for x in ("stopped","session ended","time limit reached","guidance reached"))
-                           else "listening" if any(x in lower for x in ("microphone active","guidance active","audio active","voice reply received","microphone pcm sent","held command","final held"))
+                           else "listening" if any(x in lower for x in ("microphone active","guidance active","audio active","voice reply received","microphone pcm sent","held command","final held","local receipt","local status"))
                            else "connecting")
                     self.media_events.put((lease,phase,msg))
                 from .remote_dictation import COMMAND_TRANSCRIPT_MODEL
                 final_args=({"final_command":lambda dto:self._on_final_command(lease,dto),
                              "command_model":COMMAND_TRANSCRIPT_MODEL,"final_consent":True} if control else {})
+                if control and getattr(self.control_choices,"allow_local_receipt_speech",False) is True:
+                    final_args["local_receipt"]=lambda:self._take_local_receipt(lease,control_scope,command_gate)
                 run_live(LIVE_MODEL,initial,lease.cancel,status,seconds=seconds,
                          frame_source=(lambda:self._frame_source(lease)) if attached else None,
                          meter=meter,user_event=(lambda event:self._on_user_event(lease,event)) if transcript else None,
@@ -936,6 +1036,7 @@ class ConcurrentDesktopController(DesktopController):
                 if command_gate is not None:
                     command_gate.close()
                 if control_scope is not None:
+                    self._cancel_local_receipt()
                     control_scope.close()
                     if self.coordinator.cancel_action():
                         self._invalidate_action()
@@ -959,6 +1060,9 @@ class ConcurrentDesktopController(DesktopController):
         active=getattr(self,"control_session",None) is not None
         if hasattr(self.bar,"set_control_session"):
             self.bar.set_control_session(active,("Exact selected app; bounded structural control" if self.control_session.selected_structural else "Isolated public Chrome / new Notepad scope") if active else "")
+        if hasattr(self.bar,"set_local_receipt_voice"):
+            authorized=active and self._local_receipt_authorized()
+            self.bar.set_local_receipt_voice(authorized=authorized,muted=getattr(self,"local_receipt_muted",True))
         if hasattr(self.bar,"set_control_hold_available"):
             self.bar.set_control_hold_available(active and busy and gate is not None and not gate.closed and self.media_phase!="connecting")
         if not busy:

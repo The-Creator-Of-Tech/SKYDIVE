@@ -112,7 +112,8 @@ class DesktopController:
                              on_control=getattr(self,"control_toggle",None),
                              on_control_press=getattr(self,"_command_press",None),
                              on_control_release=getattr(self,"_command_release",None),
-                             on_control_abort=getattr(self,"_command_abort",None))
+                             on_control_abort=getattr(self,"_command_abort",None),
+                             on_local_mute=getattr(self,"control_local_mute",None))
         self.hotkey=EmergencyHotkey(self.emergency_stop)
         hotkey_ok=self.hotkey.start()
         self.panel_requested=threading.Event()
