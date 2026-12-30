@@ -276,6 +276,34 @@ class LocalChoicesTests(unittest.TestCase):
         self.assertTrue(browser_export.direct_file_save)
         self.assertFalse(browser_export.selected_structural_direct_save)
 
+    def test_multi_window_export_requires_explicit_exact_alias_subset(self):
+        folder=r"C:\Users\Test\Output"
+        scope=dict(chrome=False,notepad=False,output_path=None,output_folder=folder,
+                   folder_check=lambda path:path==folder,selected_structural=True,
+                   selected_structural_label="Reader",selected_structural_pair=True,
+                   pinned_structural_label="Clock",selected_structural_direct_save=True)
+        for invalid in ((),("other",),("current window","current window"),
+                        ("pinned window 1",),["current window"],("CURRENT WINDOW",)):
+            with self.subTest(invalid=invalid),self.assertRaises(Rejected):
+                self.choices(**scope,selected_structural_export_aliases=invalid)
+        pair=self.choices(**scope,selected_structural_export_aliases=("pinned window",))
+        self.assertTrue(pair.selected_structural_direct_save)
+        self.assertEqual(pair.selected_structural_export_aliases,("pinned window",))
+        with self.assertRaises(Rejected):
+            self.choices(**dict(scope,selected_structural_direct_save=False),
+                         selected_structural_export_aliases=("pinned window",))
+        numbered=dict(scope,selected_structural_pair=False,pinned_structural_label=None,
+                      selected_structural_set=True,pinned_structural_labels=("Clock","Calculator","Settings"))
+        self.assertEqual(self.choices(**numbered,selected_structural_export_aliases=("current window","pinned window 3")).selected_structural_export_aliases,
+                         ("current window","pinned window 3"))
+        with self.assertRaises(Rejected):
+            self.choices(**numbered,selected_structural_export_aliases=("pinned window",))
+        unified=dict(numbered,chrome=True,unified_control=True,unified_browser_frames=True,unified_selected_frames=True)
+        self.assertTrue(self.choices(**unified,selected_structural_export_aliases=("pinned window 2",)).unified_control)
+        with self.assertRaises(Rejected):
+            self.choices(**dict(unified,direct_file_save=True),
+                         selected_structural_export_aliases=("pinned window 2",))
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",
@@ -465,8 +493,25 @@ class ActualConsentModalTests(unittest.TestCase):
             self.assertIn("disabled",live.state())
             self.assertNotIn("selected",live.state())
             pair.invoke()
-            self.assertIn("disabled",direct.state())
+            # Changing the window grant revokes prior singleton export.
+            self.assertNotIn("disabled",direct.state())
             self.assertNotIn("selected",direct.state())
+            self.assertIn("disabled",folder.state())
+            current_export=find(ttk.Checkbutton,"Allow summary export from current window:")
+            pinned_export=find(ttk.Checkbutton,"Allow summary export from pinned window:")
+            self.assertIn("disabled",current_export.state())
+            direct.invoke()
+            self.assertNotIn("disabled",current_export.state())
+            self.assertNotIn("selected",current_export.state())
+            self.assertNotIn("selected",pinned_export.state())
+            self.assertIn("disabled",folder.state())
+            pinned_export.invoke()
+            self.assertIn("selected",pinned_export.state())
+            self.assertNotIn("disabled",folder.state())
+            self.assertIn("disabled",live.state())
+            pair.invoke()
+            self.assertNotIn("selected",direct.state())
+            self.assertNotIn("selected",pinned_export.state())
             self.assertIn("disabled",folder.state())
             cancel.invoke()
         self._modal_interaction(interact,selected_structural_label="Reviewed Reader",

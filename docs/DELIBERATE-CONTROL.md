@@ -338,14 +338,38 @@ boundaries. Real owned activation is separately tested across four approved
 HWNDs and a fifth unrelated HWND through actual Windows foreground helper,
 not proof of external selected-app parity or actual voice-driven execution.
 
-### Selected ordinary app summary export (separate single-app scope)
+### Selected ordinary app and reviewed-set summary export
+
+The single-app flow below also supports an exact 2–4 member reviewed window
+set in the explicitly selected export mode. A distinct local checkbox for each
+eligible alias grants export permission only for the chosen source subset.
+The selected set can be used alone or as the selected lane in the unified
+session (one output-capable lane total). This special mode permits read-only
+explanation, explicit summary and exact directed approved-window switches only;
+ordinary structural mutation remains in the distinct ordinary set mode.
+
+Each explicitly requested summary is retained locally with its exact native
+alias, identity, verified semantic/PNG state, independent strictly later source
+capture timestamp and text digest. Verified window switching preserves other
+source-local summaries without capturing or transferring inactive sources. A
+generic explanation does not retain export authority and clears only its
+active alias; an unconsented alias cannot request export summary. Direct save
+uses only the current exact approved alias, reobserves that same source, and
+accepts a distinct later current-source observation plus actual pinned native
+file readback. Unknown/changed/stale/uncertain target or physical takeover
+invalidates affected authority; no automatic inactive source reuse or
+substitution. One shared new file, no editor fallback or overwrite. No
+multi-source aggregate or semantic comparison is implemented here.
+
+The single-app form has no numbered aliases:
 
 This separate default-off mode uses one exact locally reviewed known ordinary
 app, explicit task-specific provider frame consent, and one explicitly chosen
 existing ordinary local folder. It is intentionally read-only except the
-single exact new-file save. It cannot combine with Chrome/Notepad grants,
-structural input, multi-window sets, ambient continuation or continuous frame
-sharing. The user deliberately requests `Summarize this visible content`, then
+single exact new-file save. In the standalone form there is no browser/editor
+scope; in unified mode the separately authorized browser lane has no second
+output grant. This export mode does not allow structural input, ambient
+continuation or continuous frame sharing. The user deliberately requests `Summarize this visible content`, then
 `Save summary directly as learning notes.txt` (safe literal `.txt` name).
 Generic screen explanations or teaching are never retained for export.
 

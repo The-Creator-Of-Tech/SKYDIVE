@@ -45,6 +45,7 @@ class ControlSessionChoices:
     unified_control: bool = False
     unified_selected_frames: bool = False
     unified_browser_frames: bool = False
+    selected_structural_export_aliases: tuple[str,...] = ()
 
     @property
     def max_tasks(self):
@@ -114,7 +115,8 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   selected_structural_pair=False, pinned_structural_label=None,
                   selected_structural_set=False, pinned_structural_labels=(),
                   selected_structural_direct_save=False, unified_control=False,
-                  unified_selected_frames=False, unified_browser_frames=False):
+                  unified_selected_frames=False, unified_browser_frames=False,
+                  selected_structural_export_aliases=()):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
@@ -133,11 +135,22 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
         raise Rejected("Separate unified frame consent requires explicit unified mode.")
     if selected_structural_direct_save:
         if (not selected_structural or not frames or (chrome and not unified_control) or notepad
-                or direct_file_save or selected_structural_pair or selected_structural_set
-                or allow_live_scoped_frames or allow_followup_reply):
-            raise Rejected("Selected-app direct summary requires one explicitly reviewed ordinary app, approved frames, no other app or continuous/reply mode.")
+                or direct_file_save or allow_live_scoped_frames or allow_followup_reply):
+            raise Rejected("Selected-app direct summary requires explicitly reviewed ordinary app scope, approved frames, no other output lane or continuous/reply mode.")
         if output_path is not None or output_folder is None or not folder_check(output_folder):
             raise Rejected("Selected-app direct summary requires one exact existing dedicated output folder.")
+    if type(selected_structural_export_aliases) is not tuple or any(type(alias) is not str for alias in selected_structural_export_aliases):
+        raise Rejected("Selected-app export aliases must be exact local selections.")
+    if selected_structural_direct_save and (selected_structural_pair or selected_structural_set):
+        allowed_aliases=("current window","pinned window") if selected_structural_pair else (
+            ("current window",)+tuple(f"pinned window {i}" for i in range(1,len(pinned_structural_labels)+1))
+            if type(pinned_structural_labels) is tuple and 2<=len(pinned_structural_labels)<=3 else ())
+        if (not selected_structural_export_aliases
+                or len(set(selected_structural_export_aliases))!=len(selected_structural_export_aliases)
+                or not set(selected_structural_export_aliases)<=set(allowed_aliases)):
+            raise Rejected("Explicitly select at least one distinct reviewed window alias for export.")
+    elif selected_structural_export_aliases:
+        raise Rejected("Per-window export aliases are only for an explicitly approved multi-window export scope.")
     if selected_structural_pair and selected_structural_set:
         raise Rejected("Choose one exact reviewed window set, not both pair and larger set.")
     if selected_structural_pair:
@@ -209,7 +222,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  hands_free_model_path, allow_live_scoped_frames, allow_followup_reply,
                                  output_folder, direct_file_save, selected_structural_pair,
                                  selected_structural_set, selected_structural_direct_save, unified_control,
-                                 unified_selected_frames, unified_browser_frames)
+                                 unified_selected_frames, unified_browser_frames, selected_structural_export_aliases)
 
 
 def _eligible_label(label):
@@ -403,11 +416,26 @@ def review_control_session(parent, *, initial_directory=None,
     direct_choice.pack(anchor="w")
     label("Off by default. Direct mode requires approved public Chrome frame consent and an explicitly chosen dedicated local folder, with Notepad excluded. Say Save summary directly as learning notes.txt. Creates one new named text file directly from the verified retained summary; no editor fallback, model-chosen filename, overwrite or other file access.")
     structural_direct_choice=None
+    export_alias_controls={}
     if _eligible_label(selected_structural_label):
         structural_direct_choice=ttk.Checkbutton(body,variable=structural_direct,
             text="Optional direct visible-content summary from this exact reviewed app")
         structural_direct_choice.pack(anchor="w")
-        label("Off by default. Requires one exact reviewed ordinary app, only separate approved current-app frame/text sharing, and one existing dedicated folder. This mode replaces normal structural action authority with read-only explanation, explicit visible-content summary and one direct save only: no scroll, focus, other native application input, paired/numbered windows or live-frame sharing. Say Summarize this visible content, then Save summary directly as learning notes.txt. Generic explanations are not retained for export. Visible content may be sensitive; do not share private content. Explicitly name one new .txt only, no editor launch, no fallback, no overwrite or model-selected filename.")
+        label("Off by default. Requires approved reviewed ordinary app scope, separate approved current-app frame/text sharing, and one existing dedicated folder. Replaces normal structural input authority with read-only explanation, exact reviewed alias switching in a set, explicit active-window visible-content summary and one direct save only. No scroll, focus, other native app input or live-frame sharing. Say Summarize this visible content, then Save summary directly as learning notes.txt. Generic explanations and unseen inactive content are never retained for export. Visible content may be sensitive; do not share private content. One new .txt only, no editor, fallback, overwrite or model-selected filename.")
+        alias_labels={}
+        if pinned_structural_labels==() and _eligible_pair_labels(selected_structural_label,pinned_structural_label):
+            alias_labels={"current window":selected_structural_label,"pinned window":pinned_structural_label}
+        elif pinned_structural_label is None and _eligible_set_labels(selected_structural_label,pinned_structural_labels):
+            alias_labels={"current window":selected_structural_label}
+            alias_labels.update({f"pinned window {i}":text for i,text in enumerate(pinned_structural_labels,1)})
+        if alias_labels:
+            label("For multi-window export, separately opt in to each exact reviewed source below. Only the active checked source can create an export summary; no automatic all-window export.")
+            for alias,text in alias_labels.items():
+                approved=tk.BooleanVar(master=dialog,value=False)
+                check=ttk.Checkbutton(body,variable=approved,text="Allow summary export from "+alias+": "+text)
+                check.pack(anchor="w")
+                check.state(["disabled"])
+                export_alias_controls[alias]=(approved,check)
     exact_mode_choice=ttk.Radiobutton(body,text="Choose the exact new filename now (default)",
                     variable=output_mode,value="exact")
     exact_mode_choice.pack(anchor="w")
@@ -457,6 +485,11 @@ def review_control_session(parent, *, initial_directory=None,
     folder_choice=ttk.Button(body,text="Choose existing dedicated folder…",command=choose_folder)
     folder_choice.pack(anchor="w",pady=(2,4))
     changing_output=[False]
+    export_shape=[(False,False)]
+    def clear_export_aliases():
+        for approved,_widget in export_alias_controls.values():
+            approved.set(False)
+
     def output_mode_changed(*_):
         if changing_output[0]:
             return
@@ -467,15 +500,29 @@ def review_control_session(parent, *, initial_directory=None,
             if not direct_eligible and direct_file.get():
                 direct_file.set(False)
                 result_folder.set("")
+            shape=(structural_pair.get(),structural_set.get())
+            if shape!=export_shape[0]:
+                export_shape[0]=shape
+                structural_direct.set(False)
+                clear_export_aliases()
+                result_folder.set("")
+            is_multi=any(shape)
             structural_direct_eligible=(structural.get() and frames.get()
-                and not structural_pair.get() and not structural_set.get()
                 and (not chrome.get() or unified.get()) and not notepad.get() and not direct_file.get()
                 and _eligible_label(selected_structural_label))
             if structural_direct_choice is not None:
                 structural_direct_choice.state(["!disabled"] if structural_direct_eligible else ["disabled"])
             if not structural_direct_eligible and structural_direct.get():
                 structural_direct.set(False)
+                clear_export_aliases()
                 result_folder.set("")
+            for approved,widget in export_alias_controls.values():
+                eligible=structural_direct_eligible and structural_direct.get() and is_multi
+                widget.state(["!disabled"] if eligible else ["disabled"])
+                if not eligible:
+                    approved.set(False)
+            selected_export_ready=(structural_direct_eligible and structural_direct.get()
+                and (not is_multi or any(approved.get() for approved,_ in export_alias_controls.values())))
             is_direct=direct_file.get() or structural_direct.get()
             if is_direct:
                 notepad.set(False)
@@ -484,7 +531,7 @@ def review_control_session(parent, *, initial_directory=None,
             elif not structural.get() or unified.get():
                 notepad_choice.state(["!disabled"])
             enabled=notepad.get() and not is_direct
-            folder_eligible=(direct_eligible and (enabled or direct_file.get())) or (structural_direct_eligible and structural_direct.get())
+            folder_eligible=(direct_eligible and (enabled or direct_file.get())) or selected_export_ready
             if not folder_eligible and output_mode.get()=="folder":
                 output_mode.set("exact")
             folder_mode=output_mode.get()=="folder"
@@ -505,7 +552,12 @@ def review_control_session(parent, *, initial_directory=None,
         output_mode_changed()
     direct_choice.configure(command=direct_changed)
     if structural_direct_choice is not None:
-        structural_direct_choice.configure(command=direct_changed)
+        def select_structural_direct():
+            clear_export_aliases()
+            direct_changed()
+        structural_direct_choice.configure(command=select_structural_direct)
+    for approved,widget in export_alias_controls.values():
+        widget.configure(command=direct_changed)
     for variable in (output_mode,notepad,chrome,frames,structural,structural_pair,structural_set,unified):
         variable.trace_add("write",output_mode_changed)
     output_mode_changed()
@@ -643,6 +695,7 @@ def review_control_session(parent, *, initial_directory=None,
             flag.set(False)
         result_path.set("")
         result_folder.set("")
+        clear_export_aliases()
         output_mode.set("exact")
         hosts.set("www.google.com")
         chrome_choice.state(["!disabled"])
@@ -684,6 +737,7 @@ def review_control_session(parent, *, initial_directory=None,
                                   output_folder=result_folder.get() or None,
                                   direct_file_save=direct_file.get(),
                                   selected_structural_direct_save=structural_direct.get(),
+                                  selected_structural_export_aliases=tuple(alias for alias,(approved,_widget) in export_alias_controls.items() if approved.get()),
                                   unified_control=unified.get(),
                                   unified_selected_frames=unified_selected.get(),
                                   unified_browser_frames=unified_browser.get(),

@@ -98,6 +98,7 @@ class SelectedSwitchPermit:
     destination_identity: object = field(repr=False)
     token: str = field(repr=False)
     cancel: threading.Event = field(repr=False,compare=False)
+    reserved_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -970,6 +971,7 @@ class ControlSession:
                  hands_free_consent=False, allow_reply_slot=False, direct_file_save=False,
                  workspace_identity=None, selected_targets=(), active_selected_alias=None,
                  selected_structural_direct_save=False, selected_summary_source=None,
+                 selected_summary_aliases=(),
                  authority=None, lane=None,
                  clock=time.monotonic):
         if (authorized is not True or type(allow_provider_frames) is not bool or
@@ -984,11 +986,16 @@ class ControlSession:
                                        output_path is not None or output_folder is None or selected_structural or
                                        not _plain(workspace_identity,256))) or
                 type(selected_structural_direct_save) is not bool or
+                type(selected_summary_aliases) is not tuple or
+                any(type(alias) is not str for alias in selected_summary_aliases) or
+                len(set(selected_summary_aliases))!=len(selected_summary_aliases) or
                 (selected_structural_direct_save and (direct_file_save or not selected_structural or approved_apps or approved_hosts or
                     output_path is not None or output_folder is None or not allow_provider_frames or allow_live_frames or
-                    allow_reply_slot or selected_targets or not _plain(workspace_identity,256) or
-                    not _valid_selected_summary_source(selected_summary_source))) or
-                (not selected_structural_direct_save and selected_summary_source is not None) or
+                    allow_reply_slot or not _plain(workspace_identity,256) or
+                    (bool(selected_targets) and (selected_summary_source is not None or not selected_summary_aliases or
+                        not set(selected_summary_aliases).issubset({grant.alias for grant in selected_targets}))) or
+                    (not selected_targets and (selected_summary_aliases or not _valid_selected_summary_source(selected_summary_source))))) or
+                (not selected_structural_direct_save and (selected_summary_source is not None or selected_summary_aliases)) or
                 (not (direct_file_save or selected_structural_direct_save) and workspace_identity is not None) or
                 (allow_live_frames and (not allow_provider_frames or not hands_free_consent or
                                         (not selected_structural and "chrome" not in approved_apps))) or
@@ -1033,7 +1040,8 @@ class ControlSession:
         self._direct_file_save=direct_file_save
         self._selected_structural_direct_save=selected_structural_direct_save
         self._selected_summary_source=selected_summary_source
-        self._selected_summary=None
+        self._selected_summary_aliases=selected_summary_aliases
+        self._selected_summaries={}
         self._selected_summary_pending=None
         self._selected_save_started=None
         self._workspace_identity=workspace_identity
@@ -1107,7 +1115,11 @@ class ControlSession:
     @property
     def selected_structural_direct_save(self): return self._selected_structural_direct_save
     @property
-    def selected_summary_source(self): return self._selected_summary_source
+    def selected_summary_source(self):
+        with self._lock:
+            return self._selected_grant(self._selected_active) if self.paired_selected and self._selected_active in self._selected_summary_aliases else self._selected_summary_source
+    @property
+    def selected_summary_aliases(self):return self._selected_summary_aliases
     @property
     def workspace_identity(self):
         """Exact local pinned adapter key; never include in a provider payload."""
@@ -1172,9 +1184,20 @@ class ControlSession:
             summary=self._selected_summary if self.selected_structural_direct_save else self._summary
             return summary[1] if summary is not None else None
 
+    @property
+    def _selected_summary(self):
+        alias=self._selected_active if self.paired_selected else "current window"
+        return self._selected_summaries.get(alias)
+
+    @_selected_summary.setter
+    def _selected_summary(self,value):
+        alias=self._selected_active if self.paired_selected else "current window"
+        if value is None:self._selected_summaries.pop(alias,None)
+        else:self._selected_summaries[alias]=value
+
     def _selected_summary_matches(self,observation):
         from .agent_session import validate_observation
-        grant=self._selected_summary_source
+        grant=self.selected_summary_source
         if grant is None:return False
         try:
             validate_observation(observation,grant.identity,self._clock())
@@ -1184,7 +1207,7 @@ class ControlSession:
     def invalidate_selected_summary(self):
         """Manual takeover/source loss or uncertain safety invalidates export."""
         with self._lock:
-            self._selected_summary=None
+            self._selected_summaries.clear()
             self._selected_summary_pending=None
             if self.selected_structural_direct_save:self._revoke_locked()
 
@@ -1198,13 +1221,14 @@ class ControlSession:
         if self._command is not None:
             self._command.cancel.set()
         if self._selected_summary_pending is not None or (self.selected_structural_direct_save and self._pending is not None):
-            self._selected_summary=None
+            self._selected_summaries.clear()
         self._selected_summary_pending=None
         self._selected_save_started=None
         if self._selected_switch_pending is not None or self._selected_step_pending is not None:
             # A focus transition or native action may have been dispatched.
             # The exact retained selected-window state cannot silently recover.
             self._selected_pair_valid=False
+            self._selected_summaries.clear()
         self._selected_switch_pending=None
         self._selected_step_pending=None
         if self._claimed and self._pending is not None and self._pending.kind in {"search","open_link","back","launch"}:
@@ -1244,7 +1268,7 @@ class ControlSession:
         self._closed=True
         self._selected_pair_valid=False
         self._summary=None
-        self._selected_summary=None
+        self._selected_summaries.clear()
         self._draft=None
         self._identities.clear()
         self._browser_url=""
@@ -1281,6 +1305,7 @@ class ControlSession:
 
     def _invalidate_selected_pair(self):
         self._selected_pair_valid=False
+        self._selected_summaries.clear()
         self._revoke_locked()
 
     def selected_state_current(self,command,observation):
@@ -1305,12 +1330,14 @@ class ControlSession:
                     source is None or destination is None or source is destination or source.identity!=source_identity or
                     destination.identity!=destination_identity or source_verified is not True or target_verified is not True):
                 raise Rejected("No current exact directed reviewed-window switch is authorized.")
-            if not self._selected_state_matches(source.alias,source_observation):
+            if (not self._selected_state_matches(source.alias,source_observation) or
+                    (self.selected_structural_direct_save and source_observation.captured_at<command.issued_at)):
                 self._invalidate_selected_pair()
                 raise Rejected("Active reviewed source changed; re-arm all selected windows.")
             self._actions+=1
             permit=SelectedSwitchPermit(command.epoch,self._actions,source.alias,destination.alias,
-                                        source.identity,destination.identity,secrets.token_hex(24),command.cancel)
+                                        source.identity,destination.identity,secrets.token_hex(24),command.cancel,
+                                        self._clock() if self.selected_structural_direct_save else None)
             self._selected_switch_pending=permit
             return permit
 
@@ -1326,7 +1353,8 @@ class ControlSession:
         with self._lock:
             if not self.selected_switch_current(permit):
                 raise Rejected("Exact selected-window switch is stale; no result accepted.")
-            if not self._selected_state_matches(permit.destination_alias,actual):
+            if (not self._selected_state_matches(permit.destination_alias,actual) or
+                    (self.selected_structural_direct_save and (permit.reserved_at is None or actual.captured_at<=permit.reserved_at))):
                 self._invalidate_selected_pair()
                 raise Rejected("Destination focus may have changed, but its reviewed state did not verify. Re-arm all selected windows; no provider transfer.")
             self._selected_active=permit.destination_alias
@@ -1482,8 +1510,12 @@ class ControlSession:
                     self._invalidate_selected_pair()
                     raise Rejected("Exact active reviewed read-only target changed; re-arm all selected windows.")
             if self.selected_structural_direct_save:
-                if (target_identity!=self._selected_summary_source.identity or not self._selected_summary_matches(observation) or
-                        observation.captured_at<command.issued_at):
+                source=self.selected_summary_source
+                # Non-export aliases retain ordinary reviewed read-only
+                # explanation only; they do not gain a summary receipt.
+                if (command.selected_summary_only and source is None) or (source is not None and
+                        (target_identity!=source.identity or not self._selected_summary_matches(observation) or
+                         observation.captured_at<command.issued_at)):
                     self.invalidate_selected_summary()
                     raise Rejected("Selected summary source changed; no provider transfer or export.")
                 if command.selected_summary_only:
@@ -1572,7 +1604,8 @@ class ControlSession:
                 raise Rejected("Inactive unified lane cannot consume a command or revoke active work.")
             self._revoke_locked()
             if self.selected_structural_direct_save and (not isinstance(transcript,str) or
-                    _direct_named_summary(_addressed_text(transcript)) is None):
+                    (_direct_named_summary(_addressed_text(transcript)) is None and
+                     _selected_switch_request(_addressed_text(transcript)) is None)):
                 self._selected_summary=None
             if (not self._live() or self._commands>=self.max_commands or self._actions>=self.max_actions or
                     not _plain(transcript,MAX_TRANSCRIPT,multiline=True) or
@@ -1599,6 +1632,8 @@ class ControlSession:
                     raise Rejected("Use one exact paired-window alias switch in a separate command; no mixed or guessed target.")
             teaching_only=_teaching_request(interpreted)
             selected_summary_only=self.selected_structural_direct_save and _selected_summary_request(interpreted)
+            if selected_summary_only and self.selected_summary_source is None:
+                raise Rejected("This exact reviewed window has no explicit summary-export consent.")
             read_only=teaching_only or selected_summary_only or _read_only_request(interpreted)
             back_only=_back_request(interpreted)
             direct_query=_direct_search_query(interpreted)
@@ -1656,7 +1691,7 @@ class ControlSession:
             mixed_back=any(interpreted[m.end():].strip() and _back_request(interpreted[:m.start()]) for m in
                            re.finditer(r"\s+(?:and(?:\s+then)?|then|aur|और|phir|फिर)\s+|[;,.!?]",interpreted,re.I))
             if (not valid or _private_text(transcript) or _mixed_read_only(interpreted) or _mixed_reference(interpreted) or mixed_back or (read_only and not self.allow_provider_frames) or
-                    (self.selected_structural_direct_save and not (read_only or direct_save)) or
+                    (self.selected_structural_direct_save and not (read_only or direct_save or selected_switch_alias is not None)) or
                     (back_only and ("chrome" not in self.approved_apps or self._previous_browser_url in ("","about:blank",self._browser_url))) or
                     (not read_only and not back_only and not reference_only and direct_app is None and selected_switch_alias is None and not verified_correction and not _imperative(interpreted)) or
                     (not read_only and _indirect(interpreted)) or

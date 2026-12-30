@@ -855,6 +855,98 @@ class ControlSessionTests(unittest.TestCase):
         self.assertEqual(self.session.remaining_actions,0)
         with self.assertRaises(Rejected):self.command("Switch to current window")
 
+    def _set_export_ready(self,aliases=("current window","pinned window 1")):
+        targets,grants=self._numbered_set_ready(4)
+        self.session=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,
+            selected_structural=True,selected_targets=grants,active_selected_alias="current window",max_actions=16,
+            max_commands=20,clock=self.clock,selected_structural_direct_save=True,selected_summary_aliases=aliases,
+            output_folder=r"C:\Users\Owner\Desktop",workspace_identity="local-root")
+        return targets,grants
+
+    def _export_switch(self,targets,destination):
+        source=targets[self.session.active_selected_alias];target=targets[destination]
+        c=self.command("Switch to "+destination)
+        p=self.session.reserve_selected_switch(c,source.identity,target.identity,source_observation=source.observe(),source_verified=True,target_verified=True)
+        self.clock.now+=0.01
+        self.assertTrue(self.session.finish_selected_switch(p,target.observe()))
+        self.session.end_addressed_turn(c)
+
+    def test_set_export_per_alias_summary_retention_and_single_exact_file(self):
+        targets,grants=self._set_export_ready()
+        current=targets["current window"];pin=targets["pinned window 1"]
+        first=self._retain_selected_summary(current,"Current-only summary")
+        self._export_switch(targets,"pinned window 1")
+        self.assertIsNone(self.session.summary_text)
+        second=self._retain_selected_summary(pin,"Pinned-only summary")
+        self._export_switch(targets,"pinned window 3")
+        self.assertIsNone(self.session.selected_summary_source)
+        with self.assertRaises(Rejected):self.command("Summarize this visible content")
+        c=self.command("Explain this screen")
+        unapproved=targets["pinned window 3"]
+        self.session.reserve_read_only(c,target_identity=unapproved.identity,observation=unapproved.observe())
+        self.session.end_addressed_turn(c)
+        self.assertIsNone(self.session.summary_text)
+        self._export_switch(targets,"current window")
+        self.assertEqual(self.session.summary_text,first)
+        self._export_switch(targets,"pinned window 1")
+        self.assertEqual(self.session.summary_text,second)
+        c=self.command("Save summary directly as result.txt")
+        path=self.session.save_command_path(c);before=pin.observe()
+        with self.assertRaises(Rejected):self.session.authorize(c,"direct_save","workspace",value=first,url=path,target_verified=True,
+            workspace_identity="local-root",evidence=SelectedSummarySaveEvidence(before))
+        p=self.session.authorize(c,"direct_save","workspace",value=second,url=path,target_verified=True,
+            workspace_identity="local-root",evidence=SelectedSummarySaveEvidence(before))
+        self.session.claim(p);self.clock.now+=0.01;after=pin.observe()
+        self.session.finish(p,DirectSaveEvidence("local-root",WorkspaceEvidence(("result.txt",),"text",len(second.encode()),digest(second)),after))
+        self.session.end_addressed_turn(c)
+        self._export_switch(targets,"current window")
+        with self.assertRaises(Rejected):self.command("Save summary directly as other.txt")
+
+    def test_set_export_generic_clears_active_and_uncertain_switch_clears_all(self):
+        targets,grants=self._set_export_ready()
+        current=targets["current window"];pin=targets["pinned window 1"]
+        self._retain_selected_summary(current,"Current")
+        self._export_switch(targets,"pinned window 1")
+        self._retain_selected_summary(pin,"Pinned")
+        c=self.command("Explain this screen")
+        self.session.reserve_read_only(c,target_identity=pin.identity,observation=pin.observe())
+        self.session.end_addressed_turn(c)
+        self.assertIsNone(self.session.summary_text)
+        self._export_switch(targets,"current window")
+        self.assertEqual(self.session.summary_text,"Current")
+        c=self.command("Switch to pinned window 1")
+        p=self.session.reserve_selected_switch(c,current.identity,pin.identity,source_observation=current.observe(),source_verified=True,target_verified=True)
+        self.session.fail_selected_switch(p)
+        self.assertFalse(self.session._selected_summaries)
+        self.assertIsNone(self.session.active_selected_alias)
+
+    def test_set_export_requires_explicit_alias_subset_and_readonly_mode(self):
+        for aliases in ((),("pinned window 4",),("current window","current window"),["current window"]):
+            with self.subTest(aliases=aliases),self.assertRaises(Rejected):self._set_export_ready(aliases)
+        targets,grants=self._set_export_ready()
+        self._retain_selected_summary(targets["current window"])
+        with self.assertRaises(Rejected):self.command("Scroll down")
+        self.assertIsNone(self.session.summary_text)
+        self._retain_selected_summary(targets["current window"])
+        self.session.invalidate_selected_summary()
+        self.assertFalse(self.session._selected_summaries)
+
+    def test_set_export_switch_rejects_same_tick_or_older_destination_replay(self):
+        for old in (False,True):
+            with self.subTest(old=old):
+                targets,grants=self._set_export_ready()
+                current=targets["current window"];pin=targets["pinned window 1"]
+                self._retain_selected_summary(current,"Source summary")
+                old_target=pin.observe()
+                self.clock.now+=0.1
+                c=self.command("Switch to pinned window 1")
+                p=self.session.reserve_selected_switch(c,current.identity,pin.identity,source_observation=current.observe(),source_verified=True,target_verified=True)
+                self.assertEqual(p.reserved_at,self.clock.now)
+                actual=old_target if old else pin.observe()
+                with self.assertRaises(Rejected):self.session.finish_selected_switch(p,actual)
+                self.assertIsNone(self.session.active_selected_alias)
+                self.assertFalse(self.session._selected_summaries)
+
     def test_numbered_three_window_no_plain_or_unknown_alias_mixed_or_renumber(self):
         targets,grants=self._numbered_set_ready(3)
         for t in ("Switch to pinned window","Switch to pinned window 3","Open pinned window 2",

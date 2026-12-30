@@ -6,14 +6,14 @@ broker. Window selection never comes from model output or a foreground scan.
 from hashlib import sha256
 import threading
 
-from .control_structural import StructuralControlRunner
+from .control_structural import StructuralControlRunner, _await_later_capture_tick
 from .control_runner import ControlResult
 from .agent_session import validate_observation, same_observation, MAX_APPROVAL_AGE
 from .session import Rejected
 
 
 class StructuralControlPairRunner:
-    def __init__(self,scope,pinned,current,*,switch_foreground,planner=None,explainer=None,additional_pins=()):
+    def __init__(self,scope,pinned,current,*,switch_foreground,planner=None,explainer=None,additional_pins=(),direct_output=None):
         if type(additional_pins) is not tuple or not 0<=len(additional_pins)<=2:
             raise Rejected("Only one to three exact reviewed pins are supported.")
         pins=(pinned,)+additional_pins
@@ -21,7 +21,8 @@ class StructuralControlPairRunner:
             raise Rejected("Explicit exact selected-window set and native switch guard required.")
         aliases=("pinned window",) if len(pins)==1 else tuple(f"pinned window {n}" for n in range(1,len(pins)+1))
         entries=tuple(zip(aliases,pins))+(("current window",current),)
-        options={"paired":True}
+        options={"paired":True,"direct_output":direct_output}
+        self.direct_output=direct_output
         if planner is not None:options["planner"]=planner
         if explainer is not None:options["explainer"]=explainer
         self.scope=scope
@@ -43,7 +44,12 @@ class StructuralControlPairRunner:
         if self._closed:return
         self._closed=True
         self.scope.close()
-        for child in self._children.values():child.close()
+        try:
+            for child in self._children.values():child.close()
+        finally:
+            if self.direct_output is not None:
+                self.direct_output.close()
+                self.direct_output=None
 
     # Pair mode intentionally does not grant persistent frame streaming or
     # ambient continuation. Read-only tasks capture only the current target.
@@ -85,16 +91,29 @@ class StructuralControlPairRunner:
         if destination is None or destination._used:
             raise Rejected("Requested window is not in this exact reviewed set.")
         old,new=source.target,destination.target
-        if not guard() or old._foreground()!=old.identity.hwnd or old._window()!=old.identity.hwnd:
-            raise Rejected("Focus the exact active "+alias+" before requesting the selected-window switch. No activation sent.")
-        observed=old.observe()
-        validate_observation(observed,old.identity)
-        if (not guard() or not self.scope.selected_state_current(command,observed)
-                or not same_observation(observed,source.reviewed) or observed.png!=source.reviewed.png):
-            self.scope.close();raise Rejected("Active window changed since local review. No switch or frame sent.")
+        try:
+            source_current=(guard() and old._foreground()==old.identity.hwnd and old._window()==old.identity.hwnd)
+        except Exception:
+            source_current=False
+        if not source_current:
+            if self.direct_output is not None:
+                self.scope.invalidate_selected_summary();self.scope.close()
+            raise Rejected("Exact active "+alias+" foreground or authority lost. Review the selected windows again; no activation sent.")
+        try:
+            observed=old.observe()
+            validate_observation(observed,old.identity)
+            if (not guard() or not self.scope.selected_state_current(command,observed)
+                    or not same_observation(observed,source.reviewed) or observed.png!=source.reviewed.png):
+                raise Rejected("Active window changed since local review.")
+        except Exception:
+            if self.direct_output is not None:self.scope.invalidate_selected_summary()
+            self.scope.close();raise Rejected("Active window changed or failed verification. No switch or frame sent.") from None
         if requested==alias:
             return ControlResult((),"Exact requested "+alias+" is already foreground; no activation sent.")
-        if new._window()!=new.identity.hwnd:
+        try:destination_current=new._window()==new.identity.hwnd
+        except Exception:destination_current=False
+        if not destination_current:
+            if self.direct_output is not None:self.scope.invalidate_selected_summary()
             self.scope.close();raise Rejected("Requested reviewed window identity changed. No activation sent.")
         permit=self.scope.reserve_selected_switch(command,old.identity,new.identity,
             source_observation=observed,source_verified=True,target_verified=True)
@@ -108,6 +127,10 @@ class StructuralControlPairRunner:
             if not switch_guard() or new._window()!=new.identity.hwnd or new._foreground()!=new.identity.hwnd:
                 raise Rejected("Exact requested foreground effect unavailable or revoked.")
             moved=True
+            if self.direct_output is not None:
+                # Export-set switch receipts must be independently later
+                # than their exact local reservation, even on coarse clocks.
+                _await_later_capture_tick(permit.reserved_at,command.cancel,switch_guard)
             actual=new.observe()
             validate_observation(actual,new.identity)
             if (not switch_guard() or new._foreground()!=new.identity.hwnd

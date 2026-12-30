@@ -394,12 +394,17 @@ class ConcurrentDesktopController(DesktopController):
                 raise Rejected("CONTROL: Deliberate speech consent required.")
             selected_summary_source=None
             selected_export=getattr(choices,"selected_structural_direct_save",False)
+            export_aliases=getattr(choices,"selected_structural_export_aliases",())
+            if type(export_aliases) is not tuple:raise Rejected("CONTROL: Exact explicit selected summary alias consent required.")
             if selected_export:
-                if (selected_export is not True or not eligible() or getattr(choices,"selected_structural_pair",False)
-                        or getattr(choices,"selected_structural_set",False)):
-                    raise Rejected("CONTROL: Exact single locally reviewed app summary source required.")
-                from .control_session import SelectedTargetGrant
-                selected_summary_source=SelectedTargetGrant("current window",target.identity,reviewed.state_digest,sha256(reviewed.png).hexdigest())
+                export_set=(getattr(choices,"selected_structural_pair",False) or getattr(choices,"selected_structural_set",False))
+                if selected_export is not True or not eligible() or (export_set and (not export_aliases or not set_eligible())) or (not export_set and export_aliases):
+                    raise Rejected("CONTROL: Exact reviewed summary source and explicit alias export consent required.")
+                if not export_set:
+                    from .control_session import SelectedTargetGrant
+                    selected_summary_source=SelectedTargetGrant("current window",target.identity,reviewed.state_digest,sha256(reviewed.png).hexdigest())
+            elif export_aliases:
+                raise Rejected("CONTROL: Export alias permissions require separately selected direct summary mode.")
             if getattr(choices,"direct_file_save",False) or selected_export:
                 from .direct_summary_output import DirectSummaryOutput
                 direct_output=DirectSummaryOutput(folder,confirmed=True)
@@ -444,7 +449,7 @@ class ConcurrentDesktopController(DesktopController):
                     output_folder=folder if selected_export else None,allow_provider_frames=True,**limits,
                     hands_free_consent=getattr(choices,"allow_hands_free",False),selected_targets=selected_targets,
                     active_selected_alias="current window" if selected_targets else None,
-                    selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source,
+                    selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source,selected_summary_aliases=export_aliases,
                     workspace_identity=direct_output.identity_key if direct_output is not None and selected_export else None,
                     authority=authority,lane="selected")
                 browser_runner=ControlRunner(browser_scope,output_path=None if selected_export else choices.output_path,
@@ -453,7 +458,7 @@ class ConcurrentDesktopController(DesktopController):
                 if selected_targets:
                     from .control_structural_pair import StructuralControlPairRunner
                     selected_runner=StructuralControlPairRunner(selected_scope,pins[0],(target,reviewed),
-                        switch_foreground=self._switch_foreground,additional_pins=pins[1:])
+                        switch_foreground=self._switch_foreground,additional_pins=pins[1:],direct_output=direct_output if selected_export else None)
                 else:
                     selected_runner=StructuralControlRunner(selected_scope,target,reviewed,
                         direct_output=direct_output if selected_export else None)
@@ -476,7 +481,7 @@ class ConcurrentDesktopController(DesktopController):
                     direct_file_save=getattr(choices,"direct_file_save",False),
                     workspace_identity=direct_output.identity_key if direct_output is not None else None,
                     selected_targets=selected_targets,active_selected_alias="current window" if selected_targets else None,
-                    selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source)
+                    selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source,selected_summary_aliases=export_aliases)
                 if choices.selected_structural:
                     if not eligible():
                         scope.close()
@@ -486,7 +491,8 @@ class ConcurrentDesktopController(DesktopController):
                             scope.close();raise Rejected("CONTROL: Every exact reviewed preview must remain current at arm.")
                         from .control_structural_pair import StructuralControlPairRunner
                         runner=StructuralControlPairRunner(scope,pins[0],(target,reviewed),
-                                                           switch_foreground=self._switch_foreground,additional_pins=pins[1:])
+                                                           switch_foreground=self._switch_foreground,additional_pins=pins[1:],direct_output=direct_output)
+                        direct_output=None
                         # Sole ownership transferred only after all typed exact
                         # scopes have been constructed; do not close the detached pin.
                         self.control_runner=runner

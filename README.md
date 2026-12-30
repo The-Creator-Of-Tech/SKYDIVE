@@ -154,13 +154,16 @@ operations and guidance use only the active approved window. Changed preview,
 unrelated foreground or Windows activation refusal stops the lane. No generic
 launch, arbitrary click, or continuous multi-window sharing.
 
-For a non-browser reviewed ordinary app, a separate optional **selected-app
-summary export** mode is read-only, with an explicitly chosen local folder.
-Deliberately say “Summarize this visible content” then “Save summary directly
-as learning notes.txt”. Generic explanations never become export authority.
-Only an unchanged freshly reviewed source and exact native verified file bytes
-can yield a save receipt; no editor, overwrite, app input, multi-window or
-continuous frame stream in this particular export scope.
+For a reviewed ordinary app or exact 2–4 member reviewed set, a separate
+optional **selected-app summary export** mode is read-only, with an explicitly
+chosen local folder and separately checked export-authorized aliases for a set.
+Deliberately say “Summarize this visible content” on the active approved alias;
+independently verified switching preserves separately retained source summaries.
+“Save summary directly as learning notes.txt” exports only the exact active
+source after fresh current-state verification. Generic explanations never
+become export authority. One new file, no overwrite, no editor, no native app
+input besides exact verified set switching; no continuous stream or automatic
+multi-source comparison.
 
 Optional **unified reviewed/browser session** grants two independently bounded
 lanes in one deliberate voice session: an exact reviewed ordinary app/window

@@ -55,7 +55,7 @@ class StructuralControlRunner:
         validate_observation(reviewed, target.identity, max_age=MAX_APPROVAL_AGE)
         from .direct_summary_output import DirectSummaryOutput
         selected_output=getattr(scope,"selected_structural_direct_save",False)
-        if (selected_output and (paired or type(direct_output) is not DirectSummaryOutput
+        if (selected_output and ((paired and not getattr(scope,"selected_summary_aliases",())) or type(direct_output) is not DirectSummaryOutput
                 or direct_output.identity_key!=scope.workspace_identity
                 or os.path.normcase(direct_output.root)!=os.path.normcase(scope.output_directory))) or (not selected_output and direct_output is not None):
             raise Rejected("Exact selected-app direct-output capability required.")
@@ -74,7 +74,7 @@ class StructuralControlRunner:
         self._closed = True
         if not self._paired:self.scope.close()
         if self.direct_output is not None:
-            self.direct_output.close()
+            if not self._paired:self.direct_output.close()
             self.direct_output=None
         self.target.close()
 
@@ -88,21 +88,29 @@ class StructuralControlRunner:
             except Exception:
                 return False
         if not guard():
-            raise Rejected("Focus the exact reviewed selected app before read-only explanation; no focus changed.")
-        source_bound=self._paired or self.direct_output is not None
-        if not source_bound:self.scope.reserve_read_only(command)
-        current=self.target.observe()
-        validate_observation(current,self.target.identity)
-        if source_bound:
-            self.scope.reserve_read_only(command,target_identity=self.target.identity,observation=current)
-        reserved_at=time.monotonic()
-        if not guard() or not same_observation(current,self.reviewed) or current.png!=self.reviewed.png or (self._paired and not self.scope.selected_state_current(command,current)):
-            self._used=True
-            raise Rejected("Selected app changed since the consented preview; no provider transfer.")
-        frame=self.target.capture()
-        if frame.identity!=current.identity or frame.png!=current.png or not guard():
-            self._used=True
-            raise Rejected("Read-only selected frame does not equal the reviewed image; no provider transfer.")
+            if self.direct_output is not None:
+                self.scope.invalidate_selected_summary();self.scope.close()
+            raise Rejected("Exact reviewed selected-app source or authority lost before explanation. No focus changed.")
+        try:
+            source_bound=self._paired or self.direct_output is not None
+            if not source_bound:self.scope.reserve_read_only(command)
+            current=self.target.observe()
+            validate_observation(current,self.target.identity)
+            if source_bound:
+                self.scope.reserve_read_only(command,target_identity=self.target.identity,observation=current)
+            reserved_at=time.monotonic()
+            if not guard() or not same_observation(current,self.reviewed) or current.png!=self.reviewed.png or (self._paired and not self.scope.selected_state_current(command,current)):
+                self._used=True
+                if self.direct_output is not None:self.scope.invalidate_selected_summary();self.scope.close()
+                raise Rejected("Selected app changed since the consented preview; no provider transfer.")
+            frame=self.target.capture()
+            if frame.identity!=current.identity or frame.png!=current.png or not guard():
+                self._used=True
+                if self.direct_output is not None:self.scope.invalidate_selected_summary();self.scope.close()
+                raise Rejected("Read-only selected frame does not equal the reviewed image; no provider transfer.")
+        except Exception:
+            if self.direct_output is not None:self.scope.invalidate_selected_summary();self.scope.close()
+            raise
         try:
             self.target.verify_frame(frame)
             if not guard():
@@ -132,7 +140,7 @@ class StructuralControlRunner:
                                  summary=explanation.text,source="Selected app",guide=offer)
         except Exception:
             self._used=True
-            if self.direct_output is not None:self.scope.invalidate_selected_summary()
+            if self.direct_output is not None:self.scope.invalidate_selected_summary();self.scope.close()
             raise
 
     def _save_selected_summary(self,command,cancel,*,guard_ok,emit):
@@ -144,17 +152,23 @@ class StructuralControlRunner:
                 and self.target._foreground()==self.target.identity.hwnd)
             except Exception:return False
         def actual_source():
-            if not guard():raise Rejected("Focus the exact reviewed summary source. No file operation authorized.")
-            actual=self.target.observe()
-            validate_observation(actual,self.target.identity)
-            if not guard() or not same_observation(actual,self.reviewed) or actual.png!=self.reviewed.png:
-                self.scope.invalidate_selected_summary()
-                raise Rejected("Exact reviewed summary source changed; review again. No further file operation authorized.")
-            return actual
+            try:
+                if not guard():raise Rejected("Exact reviewed summary source foreground lost.")
+                actual=self.target.observe()
+                validate_observation(actual,self.target.identity)
+                if not guard() or not same_observation(actual,self.reviewed) or actual.png!=self.reviewed.png:
+                    raise Rejected("Exact reviewed summary source changed.")
+                return actual
+            except Exception:
+                self.scope.invalidate_selected_summary();self.scope.close()
+                raise Rejected("Exact reviewed summary source or authority lost; re-arm after local review. No further file operation authorized.") from None
         text=self.scope.summary_text;path=self.scope.save_command_path(command);leaf=command.output_name
         if self.direct_output is None or not text or not path or not leaf:
             raise Rejected("No current exact source-bound selected summary or direct output grant.")
-        self.direct_output.check()
+        try:self.direct_output.check()
+        except Exception:
+            self.scope.invalidate_selected_summary();self.scope.close()
+            raise
         before=actual_source()
         permit=self.scope.authorize(command,"direct_save","workspace",value=text,url=path,target_verified=True,
             workspace_identity=self.direct_output.identity_key,evidence=SelectedSummarySaveEvidence(before))

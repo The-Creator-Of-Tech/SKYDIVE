@@ -1,0 +1,206 @@
+"""Connected selected-window summary ledger and one native output capability.
+
+The selected windows, foreground and model are synthetic. The Windows-only
+variant executes real exclusive NTFS creation and independent native readback.
+"""
+import os
+import threading
+import time
+import unittest
+from dataclasses import replace
+from hashlib import sha256
+from io import BytesIO
+from unittest.mock import Mock, patch
+
+from PIL import Image
+from skydive_assist.control_session import ControlSession, SelectedTargetGrant, UnifiedSessionAuthority
+from skydive_assist.control_runner import ControlRunner
+from skydive_assist.control_structural_pair import StructuralControlPairRunner
+from skydive_assist.direct_summary_output import DirectSummaryOutput
+from skydive_assist.semantic_guidance import SemanticExplanation
+from skydive_assist.session import Rejected
+from skydive_assist.workspace_output import WorkspaceEvidence
+from tests.test_control_structural import NativeBoundary
+from tests.test_control_runner import FakeBrowser
+from skydive_assist.unified_control_runner import UnifiedControlRunner
+
+
+class SelectedSummarySetTests(unittest.TestCase):
+    def synthetic_output(self):
+        root=r"C:\Users\Fixture\SummarySet"
+        backend=Mock(root_path=root,_chain=[(123,(7,42),root)])
+        backend.check.return_value=True
+        backend.create_text.side_effect=lambda parts,text,**kwargs:WorkspaceEvidence(parts,"text",len(text.encode()),sha256(text.encode()).hexdigest())
+        with patch("skydive_assist.direct_summary_output.WorkspaceRoot",return_value=backend):
+            output=DirectSummaryOutput(root,confirmed=True)
+        self.addCleanup(output.close)
+        return output,backend
+
+    def setup_runner(self,output,*,unified=False):
+        aliases=("pinned window 1","pinned window 2","pinned window 3","current window")
+        self.targets={};entries=[];self.focused=104;self.requests=[];self.switches=[];self.revision=0
+        self.cancel=threading.Event()
+        for i,alias in enumerate(aliases,1):
+            t=NativeBoundary(time.monotonic)
+            t.identity=replace(t.identity,hwnd=100+i,pid=200+i,executable=r"C:\Windows\System32\notepad.exe",window_class="Notepad")
+            t._foreground=lambda:self.focused;t._window=lambda t=t:t.identity.hwnd
+            # Distinct independently reviewed visible state on every source.
+            image=BytesIO();Image.new("RGB",(200,100),(i*30,i*40,i*50)).save(image,format="PNG");t.png=image.getvalue()
+            frame=t.observe();self.targets[alias]=t;entries.append((alias,t,frame))
+        self.authority=UnifiedSessionAuthority(authorized=True,max_actions=25,max_commands=20) if unified else None
+        authority_options=dict(authority=self.authority,lane="selected") if unified else {}
+        self.scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,
+            selected_structural=True,selected_targets=tuple(SelectedTargetGrant(a,t.identity,f.state_digest,sha256(f.png).hexdigest()) for a,t,f in entries),
+            active_selected_alias="current window",selected_structural_direct_save=True,
+            selected_summary_aliases=("current window","pinned window 1"),output_folder=output.root,
+            workspace_identity=output.identity_key,max_actions=25,max_commands=20,**authority_options)
+        def switch(old,new,cancel,guard):
+            self.assertTrue(guard());self.assertFalse(cancel.is_set());self.assertEqual(self.focused,old.identity.hwnd)
+            self.switches.append((old.identity.hwnd,new.identity.hwnd));self.focused=new.identity.hwnd;return True
+        def explain(frame,objective,**opts):
+            self.assertTrue(opts["guard_ok"]());self.assertEqual(frame.identity.hwnd,self.focused)
+            self.requests.append((frame.identity.hwnd,objective))
+            return SemanticExplanation((f"Summary source {frame.identity.hwnd} • अभ्यास" if objective.startswith("Summarize") else f"Explanation {frame.identity.hwnd}"),None)
+        pins=tuple((t,f) for _,t,f in entries[:3]);current=(entries[-1][1],entries[-1][2])
+        p=patch("skydive_assist.control_structural.AgentNativeTarget",NativeBoundary);p.start();self.addCleanup(p.stop)
+        self.runner=StructuralControlPairRunner(self.scope,pins[0],current,additional_pins=pins[1:],switch_foreground=switch,
+            direct_output=output,explainer=explain,planner=lambda *_a,**_kw:self.fail("Read-only export must not invoke structural planner"))
+        self.owner=self.scope
+        if unified:
+            self.browser_scope=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com",),allow_provider_frames=True,
+                authority=self.authority,lane="browser",max_actions=25,max_commands=20)
+            self.fake=FakeBrowser();self.fake.identity=replace(self.fake.identity,hwnd=105)
+            def browser_fg():
+                if self.focused!=105:raise Rejected("Synthetic browser not foreground")
+                return self.focused
+            self.fake._require_foreground=browser_fg;self.fake.observe_live=lambda c:self.fake.observe(c)
+            launch=patch("skydive_assist.public_browser.launch_public_browser",return_value=self.fake);launch.start();self.addCleanup(launch.stop)
+            browser_runner=ControlRunner(self.browser_scope,switch_foreground=switch,planner=lambda *_a,**_kw:self.fail("No browser planner for exact command"))
+            self.authority.arm(initial_lane="selected")
+            self.runner=UnifiedControlRunner(self.authority,browser_runner,self.runner,switch_foreground=switch)
+            self.owner=self.authority
+        self.addCleanup(self.runner.close)
+
+    def turn(self,text):
+        self.revision+=1
+        command=self.owner.begin_command(text,self.revision,self.revision,voice_current=lambda:True)
+        try:
+            return self.runner.run(command,self.cancel,foreground=lambda *_:self.fail("No arbitrary activation"),
+                guard_ok=lambda:True,bind_broker=lambda _:self.fail("No input or editor"),emit=lambda *_:None)
+        finally:self.owner.revoke_command()
+
+    def _interleave(self,output):
+        self.setup_runner(output)
+        self.assertEqual(self.turn("Explain this screen").summary,"Explanation 104");self.assertIsNone(self.scope.summary_text)
+        self.assertEqual(self.turn("Summarize this visible content").summary,"Summary source 104 • अभ्यास")
+        self.turn("Switch to pinned window 1");self.assertIsNone(self.scope.summary_text)
+        self.assertEqual(self.turn("Summarize this visible content").summary,"Summary source 101 • अभ्यास")
+        self.turn("Switch to pinned window 2");self.assertIsNone(self.scope.summary_text)
+        self.assertEqual(self.turn("Explain this screen").summary,"Explanation 102");self.assertIsNone(self.scope.summary_text)
+        with self.assertRaises(Rejected):self.turn("Summarize this visible content")
+        with self.assertRaises(Rejected):self.turn("Save summary directly as wrong.txt")
+        self.assertEqual(self.requests,[(104,"Explain this screen"),(104,"Summarize this visible content"),(101,"Summarize this visible content"),(102,"Explain this screen")])
+        self.turn("Switch to current window")
+        self.assertEqual(self.scope.summary_text,"Summary source 104 • अभ्यास")
+        self.turn("Explain this screen")
+        self.assertIsNone(self.scope.summary_text)  # ordinary explanation is not retained as export authority
+        self.turn("Switch to pinned window 1")
+        self.assertEqual(self.scope.summary_text,"Summary source 101 • अभ्यास")
+        saved=self.turn("Save summary directly as exact.txt")
+        self.assertTrue(saved.saved);self.assertEqual(saved.verified_actions,("direct_save",))
+        self.assertEqual(self.requests[-1],(104,"Explain this screen"))
+        self.turn("Switch to current window")
+        with self.assertRaises(Rejected):self.turn("Save summary directly as another.txt")
+        self.assertEqual(self.switches,[(104,101),(101,102),(102,104),(104,101),(101,104)])
+        self.assertEqual([t.executed for t in self.targets.values()],[[],[],[],[]])
+
+    def test_distinct_retained_source_and_only_one_output(self):
+        output,backend=self.synthetic_output();self._interleave(output)
+        self.assertEqual(backend.create_text.call_count,1)
+        self.assertEqual(backend.create_text.call_args.args,(("exact.txt",),"Summary source 101 • अभ्यास"))
+
+    def test_destination_drift_invalidates_all_summary_sources(self):
+        output,backend=self.synthetic_output();self.setup_runner(output)
+        self.turn("Summarize this visible content");self.turn("Switch to pinned window 1");self.turn("Summarize this visible content")
+        target=self.targets["current window"];image=BytesIO();Image.new("RGB",(200,100),"black").save(image,format="PNG");target.png=image.getvalue()
+        with self.assertRaises(Rejected):self.turn("Switch to current window")
+        with self.assertRaises(Rejected):self.turn("Save summary directly as wrong.txt")
+        self.assertIsNone(self.scope.summary_text);backend.create_text.assert_not_called()
+
+    def test_unrelated_foreground_no_switch_or_provider(self):
+        output,backend=self.synthetic_output();self.setup_runner(output);self.focused=999
+        with self.assertRaises(Rejected):self.turn("Switch to pinned window 1")
+        self.assertEqual(self.switches,[]);self.assertEqual(self.requests,[]);backend.create_text.assert_not_called()
+
+    def _lost_source_never_recovers_export(self,attempt):
+        output,backend=self.synthetic_output();self.setup_runner(output)
+        self.turn("Summarize this visible content")
+        self.assertEqual(self.scope.summary_text,"Summary source 104 • अभ्यास")
+        self.focused=999
+        with self.assertRaises(Rejected):self.turn(attempt)
+        self.focused=104  # a later physical return cannot resurrect stale authority
+        with self.assertRaises(Rejected):self.turn("Save summary directly as wrong.txt")
+        self.assertEqual(self.switches,[])
+        self.assertEqual(self.requests,[(104,"Summarize this visible content")])
+        self.assertIsNone(self.scope.summary_text)
+        self.assertEqual(self.scope.remaining_seconds,0)
+        backend.create_text.assert_not_called()
+
+    def test_foreground_loss_before_switch_revokes_retained_export(self):
+        self._lost_source_never_recovers_export("Switch to pinned window 1")
+
+    def test_foreground_loss_before_direct_create_revokes_export(self):
+        self._lost_source_never_recovers_export("Save summary directly as exact.txt")
+
+    def test_foreground_loss_before_explanation_revokes_export(self):
+        self._lost_source_never_recovers_export("Explain this screen")
+
+    def _unified_interleave(self,output):
+        self.setup_runner(output,unified=True)
+        self.turn("Summarize this visible content")
+        self.turn("Switch to pinned window 1")
+        self.turn("Summarize this visible content")
+        self.assertEqual(self.scope.summary_text,"Summary source 101 • अभ्यास")
+        self.assertEqual(self.turn("Switch to browser lane").verified_actions,())
+        self.assertEqual(self.turn("Open Chrome").verified_actions,("launch",))
+        self.assertEqual(self.turn("Search networking tutorials").verified_actions,("search",))
+        self.assertEqual(self.turn("Switch to selected lane").verified_actions,("switch",))
+        self.assertEqual(self.scope.active_selected_alias,"pinned window 1")
+        self.assertEqual(self.scope.summary_text,"Summary source 101 • अभ्यास")
+        self.assertIsNone(self.browser_scope.summary_text)
+        saved=self.turn("Save summary directly as exact.txt")
+        self.assertTrue(saved.saved);self.assertEqual(saved.verified_actions,("direct_save",))
+        self.assertEqual((self.authority.remaining_actions,self.authority.remaining_commands),(17,12))
+        self.assertEqual(self.switches,[(104,101),(101,105),(105,101)])
+        self.assertEqual(self.requests,[(104,"Summarize this visible content"),(101,"Summarize this visible content")])
+        self.assertEqual(self.fake.calls,[("search","networking tutorials")])
+        self.turn("Switch to current window")
+        with self.assertRaises(Rejected):self.turn("Save summary directly as another.txt")
+        self.assertEqual([t.executed for t in self.targets.values()],[[],[],[],[]])
+
+    def test_unified_set_export_synthetic_adapter(self):
+        output,backend=self.synthetic_output();self._unified_interleave(output)
+        self.assertEqual(backend.create_text.call_count,1)
+        self.assertEqual(backend.create_text.call_args.args,(("exact.txt",),"Summary source 101 • अभ्यास"))
+
+    @unittest.skipUnless(os.name=="nt","Actual pinned NTFS output requires Windows")
+    def test_unified_set_export_actual_ntfs(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        temp=TemporaryDirectory(prefix="AeroUnifiedSetSummary");self.addCleanup(temp.cleanup)
+        folder=Path(temp.name).resolve(strict=True)
+        output=DirectSummaryOutput(str(folder),confirmed=True);self.addCleanup(output.close)
+        self._unified_interleave(output)
+        self.assertEqual((folder/"exact.txt").read_bytes(),"Summary source 101 • अभ्यास".encode("utf-8"))
+        self.assertFalse((folder/"another.txt").exists())
+
+    @unittest.skipUnless(os.name=="nt","Actual pinned NTFS output requires Windows")
+    def test_real_ntfs_exact_active_summary_only_once(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        temp=TemporaryDirectory(prefix="AeroSelectedSummarySet");self.addCleanup(temp.cleanup)
+        folder=Path(temp.name).resolve(strict=True)
+        output=DirectSummaryOutput(str(folder),confirmed=True);self.addCleanup(output.close)
+        self._interleave(output)
+        self.assertEqual((folder/"exact.txt").read_bytes(),"Summary source 101 • अभ्यास".encode("utf-8"))
+        self.assertFalse((folder/"another.txt").exists());self.assertFalse((folder/"wrong.txt").exists())
