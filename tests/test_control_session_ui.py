@@ -206,6 +206,29 @@ class LocalChoicesTests(unittest.TestCase):
             self.choices(**primary,selected_structural_pair=True,allow_live_scoped_frames=True,
                 allow_hands_free=True,hands_free_model_path=r"C:\Test\wake",model_check=lambda _:True,ttl="120")
 
+    def test_optional_larger_structural_set_requires_ordered_distinct_reviewed_labels(self):
+        primary=dict(chrome=False,notepad=False,selected_structural=True,
+                     selected_structural_label="Reviewed Settings",
+                     pinned_structural_labels=("Reviewed Explorer","Reviewed Calculator"))
+        self.assertFalse(self.choices(**primary).selected_structural_set)
+        for pins in (("Reviewed Explorer","Reviewed Calculator"),
+                     ("Reviewed Explorer","Reviewed Calculator","Reviewed Clock")):
+            value=self.choices(**dict(primary,pinned_structural_labels=pins),selected_structural_set=True)
+            self.assertTrue(value.selected_structural_set)
+            self.assertFalse(value.selected_structural_pair)
+            self.assertEqual(value.applications,())
+        for invalid in ((),("one",),("one","two","three","four"),["one","two"],
+                        ("one","ONE"),("one","Reviewed Settings"),("one","bad\nlabel")):
+            with self.subTest(invalid=invalid),self.assertRaises(Rejected):
+                self.choices(**dict(primary,pinned_structural_labels=invalid),selected_structural_set=True)
+        with self.assertRaises(Rejected):
+            self.choices(**primary,selected_structural_set=True,selected_structural_pair=True)
+        with self.assertRaises(Rejected):
+            self.choices(**primary,selected_structural_set=True,pinned_structural_label="Other")
+        with self.assertRaises(Rejected):
+            self.choices(**primary,selected_structural_set=True,allow_live_scoped_frames=True,
+                allow_hands_free=True,hands_free_model_path=r"C:\Test\wake",model_check=lambda _:True,ttl="120")
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",
@@ -330,6 +353,41 @@ class ActualConsentModalTests(unittest.TestCase):
             cancel.invoke()
         self._modal_interaction(interact,selected_structural_label="Reviewed Settings",
                                 pinned_structural_label="Reviewed File Explorer")
+
+    def test_actual_ordered_set_lists_all_aliases_and_disables_live_frames(self):
+        def interact(dialog,children):
+            find=lambda kind,caption:next(w for w in children if isinstance(w,kind)
+                                          and w.cget("text").startswith(caption))
+            structural=find(ttk.Checkbutton,"Allow structural control")
+            opted=find(ttk.Checkbutton,"Also authorize this exact ordered set")
+            frames=find(ttk.Checkbutton,"Allow fresh frames")
+            hands=find(ttk.Checkbutton,"Allow hands-free microphone")
+            live=find(ttk.Checkbutton,"Share fresh live scoped frames")
+            cancel=find(ttk.Button,"Cancel")
+            titles=[w.cget("text") for w in children if isinstance(w,ttk.Label)]
+            for title in ("Current window: Reviewed Settings",
+                          "Pinned window 1: Reviewed Explorer",
+                          "Pinned window 2: Reviewed Calculator",
+                          "Pinned window 3: Reviewed Clock"):
+                self.assertIn(title,titles)
+            self.assertIn("disabled",opted.state())
+            structural.invoke()
+            self.assertNotIn("disabled",opted.state())
+            self.assertNotIn("selected",opted.state())
+            frames.invoke()
+            hands.invoke()
+            live.invoke()
+            self.assertIn("selected",live.state())
+            opted.invoke()
+            self.assertIn("selected",opted.state())
+            self.assertIn("disabled",live.state())
+            self.assertNotIn("selected",live.state())
+            structural.invoke()
+            self.assertIn("disabled",opted.state())
+            self.assertNotIn("selected",opted.state())
+            cancel.invoke()
+        self._modal_interaction(interact,selected_structural_label="Reviewed Settings",
+            pinned_structural_labels=("Reviewed Explorer","Reviewed Calculator","Reviewed Clock"))
 
     def test_actual_direct_mode_requires_frame_consent_and_excludes_editor(self):
         def interact(dialog,children):

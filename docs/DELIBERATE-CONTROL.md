@@ -276,31 +276,41 @@ The file grant is consumed on save; no automatic retry or second file.
 The successfully verified editor identity can remain available for an
 explicit focus-only return, not further edits or saving.
 
-### Optional exact reviewed window pair
+### Optional exact reviewed window set (2–4)
 
-The existing Agent panel can pin one exact locally inspected known ordinary
-navigation window and preview a separate second. In Control, explicitly select
-the optional pair authorization. The second preview is `current window`, the
-first pin is `pinned window`. These stable local aliases never enumerate or
-identify arbitrary applications. A deliberate addressed `Switch to pinned
-window` or `Switch to current window` has a separate one-use scope permit and
-one shared action budget. Before dispatch, capture only the active approved
-foreground target and match its retained semantic state and exact PNG digest;
-validate both actual native window identities. Existing normal Windows
-activation verifies actual exact destination foreground, with no injected
-shortcut, focus bypass or third-window activation. The destination's fresh
-capture must equal its retained reviewed/verified state before any later
-provider transfer. If focus changes but state differs, report the focus effect
-separately and require fresh local reviews. No app launch, model-selected
-switch, continuous pair video or automatic activation of an unrelated window.
+The existing Agent panel can pin one to three exact locally inspected known
+ordinary navigation windows in insertion order, and then preview a different
+final window. Explicitly opt into the complete reviewed set in Control; the
+single-target and legacy pair flows remain available. With one pin the stable
+aliases are `pinned window` and `current window`. With multiple pins the labels
+are `pinned window 1`, `pinned window 2`, optionally `pinned window 3`, plus
+`current window` for the original final preview. The consent shows each exact
+local app label; the aliases never renumber with focus and never identify an
+unreviewed application. Duplicate/ambiguous labels, reorder during consent,
+missing or expired review, unknown number or unqualified pin in numbered mode
+fail closed. Current preview is ≤30s old, each pin ≤45s. Focus the original
+Current window before the first command.
+
+A deliberate addressed `Switch to pinned window 2` or `Switch to current
+window` has a separate one-use scope permit and one shared action budget.
+Before dispatch, capture only the active approved foreground target and match
+its retained semantic state and exact PNG digest; validate both actual native
+window identities. Existing normal Windows activation verifies actual exact
+destination foreground, with no injected shortcut, focus bypass or third-
+window activation. The destination's fresh capture must equal its retained
+reviewed/verified state before any later provider transfer. If focus changes
+but state differs, report the focus effect separately and require fresh local
+reviews. No app launch, model-selected switch, continuous set video or
+activation of an unrelated window.
 
 Each ordinary structural command is restricted to the current exact target;
 the existing semantic broker independently verifies the requested operation.
 Only its typed verified receipt advances that target's retained state; a stale,
-changed, unverified or revoked state cannot inherit another window's authority.
-Portable pair orchestration fixtures use synthetic native/provider boundaries.
-Real owned-window activation is separately tested through the actual normal
-Windows foreground helper, not proof of external selected-app parity.
+changed, unverified or revoked state cannot inherit another's authority.
+Portable connected four-window orchestration uses synthetic native/provider
+boundaries. Real owned activation is separately tested across four approved
+HWNDs and a fifth unrelated HWND through actual Windows foreground helper,
+not proof of external selected-app parity or actual voice-driven execution.
 
 ### Opt-in direct summary-file output
 

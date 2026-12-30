@@ -72,7 +72,7 @@ class ScopedActivationTests(unittest.TestCase):
         act.assert_called_once_with(42)
 
 
-@unittest.skipUnless(sys.platform=="win32","Actual owned Win32 two-window foreground activation primitive.")
+@unittest.skipUnless(sys.platform=="win32","Actual owned Win32 four-window foreground activation primitive.")
 class ActualOwnedScopedActivation(unittest.TestCase):
     def test_real_owned_window_switch_readback_stop_and_third_window(self):
         """Genuine normal SetForegroundWindow on fresh test-owned HWNDs only.
@@ -99,7 +99,7 @@ class ActualOwnedScopedActivation(unittest.TestCase):
                 klass=popup._WNDCLASS(0,wndproc,0,0,instance,None,None,None,None,name)
                 if not instance or not popup._RegisterClass(C.byref(klass)):raise RuntimeError("register")
                 registered=True
-                for i in range(3):
+                for i in range(5):
                     hwnd=popup._CreateWindow(0,name,f"Aero owned activation fixture {i+1}",0x10CF0000,
                                              60+i*40,60+i*40,300,200,None,None,instance,None)
                     if not hwnd:raise RuntimeError("create")
@@ -121,8 +121,8 @@ class ActualOwnedScopedActivation(unittest.TestCase):
         self.addCleanup(close)
         self.assertTrue(ready.wait(3),"Owned activation fixture setup timed out")
         self.assertNotIn("error",data,data.get("error"))
-        first,second,third=data["windows"]
-        self.assertEqual(len({first,second,third}),3)
+        first,second,third,fourth,unrelated=data["windows"]
+        self.assertEqual(len({first,second,third,fourth,unrelated}),5)
         class OwnedWindow:
             def __init__(self,hwnd):self.identity=SimpleNamespace(hwnd=hwnd)
             def _window(self):
@@ -132,7 +132,7 @@ class ActualOwnedScopedActivation(unittest.TestCase):
                         or not native.IsWindowVisible(hwnd) or native.IsIconic(hwnd)):
                     raise Rejected("Exact owned fixture HWND no longer valid.")
                 return hwnd
-        a,b,c=(OwnedWindow(w) for w in (first,second,third))
+        a,b,c,d,u=(OwnedWindow(w) for w in (first,second,third,fourth,unrelated))
         def read_foreground():return native.GetForegroundWindow()
         def wait_foreground(expected):
             deadline=time.monotonic()+1
@@ -143,7 +143,7 @@ class ActualOwnedScopedActivation(unittest.TestCase):
         self.assertTrue(wait_foreground(a._window()),"First owned window never became foreground")
         calls=[]
         def request(hwnd):
-            self.assertIn(hwnd,(first,second));calls.append(hwnd);return activate(hwnd)
+            self.assertIn(hwnd,(first,second,third,fourth));calls.append(hwnd);return activate(hwnd)
         cancel=threading.Event()
         self.assertTrue(_request_scoped_activation(a,b,cancel,read_foreground,request,lambda:True),
                         "Windows did not normally activate the exact second owned window")
@@ -151,23 +151,33 @@ class ActualOwnedScopedActivation(unittest.TestCase):
         self.assertTrue(_request_scoped_activation(b,a,cancel,read_foreground,request,lambda:True),
                         "Windows did not normally return to the exact first owned window")
         self.assertEqual(read_foreground(),first);self.assertEqual(calls,[second,first])
+        # Exercise the bounded four-approved-window sequence with the same
+        # reusable native helper; no special application/script identities.
+        expected_calls=[second,first]
+        for old,new in ((a,b),(b,c),(c,d),(d,a)):
+            self.assertEqual(read_foreground(),old._window())
+            self.assertTrue(_request_scoped_activation(old,new,cancel,read_foreground,request,lambda:True),
+                            "Windows did not normally activate the next exact owned window")
+            expected_calls.append(new._window())
+            self.assertEqual(read_foreground(),new.identity.hwnd)
+            self.assertEqual(calls,expected_calls)
         cancel.set()
         self.assertFalse(_request_scoped_activation(a,b,cancel,read_foreground,request,lambda:True))
-        self.assertEqual(read_foreground(),first);self.assertEqual(calls,[second,first])
+        self.assertEqual(read_foreground(),first);self.assertEqual(calls,expected_calls)
         cancel.clear()
         # Another actual test-owned window gained foreground; the helper
         # must not request a switch from the no-longer-active old window.
-        activate(c._window());self.assertTrue(wait_foreground(third))
+        activate(u._window());self.assertTrue(wait_foreground(unrelated))
         self.assertFalse(_request_scoped_activation(a,b,cancel,read_foreground,request,lambda:True))
-        self.assertEqual(read_foreground(),third);self.assertEqual(calls,[second,first])
+        self.assertEqual(read_foreground(),unrelated);self.assertEqual(calls,expected_calls)
         # Simulate an intervening user focus change using only our own real
         # fixture windows. The helper's single requested activation occurs,
         # but independently observed third foreground must invalidate it.
         activate(a._window());self.assertTrue(wait_foreground(first))
         def interrupted_request(hwnd):
             request(hwnd);self.assertTrue(wait_foreground(second))
-            activate(c._window());self.assertTrue(wait_foreground(third))
+            activate(u._window());self.assertTrue(wait_foreground(unrelated))
         self.assertFalse(_request_scoped_activation(a,b,cancel,read_foreground,interrupted_request,lambda:True))
-        self.assertEqual(read_foreground(),third);self.assertEqual(calls,[second,first,second])
+        self.assertEqual(read_foreground(),unrelated);self.assertEqual(calls,expected_calls+[second])
         close();self.assertFalse(thread.is_alive())
-        self.assertTrue(all(not native.IsWindow(hwnd) for hwnd in (first,second,third)))
+        self.assertTrue(all(not native.IsWindow(hwnd) for hwnd in (first,second,third,fourth,unrelated)))

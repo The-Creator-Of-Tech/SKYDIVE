@@ -554,7 +554,7 @@ class ControlSessionTests(unittest.TestCase):
                 with self.assertRaises(Rejected):self.command("Save summary directly as report.txt")
 
     def _pair_ready(self):
-        from test_agent_session import TestNative, IDENTITY
+        from tests.test_agent_session import TestNative, IDENTITY
         first=TestNative(self.clock);second=TestNative(self.clock)
         first.identity=replace(IDENTITY,hwnd=111,pid=211,executable=r"C:\Windows\System32\mspaint.exe")
         second.identity=replace(IDENTITY,hwnd=112,pid=212,executable=r"C:\Windows\System32\calc.exe")
@@ -567,7 +567,7 @@ class ControlSessionTests(unittest.TestCase):
         return first,second,grants
 
     def test_pair_exact_active_structural_transition_and_directed_switch(self):
-        from test_agent_session import SID
+        from tests.test_agent_session import SID
         from skydive_assist.agent_session import AgentSession, PolicyBroker, NextAction
         first,second,grants=self._pair_ready()
         c=self.command("Scroll down")
@@ -643,6 +643,77 @@ class ControlSessionTests(unittest.TestCase):
             with self.subTest(updates=updates),self.assertRaises(Rejected):ControlSession(**options)
         self.session=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,selected_structural=True,clock=self.clock)
         with self.assertRaises(Rejected):self.command("Switch to pinned window")
+
+    def _numbered_set_ready(self,count=4,max_actions=8):
+        from tests.test_agent_session import TestNative, IDENTITY
+        executables=("mspaint.exe","calc.exe","notepad.exe","calculatorapp.exe","mspaint.exe")
+        targets={};grants=[]
+        for index in range(count):
+            alias="current window" if index==count-1 else f"pinned window {index+1}"
+            target=TestNative(self.clock)
+            target.identity=replace(IDENTITY,hwnd=501+index,pid=601+index,
+                                    executable=r"C:\Windows\System32"+"\\"+executables[index])
+            frame=target.observe();targets[alias]=target
+            grants.append(SelectedTargetGrant(alias,frame.identity,frame.state_digest,hashlib.sha256(frame.png).hexdigest()))
+        self.session=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,
+                                    selected_structural=True,selected_targets=tuple(grants),active_selected_alias="current window",
+                                    max_actions=max_actions,max_commands=20,clock=self.clock)
+        self.rev=0
+        return targets,tuple(grants)
+
+    def test_numbered_four_window_exact_spoken_alias_and_shared_budget(self):
+        targets,grants=self._numbered_set_ready(4,max_actions=2)
+        c=self.command("Switch to pinned window three")
+        self.assertEqual(c.selected_switch_alias,"pinned window 3")
+        source=targets["current window"];wanted=targets["pinned window 3"]
+        with self.assertRaises(Rejected):self.session.reserve_selected_switch(c,source.identity,targets["pinned window 2"].identity,
+                                                                              source_observation=source.observe(),source_verified=True,target_verified=True)
+        self.assertEqual(self.session.remaining_actions,2)
+        p=self.session.reserve_selected_switch(c,source.identity,wanted.identity,source_observation=source.observe(),source_verified=True,target_verified=True)
+        self.assertTrue(self.session.finish_selected_switch(p,wanted.observe()))
+        self.assertEqual(self.session.active_selected_alias,"pinned window 3")
+        c=self.command("Return to pinned window 2")
+        destination=targets["pinned window 2"]
+        p=self.session.reserve_selected_switch(c,wanted.identity,destination.identity,source_observation=wanted.observe(),source_verified=True,target_verified=True)
+        self.assertTrue(self.session.finish_selected_switch(p,destination.observe()))
+        self.assertEqual(self.session.active_selected_alias,"pinned window 2")
+        self.assertEqual(self.session.remaining_actions,0)
+        with self.assertRaises(Rejected):self.command("Switch to current window")
+
+    def test_numbered_three_window_no_plain_or_unknown_alias_mixed_or_renumber(self):
+        targets,grants=self._numbered_set_ready(3)
+        for t in ("Switch to pinned window","Switch to pinned window 3","Open pinned window 2",
+                  "Return to pinned window two and pinned window one","Switch to pinned window 1 then scroll down"):
+            with self.subTest(t=t),self.assertRaises(Rejected):self.command(t)
+        c=self.command("Return to pinned window two")
+        self.assertEqual(c.selected_switch_alias,"pinned window 2")
+        original=targets["current window"];chosen=targets["pinned window 2"]
+        p=self.session.reserve_selected_switch(c,original.identity,chosen.identity,source_observation=original.observe(),source_verified=True,target_verified=True)
+        self.assertTrue(self.session.finish_selected_switch(p,chosen.observe()))
+        self.assertEqual(self.session.active_selected_alias,"pinned window 2")
+        # Stable current-window alias still denotes original arm window.
+        c=self.command("Switch to current window")
+        p=self.session.reserve_selected_switch(c,chosen.identity,original.identity,source_observation=chosen.observe(),source_verified=True,target_verified=True)
+        self.assertTrue(self.session.finish_selected_switch(p,original.observe()))
+        self.assertEqual(self.session.active_selected_alias,"current window")
+
+    def test_numbered_set_rejects_duplicate_skipped_alias_wrong_fourth_identity_and_five_windows(self):
+        targets,grants=self._numbered_set_ready(4)
+        invalid=(grants+(replace(grants[0],alias="pinned window 4"),),
+                 (grants[0],grants[1],replace(grants[2],identity=grants[1].identity),grants[3]),
+                 (replace(grants[0],alias="pinned window"),grants[1],grants[2],grants[3]),
+                 (replace(grants[0],alias="pinned window 3"),grants[1],grants[2],grants[3]),
+                 (grants[0],grants[1],replace(grants[3],alias="pinned window 3"),replace(grants[2],alias="pinned window 4")))
+        for bad in invalid:
+            with self.subTest(bad=bad),self.assertRaises(Rejected):ControlSession(authorized=True,approved_apps=(),approved_hosts=(),
+                allow_provider_frames=True,selected_structural=True,selected_targets=bad,active_selected_alias="current window",clock=self.clock)
+        c=self.command("Switch to pinned window 3")
+        source=targets["current window"];chosen=targets["pinned window 3"]
+        p=self.session.reserve_selected_switch(c,source.identity,chosen.identity,source_observation=source.observe(),source_verified=True,target_verified=True)
+        with self.assertRaises(Rejected):self.session.finish_selected_switch(p,targets["pinned window 2"].observe())
+        self.assertIsNone(self.session.active_selected_alias)
+        self.assertFalse(self.session.selected_switch_current(p))
+        with self.assertRaises(Rejected):self.command("Switch to current window")
 
     def test_direct_app_scope_one_launch_or_exact_switch_never_other_operation(self):
         with self.assertRaises(Rejected):self.command("Switch to Chrome")

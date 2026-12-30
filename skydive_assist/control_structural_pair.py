@@ -1,4 +1,4 @@
-"""Exactly two separately reviewed ordinary windows, explicit directed switching.
+"""Two to four separately reviewed ordinary windows, explicit directed switching.
 
 Only the currently active approved target can enter the existing structural
 broker. Window selection never comes from model output or a foreground scan.
@@ -13,21 +13,26 @@ from .session import Rejected
 
 
 class StructuralControlPairRunner:
-    def __init__(self,scope,pinned,current,*,switch_foreground,planner=None,explainer=None):
-        if not callable(switch_foreground) or len(scope.selected_targets)!=2 or scope.active_selected_alias!="current window":
-            raise Rejected("Explicit exact selected-window pair and native switch guard required.")
+    def __init__(self,scope,pinned,current,*,switch_foreground,planner=None,explainer=None,additional_pins=()):
+        if type(additional_pins) is not tuple or not 0<=len(additional_pins)<=2:
+            raise Rejected("Only one to three exact reviewed pins are supported.")
+        pins=(pinned,)+additional_pins
+        if not callable(switch_foreground) or len(scope.selected_targets)!=len(pins)+1 or scope.active_selected_alias!="current window":
+            raise Rejected("Explicit exact selected-window set and native switch guard required.")
+        aliases=("pinned window",) if len(pins)==1 else tuple(f"pinned window {n}" for n in range(1,len(pins)+1))
+        entries=tuple(zip(aliases,pins))+(("current window",current),)
         options={"paired":True}
         if planner is not None:options["planner"]=planner
         if explainer is not None:options["explainer"]=explainer
         self.scope=scope
         self._children={}
-        for alias,pair in (("pinned window",pinned),("current window",current)):
+        for alias,pair in entries:
             target,reviewed=pair
             grants=[g for g in scope.selected_targets if g.alias==alias]
             if (len(grants)!=1 or grants[0].identity!=target.identity
                     or grants[0].state_digest!=reviewed.state_digest
                     or grants[0].png_sha256!=sha256(reviewed.png).hexdigest()):
-                raise Rejected("Exact reviewed pair identity or preview changed before arm.")
+                raise Rejected("Exact reviewed set identity or preview changed before arm.")
             validate_observation(reviewed,target.identity,max_age=MAX_APPROVAL_AGE)
             self._children[alias]=StructuralControlRunner(scope,target,reviewed,**options)
         self._switch_foreground=switch_foreground
@@ -53,11 +58,11 @@ class StructuralControlPairRunner:
             try:return not self._closed and not cancel.is_set() and self.scope.current(command) and guard_ok() is True
             except Exception:return False
         try:
-            if not guard():raise Rejected("Selected-window pair command cancelled or expired.")
+            if not guard():raise Rejected("Selected-window set command cancelled or expired.")
             alias=self.scope.active_selected_alias
             child=self._children.get(alias)
             if child is None or child._used:
-                self.scope.close();raise Rejected("Selected-window pair needs fresh local review.")
+                self.scope.close();raise Rejected("Selected-window set needs fresh local review.")
             requested=getattr(command,"selected_switch_alias",None)
             if requested is not None:
                 return self._switch(command,cancel,child,alias,requested,guard,emit)
@@ -78,10 +83,10 @@ class StructuralControlPairRunner:
     def _switch(self,command,cancel,source,alias,requested,guard,emit):
         destination=self._children.get(requested)
         if destination is None or destination._used:
-            raise Rejected("Requested window is not in this exact reviewed pair.")
+            raise Rejected("Requested window is not in this exact reviewed set.")
         old,new=source.target,destination.target
         if not guard() or old._foreground()!=old.identity.hwnd or old._window()!=old.identity.hwnd:
-            raise Rejected("Focus the exact active "+alias+" before requesting the pair switch. No activation sent.")
+            raise Rejected("Focus the exact active "+alias+" before requesting the selected-window switch. No activation sent.")
         observed=old.observe()
         validate_observation(observed,old.identity)
         if (not guard() or not self.scope.selected_state_current(command,observed)
@@ -97,7 +102,7 @@ class StructuralControlPairRunner:
         def switch_guard():return guard() and self.scope.selected_switch_current(permit)
         try:
             if not switch_guard():raise Rejected("Exact pair switch revoked before activation.")
-            emit("acting","Switching between the two explicitly reviewed windows.")
+            emit("acting","Switching between explicitly reviewed windows.")
             if self._switch_foreground(old,new,command.cancel,switch_guard) is not True:
                 raise Rejected("Windows refused or interrupted the exact selected-window activation.")
             if not switch_guard() or new._window()!=new.identity.hwnd or new._foreground()!=new.identity.hwnd:
@@ -115,5 +120,5 @@ class StructuralControlPairRunner:
         except Exception:
             self.scope.close()
             if moved:
-                raise Rejected("Exact requested window reached foreground, but its retained reviewed state could not be verified. Review both windows again; no provider frame or second action sent.") from None
+                raise Rejected("Exact requested window reached foreground, but its retained reviewed state could not be verified. Review the selected windows again; no provider frame or second action sent.") from None
             raise

@@ -142,14 +142,17 @@ public-search primitives run directly under local scope without another model
 planning call. Cross-app return only uses the normal exact two-window scoped
 activation; the successfully saved editor is retained for focus only. Unexpected/uncertain effects stop rather than retry silently.
 
-Optional selected-app pair mode: locally preview and pin one ordinary
-known-navigation window, then preview a second and explicitly authorize the
-pair in Control. The second preview is **Current window**; focus it before
-commands. Deliberately say “Switch to pinned window” or “Switch to current
-window”. Only these exact already-reviewed identities share the finite action
-budget; structural actions and read-only guidance use only the active approved
-window. A changed preview, unrelated foreground or refused Windows activation
-stops the lane. No generic launch, arbitrary click, or continuous pair sharing.
+Optional selected-app window-set mode: locally preview and pin one to three
+ordinary known-navigation windows, then preview a final window and explicitly
+authorize the exact 2–4 member set in Control. The final preview is stable
+**Current window**; focus it before commands. With one pin say “Switch to
+pinned window”; with multiple pins say “Switch to pinned window 1”, 2 or 3
+as listed in the local consent. “Switch to current window” returns to the
+original final preview, not whichever app happens to be foreground. Only these
+exact already-reviewed identities share the finite action budget; structural
+operations and guidance use only the active approved window. Changed preview,
+unrelated foreground or Windows activation refusal stops the lane. No generic
+launch, arbitrary click, or continuous multi-window sharing.
 
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See

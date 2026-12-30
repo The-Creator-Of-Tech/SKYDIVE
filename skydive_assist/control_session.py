@@ -82,7 +82,7 @@ class SelectedTargetGrant:
 
 @dataclass(frozen=True)
 class SelectedSwitchPermit:
-    """One exact locally reserved two-window switch; never app launch."""
+    """One exact locally reserved selected-window switch; never app launch."""
     epoch: int
     sequence: int
     source_alias: str
@@ -215,16 +215,24 @@ def _norm(text):
 def _selected_switch_request(text):
     n=_norm(_addressed_text(text)).strip(" .!")
     n=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",n)
-    match=re.fullmatch(r"(?:switch to|return to)\s+(?:the\s+)?(pinned window|current window)",n)
-    return match.group(1) if match is not None else None
+    match=re.fullmatch(r"(?:switch to|return to)\s+(?:the\s+)?(current window|pinned window(?: (?:[123]|one|two|three))?)",n)
+    if match is None:return None
+    alias=match.group(1)
+    # Exact spoken numerals are canonical aliases, not rank guesses. The
+    # requested alias must still exist in the immutable local grant set.
+    for word,number in (("one","1"),("two","2"),("three","3")):
+        if alias=="pinned window "+word:return "pinned window "+number
+    return alias
 
 
 def _validate_selected_pair(grants,active):
     from .agent_session import _identity
-    if type(grants) is not tuple or len(grants)!=2:return False
+    if type(grants) is not tuple or not 2<=len(grants)<=4:return False
+    expected={"current window"} | ({"pinned window"} if len(grants)==2 else
+                                  {f"pinned window {index}" for index in range(1,len(grants))})
     aliases=set();handles=set()
     for grant in grants:
-        if (type(grant) is not SelectedTargetGrant or type(grant.alias) is not str or grant.alias not in {"pinned window","current window"} or
+        if (type(grant) is not SelectedTargetGrant or type(grant.alias) is not str or grant.alias not in expected or
                 grant.alias in aliases or not _identity(grant.identity) or grant.identity.hwnd in handles or
                 ntpath.basename(grant.identity.executable).casefold() not in {"mspaint.exe","calc.exe","calculatorapp.exe","notepad.exe"} or
                 type(grant.state_digest) is not str or re.fullmatch(r"[0-9a-f]{64}",grant.state_digest) is None or
@@ -234,7 +242,7 @@ def _validate_selected_pair(grants,active):
         if not exe.is_absolute() or re.fullmatch(r"[A-Za-z]:",exe.drive) is None or ".." in exe.parts:
             return False
         aliases.add(grant.alias);handles.add(grant.identity.hwnd)
-    return type(active) is str and active in aliases
+    return aliases==expected and type(active) is str and active in aliases
 
 
 _FILENAME=r"(?P<stem>[A-Za-z0-9][A-Za-z0-9_-]*(?: [A-Za-z0-9][A-Za-z0-9_-]*)*)(?:\.txt| dot txt)"
@@ -900,7 +908,7 @@ class ControlSession:
             self._command.cancel.set()
         if self._selected_switch_pending is not None or self._selected_step_pending is not None:
             # A focus transition or native action may have been dispatched.
-            # The exact retained two-window state cannot silently recover.
+            # The exact retained selected-window state cannot silently recover.
             self._selected_pair_valid=False
         self._selected_switch_pending=None
         self._selected_step_pending=None
@@ -993,10 +1001,10 @@ class ControlSession:
                     self._selected_step_pending is not None or self._pending is not None or self._actions>=self.max_actions or
                     source is None or destination is None or source is destination or source.identity!=source_identity or
                     destination.identity!=destination_identity or source_verified is not True or target_verified is not True):
-                raise Rejected("No current exact directed two-window switch is authorized.")
+                raise Rejected("No current exact directed reviewed-window switch is authorized.")
             if not self._selected_state_matches(source.alias,source_observation):
                 self._invalidate_selected_pair()
-                raise Rejected("Active reviewed source changed; re-arm both exact windows.")
+                raise Rejected("Active reviewed source changed; re-arm all selected windows.")
             self._actions+=1
             permit=SelectedSwitchPermit(command.epoch,self._actions,source.alias,destination.alias,
                                         source.identity,destination.identity,secrets.token_hex(24),command.cancel)
@@ -1017,7 +1025,7 @@ class ControlSession:
                 raise Rejected("Exact selected-window switch is stale; no result accepted.")
             if not self._selected_state_matches(permit.destination_alias,actual):
                 self._invalidate_selected_pair()
-                raise Rejected("Destination focus may have changed, but its reviewed state did not verify. Re-arm both windows; no provider transfer.")
+                raise Rejected("Destination focus may have changed, but its reviewed state did not verify. Re-arm all selected windows; no provider transfer.")
             self._selected_active=permit.destination_alias
             self._selected_switch_pending=None
             self._receipts.append(ControlReceipt("switch","selected",permit.sequence,True))
@@ -1147,7 +1155,7 @@ class ControlSession:
                         self._selected_step_pending is not None or command.selected_switch_alias is not None or
                         not self._selected_state_matches(grant.alias,observation)):
                     self._invalidate_selected_pair()
-                    raise Rejected("Exact active reviewed structural target or state changed; re-arm both windows.")
+                    raise Rejected("Exact active reviewed structural target or state changed; re-arm all selected windows.")
                 controls=[c for c in observation.controls if c.id==control_id]
                 if (len(controls)!=1 or controls[0].role!=role or controls[0].name!=label or
                         (kind!="wait" and kind not in controls[0].capabilities)):
@@ -1169,7 +1177,7 @@ class ControlSession:
                 if (grant is None or target_identity!=grant.identity or self._selected_switch_pending is not None or
                         self._selected_step_pending is not None or not self._selected_state_matches(grant.alias,observation)):
                     self._invalidate_selected_pair()
-                    raise Rejected("Exact active reviewed read-only target changed; re-arm both windows.")
+                    raise Rejected("Exact active reviewed read-only target changed; re-arm all selected windows.")
             self._actions += 1
             self._observation_reserved=True
             return command.cancel
@@ -1204,7 +1212,7 @@ class ControlSession:
                 return True
             except Exception:
                 self._invalidate_selected_pair()
-                raise Rejected("Exact selected-app transition could not be independently retained; re-arm both windows.") from None
+                raise Rejected("Exact selected-app transition could not be independently retained; re-arm all selected windows.") from None
 
     def reserve_disambiguation(self, command):
         """One local visible-link clarification, never rank or navigation."""

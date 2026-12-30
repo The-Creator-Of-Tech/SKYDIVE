@@ -352,19 +352,23 @@ class ConcurrentDesktopController(DesktopController):
                     and reviewed is not None and reviewed.identity==target.identity
                     and 0<=time.monotonic()-reviewed.captured_at<=30)
         pins=tuple(getattr(panel,"pinned",())) if panel is not None else ()
-        pinned_target,pinned_reviewed=pins[0] if len(pins)==1 else (None,None)
-        def pair_eligible():
-            return (eligible() and len(pins)==1 and len(getattr(panel,"pinned",()))==1
-                    and panel.pinned[0][0] is pinned_target and panel.pinned[0][1] is pinned_reviewed
-                    and type(pinned_target) is AgentNativeTarget and pinned_target._known_navigation is True
-                    and pinned_target.requires_action_review is False and pinned_reviewed is not None
-                    and pinned_reviewed.identity==pinned_target.identity and pinned_target is not target
-                    and pinned_target.identity.hwnd!=target.identity.hwnd
-                    and pinned_target.identity.label.casefold()!=target.identity.label.casefold()
-                    and 0<=time.monotonic()-pinned_reviewed.captured_at<=45)
+        def set_eligible():
+            if not eligible() or not 1<=len(pins)<=3 or len(getattr(panel,"pinned",()))!=len(pins):return False
+            handles={target.identity.hwnd};labels={target.identity.label.casefold()}
+            for index,(pin,frame) in enumerate(pins):
+                current_pin,current_frame=panel.pinned[index]
+                if (current_pin is not pin or current_frame is not frame or type(pin) is not AgentNativeTarget
+                        or pin._known_navigation is not True or pin.requires_action_review is not False
+                        or frame is None or frame.identity!=pin.identity or pin is target
+                        or pin.identity.hwnd in handles or pin.identity.label.casefold() in labels
+                        or not 0<=time.monotonic()-frame.captured_at<=45):return False
+                handles.add(pin.identity.hwnd);labels.add(pin.identity.label.casefold())
+            return True
         label=target.identity.label if eligible() else None
         opts={"selected_structural_label":label}
-        if pair_eligible():opts["pinned_structural_label"]=pinned_target.identity.label
+        if set_eligible():
+            if len(pins)==1:opts["pinned_structural_label"]=pins[0][0].identity.label
+            else:opts["pinned_structural_labels"]=tuple(pin.identity.label for pin,_ in pins)
         choices=review_control_session(self._dialog_parent(),**opts)
         if choices is None or not self._review_valid(generation):
             return False
@@ -392,11 +396,16 @@ class ConcurrentDesktopController(DesktopController):
                 from .direct_summary_output import DirectSummaryOutput
                 direct_output=DirectSummaryOutput(folder,confirmed=True)
             selected_targets=()
-            if getattr(choices,"selected_structural_pair",False):
-                if not pair_eligible():raise Rejected("CONTROL: The exact two locally reviewed previews changed or expired; review both again.")
+            pair_choice=getattr(choices,"selected_structural_pair",False)
+            set_choice=getattr(choices,"selected_structural_set",False)
+            if pair_choice or set_choice:
+                if (type(pair_choice) is not bool or type(set_choice) is not bool or pair_choice==set_choice
+                        or (pair_choice and len(pins)!=1) or (set_choice and len(pins) not in (2,3)) or not set_eligible()):
+                    raise Rejected("CONTROL: Exact locally reviewed preview set changed or expired; review all selected windows again.")
                 from .control_session import SelectedTargetGrant
-                selected_targets=tuple(SelectedTargetGrant(alias,t.identity,f.state_digest,sha256(f.png).hexdigest())
-                    for alias,t,f in (("pinned window",pinned_target,pinned_reviewed),("current window",target,reviewed)))
+                aliases=("pinned window",) if len(pins)==1 else tuple(f"pinned window {n}" for n in range(1,len(pins)+1))
+                entries=tuple((alias,t,f) for alias,(t,f) in zip(aliases,pins))+(("current window",target,reviewed),)
+                selected_targets=tuple(SelectedTargetGrant(alias,t.identity,f.state_digest,sha256(f.png).hexdigest()) for alias,t,f in entries)
             scope=ControlSession(authorized=True,approved_apps=choices.applications,
                 approved_hosts=choices.domains,output_path=choices.output_path,output_folder=folder,
                 allow_provider_frames=choices.allow_provider_frames,ttl_seconds=choices.ttl_seconds,
@@ -412,19 +421,19 @@ class ConcurrentDesktopController(DesktopController):
                     scope.close()
                     raise Rejected("CONTROL: Exact locally reviewed ordinary app preview expired or changed; review anew.")
                 if selected_targets:
-                    if not pair_eligible():
-                        scope.close();raise Rejected("CONTROL: Both exact reviewed previews must remain current at arm.")
+                    if not set_eligible():
+                        scope.close();raise Rejected("CONTROL: Every exact reviewed preview must remain current at arm.")
                     from .control_structural_pair import StructuralControlPairRunner
-                    runner=StructuralControlPairRunner(scope,(pinned_target,pinned_reviewed),(target,reviewed),
-                                                       switch_foreground=self._switch_foreground)
-                    # Sole ownership transferred only after both typed exact
+                    runner=StructuralControlPairRunner(scope,pins[0],(target,reviewed),
+                                                       switch_foreground=self._switch_foreground,additional_pins=pins[1:])
+                    # Sole ownership transferred only after all typed exact
                     # scopes have been constructed; do not close the detached pin.
                     self.control_runner=runner
                     panel.pinned=[]
                     panel._pin_label()
                     panel.target=None
                     panel._clear_preview()
-                    panel.status.set("Two exact reviewed windows transferred. Focus Current window before a command.")
+                    panel.status.set("Exact reviewed window set transferred. Focus Current window before a command.")
                 else:
                     from .control_structural import StructuralControlRunner
                     runner=StructuralControlRunner(scope,target,reviewed)
