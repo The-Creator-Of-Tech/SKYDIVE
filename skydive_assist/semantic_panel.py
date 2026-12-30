@@ -33,9 +33,9 @@ class SemanticPanel:
         self.status=tk.StringVar(master=self.window,value="Select one ordinary non-sensitive application. No input or upload.")
         shell=ttk.Frame(self.window,padding=12)
         shell.pack(fill="both",expand=True)
-        ttk.Label(shell,text="Explore an ordinary app",font=("Segoe UI",16,"bold")).pack(anchor="w")
-        ttk.Label(shell,text="Read-only selected foreground window. No model mouse/keyboard actions. "
-                  "Close private material and review the exact local preview before consenting to Gemini.",
+        ttk.Label(shell,text="Scoped dynamic semantic agent" if getattr(self,"agent_mode",False) else "Explore an ordinary app",font=("Segoe UI",16,"bold")).pack(anchor="w")
+        ttk.Label(shell,text=("One selected foreground ordinary app; verified semantic navigation only. " if getattr(self,"agent_mode",False) else "Read-only selected foreground window. No model mouse/keyboard actions. ")
+                  +"Close private material and review the exact local preview before consenting to Gemini.",
                   wraplength=730).pack(anchor="w",pady=4)
         row=ttk.Frame(shell)
         row.pack(fill="x")
@@ -66,7 +66,7 @@ class SemanticPanel:
         ttk.Entry(ask,textvariable=self.question).pack(side="left",fill="x",expand=True)
         self.ask_button=ttk.Button(ask,text="Explain with Gemini",command=self.ask,state="disabled")
         self.ask_button.pack(side="right",padx=3)
-        guidance=ttk.LabelFrame(shell,text="Read-only explanation (never an action)")
+        guidance=ttk.LabelFrame(shell,text="Verified operation evidence and final review" if getattr(self,"agent_mode",False) else "Read-only explanation (never an action)")
         guidance.pack(fill="x",pady=3)
         self.answer=tk.Text(guidance,height=5,wrap="word",state="disabled")
         self.answer.pack(fill="x",expand=True)

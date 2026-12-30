@@ -71,6 +71,7 @@ class DesktopController:
         self.privacy="No screen / mic shared"
         self.setup=None
         self.semantic_panel=None
+        self.agent_panel=None
         self.pending_guide=None
         self._terminal_media_status=None
         self.status=tk.StringVar(value="Open a supported app and select it.")
@@ -128,6 +129,8 @@ class DesktopController:
         self.panel_native_button.pack(anchor="w",pady=(0,8))
         self.panel_semantic_button=ttk.Button(pane,text="Explore ordinary app (read-only)",command=self.open_semantic)
         self.panel_semantic_button.pack(anchor="w",pady=(0,6))
+        self.panel_agent_button=ttk.Button(pane,text="Dynamic selected-app agent",command=self.open_agent)
+        self.panel_agent_button.pack(anchor="w",pady=(0,6))
         ttk.Label(pane,text="One test: choose a compatible fresh Notepad or launch a new one, choose a new .txt file, "
                   "approve exact synthetic text, then wait for actual verified readback. No prior Target/View required.",
                   wraplength=620).pack(anchor="w")
@@ -195,6 +198,16 @@ class DesktopController:
         self.semantic_panel=SemanticPanel(self)
         return True
 
+    def open_agent(self):
+        if self._busy():
+            return False
+        if self.agent_panel and not self.agent_panel.closed:
+            self.agent_panel.window.lift()
+            return True
+        from .agent_panel import AgentPanel
+        self.agent_panel=AgentPanel(self)
+        return True
+
     def settings(self):
         if self._busy():
             self._display(self.phase,"Stop the active task before changing provider setup.")
@@ -260,6 +273,10 @@ class DesktopController:
             picked.append("semantic")
             dialog.destroy()
         ttk.Button(dialog,text="Explore another ordinary app (read-only)",command=semantic).pack(pady=(0,6))
+        def agent():
+            picked.append("agent")
+            dialog.destroy()
+        ttk.Button(dialog,text="Dynamic selected-app agent",command=agent).pack(pady=(0,6))
         ttk.Button(dialog,text="Cancel",command=dialog.destroy).pack(pady=(0,8))
         dialog.grab_set()
         self.root.wait_window(dialog)
@@ -271,6 +288,8 @@ class DesktopController:
             return self._confirm_launch_notepad()
         if picked[0]=="semantic":
             return self.open_semantic()
+        if picked[0]=="agent":
+            return self.open_agent()
         return self._install_target(picked[0])
 
     def _confirm_launch_chrome(self,pending_query=None,*,consent_guard=lambda:True):
@@ -956,7 +975,7 @@ class DesktopController:
             ttk.Label(body,text="Same audio-only setup as v0.3.1. Use this for a controlled voice connection test. Typed tasks remain available; spoken task review is not enabled.",
                       wraplength=435).pack(anchor="w",pady=(0,5))
             ttk.Radiobutton(body,text="Voice + reviewed spoken tasks (Gemini task requests)",variable=mode,value="audio").pack(anchor="w",pady=3)
-            ttk.Label(body,text="Gemini can propose Notepad or public Chrome search tasks, not execute them directly. Review and authorize the actual work. No automatic retry or mode switching.",
+            ttk.Label(body,text="Gemini can propose selected-app navigation goals or exact Notepad/public Chrome tasks, not execute them directly. Review and authorize the actual work. No automatic retry or mode switching.",
                       wraplength=435).pack(anchor="w",pady=(0,5))
             ttk.Radiobutton(body,text="Voice + transcript only (diagnostic, no task tool)",variable=mode,value="transcript").pack(anchor="w",pady=3)
         else:
@@ -1092,9 +1111,10 @@ class DesktopController:
                       "Stopping • no new input" if self._busy() else "No screen / mic shared")
 
     def _invalidate_semantic_scope(self):
-        panel=getattr(self,"semantic_panel",None)
-        if panel and not panel.closed:
-            panel.invalidate_scope()
+        for name in ("semantic_panel","agent_panel"):
+            panel=getattr(self,name,None)
+            if panel and not panel.closed:
+                panel.invalidate_scope()
 
     def poll(self):
         if getattr(self,"panel_requested",None) is not None and self.panel_requested.is_set() and not self.closing:
@@ -1209,8 +1229,10 @@ class DesktopController:
             self._finish_close()
 
     def _finish_close(self):
-        if getattr(self,"semantic_panel",None) and not self.semantic_panel.closed:
-            self.semantic_panel.close(parent_closing=True)
+        for name in ("semantic_panel","agent_panel"):
+            panel=getattr(self,name,None)
+            if panel and not panel.closed:
+                panel.close(parent_closing=True)
         self._detach()
         self.hotkey.close()
         self.panel_hotkey.close()

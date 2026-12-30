@@ -40,7 +40,7 @@ MAX_TRANSCRIPT_EVENTS = 512
 MAX_TASK_CALLS = 32
 TASK_TRANSCRIPT_TTL = 20.0
 TASK_NAME = "request_desktop_task"
-TASK_INTENTS = ("notepad_draft", "chrome_search", "open_notepad", "open_chrome", "save_notepad")
+TASK_INTENTS = ("notepad_draft", "chrome_search", "open_notepad", "open_chrome", "save_notepad", "navigate_selected_app")
 TASK_EMPTY_INTENTS = frozenset({"open_notepad", "open_chrome", "save_notepad"})
 TASK_OUTCOME_STATUSES = frozenset({"completed", "failed", "cancelled"})
 # Gemini output can arrive faster than real-time playback. Bound the queue
@@ -75,7 +75,11 @@ TASK_SYSTEM = (
     "user explicitly requests it in speech. The local desktop broker supports "
     "opening Notepad or Chrome, drafting literal text in an approved fresh "
     "Notepad editor, saving a previously verified unsaved draft to a new user-chosen path, "
-    "or public web search in approved Chrome. You cannot directly "
+    "or public web search in approved Chrome. For a spoken request to perform ordinary "
+    "navigation in a selected local app, use navigate_selected_app with the entire exact "
+    "recognized user utterance as objective; never rewrite or infer it. This requests "
+    "a single human-reviewed dynamic semantic navigation session in an already "
+    "selected compatible app. Questions/explanations are not action requests. You cannot directly "
     "control the desktop: the tool queues a proposal for explicit human review "
     "only, not execution. Awaiting user review is not completion. Never claim "
     "an action was performed unless a later matching final verified completion status confirms it. "
@@ -94,7 +98,7 @@ def _task_declaration():
                 "intent": {"type": "STRING", "enum": list(TASK_INTENTS)},
                 "objective": {"type": "STRING", "description":
                     "Exact literal Notepad text or public search query (max 1024 characters); "
-                    "empty string for open_notepad/open_chrome/save_notepad. No path, shell, credentials or other actions."}
+                    "entire exact recognized user utterance for navigate_selected_app; empty string for open_notepad/open_chrome/save_notepad. No path, shell, credentials or other actions."}
             }, "required": ["intent", "objective"]}}
 
 

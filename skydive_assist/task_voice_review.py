@@ -7,7 +7,7 @@ The user must still review actual text and authorize the real target scope.
 import re
 from dataclasses import dataclass
 
-_INTENTS={"open_notepad","open_chrome","notepad_draft","chrome_search","save_notepad"}
+_INTENTS={"open_notepad","open_chrome","notepad_draft","chrome_search","save_notepad","navigate_selected_app"}
 _NOTE=("notepad","note pad","नोटपैड","नोट पैड")
 _CHROME=("chrome","क्रोम")
 _OPEN=("open","launch","start","kholo","khol","kholna","खोल","खोलो","खोलना")
@@ -29,6 +29,8 @@ def match_task_to_transcript(intent,objective,transcript,selected_app=None):
         return False
     heard=_normalize(transcript)
     literal=_normalize(objective)
+    if intent=="navigate_selected_app":
+        return selected_app=="general-agent" and bool(literal) and literal==heard
     note=_contains_word(heard,_NOTE)
     chrome=_contains_word(heard,_CHROME)
     if intent=="open_notepad":

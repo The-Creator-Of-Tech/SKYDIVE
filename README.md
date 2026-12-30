@@ -7,15 +7,15 @@ current parity and physical verification are incomplete.
 
 ## Download and install
 
-**Latest hash-verified diagnostic prerelease:** [v0.3.6-diagnostic](https://github.com/The-Creator-Of-Tech/SKYDIVE/releases/tag/v0.3.6-diagnostic).
+**Latest hash-verified diagnostic prerelease:** [v0.3.8-diagnostic](https://github.com/The-Creator-Of-Tech/SKYDIVE/releases/tag/v0.3.8-diagnostic).
 
 Download the Windows x64 installer from the Assets section. It bundles the
 Python runtime and voice/native dependencies; no manual Python setup is
 needed. It is a per-user diagnostic installer, not a signed-publisher or
 production-readiness claim. Close earlier Aero instances before installing.
 
-- [Actual hosted installed lifecycle run](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52550247814)
-- [Separate candidate checks — failed native/legacy gates; portable passed](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52550247879)
+- [Actual hosted installed lifecycle run](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52554719303)
+- [Separate candidate checks — failed native/legacy gates; portable passed](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52554719364)
 - [Detailed v0.3.5 actual diagnostic and known limits](docs/LOCAL-VERIFICATION-035.md)
 - [Independent reference parity audit: exact v0.3.5 historical snapshot](docs/PARITY-AUDIT-035.md)
 
@@ -157,3 +157,34 @@ and refuses old task, launch, Save As, guide, speech recording, Live and
 ordinary-app review approvals after Stop/redirection. A genuinely fresh
 review is required. Physical Windows acceptance and actual provider access
 are still separate gates; see [Stop/consent regression](docs/STOP-CONSENT-038.md).
+
+
+## General semantic agent development checkpoint
+
+The isolated development branch introduces a different, dynamic architecture
+instead of another fixed task-command list. In regular Controls choose
+**Dynamic selected-app agent**, or choose the same option under Target. Preview
+one compatible ordinary app locally, enter your actual objective (or copy
+current reviewed Live input via **Review spoken goal and start**), optionally choose
+a measurable observed control goal, and authorize the bounded session once.
+The planner proposes one semantic operation at a time using current screenshot,
+trusted runtime control capability/state and prior independently verified
+receipts. The broker checks fresh state, dispatches one native UI Automation
+operation, reobserves and independently validates its effect before another
+proposal. Unknown or consequential operations remain guidance-only. This is
+not an all-app agent: the initial native scope permits only benign navigation
+in verified local ordinary Paint/Calculator/Notepad contexts. A separate explicit fresh blank Notepad literal-edit scope uses the same
+dynamic planner and policy broker. Enter the exact local text in its separate
+box; the model chooses only the observed edit capability and the actual native
+adapter independently verifies the precise text digest/length before ending
+the session. No raw literal field or post-edit screenshot is sent. Arbitrary
+clicks, general editing of existing documents, system tools, online actions
+and cross-app dispatch remain excluded; the existing exact search/save
+adapters remain separate.
+
+No natural-language completion claim is inferred from the model: without a
+reviewed observable goal, the user must review the result. The reviewed Live task tool can propose a natural selected-app objective only if it matches the actual complete recognized utterance; the same one user session review and cancellation share the existing Live/action lanes;
+not an autonomous arbitrary spoken task. See [architecture and acceptance
+scope](docs/GENERAL-AGENT-DEVELOPMENT.md). This branch is development only;
+separate production readiness, physical app and provider acceptance remain
+unverified.

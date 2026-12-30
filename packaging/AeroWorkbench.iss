@@ -6,7 +6,7 @@
 #ifndef OutputDir
   #error OutputDir is required
 #endif
-#define ProductVersion "0.3.8"
+#define ProductVersion "0.4.0-dev"
 [Setup]
 AppId={{AB6D0832-FD6A-4E26-9064-5C2D7705D12C}
 AppName=Aero Workbench

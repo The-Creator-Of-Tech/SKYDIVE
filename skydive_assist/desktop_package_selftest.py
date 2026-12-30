@@ -118,6 +118,18 @@ def run_selftest(directory_value):
             raise Rejected("Actual explorer did not open in a no-capture/no-upload state.")
         explorer.close()
         root.update()
+        if not controller.panel_agent_button.winfo_viewable():
+            raise Rejected("Actual dynamic navigation entry not visible.")
+        controller.panel_agent_button.invoke()
+        root.update()
+        agent=controller.agent_panel
+        if (not agent or not agent.window.winfo_viewable() or agent.target is not None
+                or agent.frame is not None or not agent.ask_button.instate(["disabled"])):
+            raise Rejected("Actual agent UI did not open in no-target/no-dispatch state.")
+        agent.close()
+        root.update()
+        report["checks"].append("actual dynamic navigation agent opens with no selected target and no action authority")
+
         report["checks"].append("actual ordinary read-only explorer opens locally with no selected image and provider submission disabled")
         controller.show_bar()
         root.update()

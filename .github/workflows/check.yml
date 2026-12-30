@@ -4,6 +4,7 @@ on:
     branches:
       - main
       - windows-live-concurrent-candidate-20261230
+      - windows-general-agent-development-20261230
   pull_request:
   workflow_dispatch:
 permissions:
@@ -80,3 +81,9 @@ jobs:
         env:
           AERO_TEST_SEMANTIC_NATIVE: "1"
         run: python -m unittest tests.test_semantic_window tests.test_semantic_guide -v
+      - name: Actual selected ordinary app semantic navigation
+        if: always()
+        env:
+          AERO_TEST_AGENT_NATIVE: "1"
+          AERO_TEST_AGENT_LITERAL: "1"
+        run: python -m unittest tests.test_agent_native -v

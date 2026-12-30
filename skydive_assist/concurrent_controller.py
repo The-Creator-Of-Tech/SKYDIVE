@@ -308,6 +308,11 @@ class ConcurrentDesktopController(DesktopController):
         revision=self.voice_revision
         target=self.target
         selected=target.identity.app if target is not None else None
+        if request.intent=="navigate_selected_app":
+            panel=getattr(self,"agent_panel",None)
+            if panel is None or panel.closed or panel.target is None or panel.frame is None:
+                return False
+            selected="general-agent"
         if request.intent=="save_notepad":
             from .desktop_broker import DesktopReceipt
             prior=getattr(self,"retained_receipt",None)
@@ -402,6 +407,14 @@ class ConcurrentDesktopController(DesktopController):
         self.scope_outcome=proposal
         accepted=False
         try:
+            if req.intent=="navigate_selected_app":
+                panel=getattr(self,"agent_panel",None)
+                if panel is None or panel.closed or panel.target is None or panel.frame is None:
+                    return False
+                panel.question.set(req.objective)
+                accepted=panel.ask(expected_voice_revision=proposal.voice_revision,
+                                   consent_guard=lambda:self._proposal_current(proposal))
+                return accepted
             if req.intent=="save_notepad":
                 accepted=self._review_retained_save(consent_guard=lambda:self._proposal_current(proposal))
                 return accepted
@@ -535,7 +548,7 @@ class ConcurrentDesktopController(DesktopController):
             return False
         # Separate explicit consent for input transcripts and any task sharing.
         if transcript and not messagebox.askyesno("Consent to reviewed voice corrections?",
-            ("Gemini can propose supported desktop tasks for your review. Proposals are held only in memory and never grant task authority. "
+            ("Gemini can propose supported exact desktop tasks or a dynamic selected-app navigation goal for your review. Proposals are held only in memory and never grant task authority. "
              "You must review and authorize actual work. Only bounded verified completed/failed/cancelled status is returned to Live, never file paths or document text. " if task_mode else "Input transcription only; no model task requests are enabled. ")
             +"Actual input speech fragments may stop an active task. If a screen is attached, later separately authorized tasks in that exact app "
             "may share their verified current frames. Voice remains active if screen sharing pauses. Continue?",
