@@ -430,3 +430,21 @@ class SelectedSummaryExportRunnerTests(unittest.TestCase):
         self.assertEqual(c.control_runner.direct_output.identity_key,c.control_session.workspace_identity)
         self.assertEqual(c.control_session.output_folder,self.backend.root_path)
         c.live.assert_called_once_with(control=True);c.control_runner.close()
+
+
+class LaterCaptureTickTests(unittest.TestCase):
+    def test_equal_clock_waits_for_actual_strictly_later_tick_and_stops_on_cancel(self):
+        from skydive_assist.control_structural import _await_later_capture_tick
+        values=iter((10.,10.,10.0156));seen=[]
+        _await_later_capture_tick(10.,threading.Event(),lambda:True,clock=lambda:(seen.append(1),next(values))[1])
+        self.assertEqual(len(seen),3)
+        cancel=threading.Event();cancel.set()
+        with self.assertRaises(Rejected):_await_later_capture_tick(10.,cancel,lambda:True,clock=lambda:11.)
+        with self.assertRaises(Rejected):_await_later_capture_tick(10.,threading.Event(),lambda:False,clock=lambda:11.)
+    def test_no_later_tick_never_fabricates_a_timestamp(self):
+        from skydive_assist.control_structural import _await_later_capture_tick
+        from unittest.mock import Mock
+        cancel=Mock();cancel.is_set.return_value=False;cancel.wait.return_value=False
+        with self.assertRaisesRegex(Rejected,"later selected source capture"):
+            _await_later_capture_tick(10.,cancel,lambda:True,clock=lambda:10.)
+        self.assertEqual(cancel.wait.call_count,21)

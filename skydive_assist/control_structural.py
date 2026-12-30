@@ -21,6 +21,21 @@ from .semantic_guidance import explain_semantic, SemanticExplanation
 
 
 
+def _await_later_capture_tick(earlier,cancel,guard,*,clock=time.monotonic):
+    """Require a genuine later monotonic tick before a postcondition capture.
+
+    Windows clocks can have millisecond-scale granularity. Never synthesize
+    timestamp increments or accept an equal-tick distinct opaque revision.
+    Wait at most about 100ms and preserve the exact cancellation/guard.
+    """
+    for _ in range(21):
+        if cancel.is_set() or guard() is not True:
+            raise Rejected("Selected source recapture revoked.")
+        if clock()>earlier:return
+        if cancel.wait(.005):raise Rejected("Selected source recapture cancelled.")
+    raise Rejected("Unable to establish a genuinely later selected source capture; no verified receipt.")
+
+
 class StructuralControlRunner:
     """Own one explicitly consented exact app and its reviewed local frame.
 
@@ -80,6 +95,7 @@ class StructuralControlRunner:
         validate_observation(current,self.target.identity)
         if source_bound:
             self.scope.reserve_read_only(command,target_identity=self.target.identity,observation=current)
+        reserved_at=time.monotonic()
         if not guard() or not same_observation(current,self.reviewed) or current.png!=self.reviewed.png or (self._paired and not self.scope.selected_state_current(command,current)):
             self._used=True
             raise Rejected("Selected app changed since the consented preview; no provider transfer.")
@@ -96,6 +112,8 @@ class StructuralControlRunner:
             if type(explanation) is not SemanticExplanation or not guard():
                 raise Rejected("Selected app explanation revoked or invalid.")
             self.target.verify_frame(frame)
+            if getattr(command,"selected_summary_only",False):
+                _await_later_capture_tick(max(current.captured_at,reserved_at),cancel,guard)
             after=self.target.observe()
             validate_observation(after,self.target.identity)
             if not guard() or not same_observation(current,after) or current.png!=after.png:
@@ -143,6 +161,7 @@ class StructuralControlRunner:
         began=False;returned=False
         try:
             self.scope.claim(permit)
+            claimed_at=time.monotonic()
             # Authorization already pinned the exact fresh before capture.
             # During native create only the current claimed permit, native
             # foreground identity and bounded age are required; the distinct
@@ -155,6 +174,7 @@ class StructuralControlRunner:
             began=True
             evidence=self.direct_output.create(leaf,text,native_cancel,guard_ok=current)
             returned=True
+            _await_later_capture_tick(max(before.captured_at,claimed_at),native_cancel,current)
             after=actual_source()
             if not guard() or not self.scope.selected_summary_save_current(permit,after):
                 raise Rejected("Selected summary save revoked before receipt acceptance.")
