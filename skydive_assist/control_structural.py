@@ -4,6 +4,7 @@ This opt-in lane uses the existing dynamic planner and native UIA verification;
 it is not application-wide input or execution authority. No arbitrary typing,
 click, external dispatch, unknown-app mutation or model-created permission.
 """
+import os
 import threading
 import time
 
@@ -12,7 +13,7 @@ from .agent_planner import plan_step
 from .agent_runner import run_agent
 from .agent_session import (AgentSession, GoalCheck, NextAction, PolicyBroker,
                             same_observation, validate_observation,
-                            MAX_APPROVAL_AGE)
+                            MAX_APPROVAL_AGE, MAX_AGE)
 from .control_session import ControlSession, _norm, _contains_literal, selected_structural_kinds
 from .control_runner import ControlResult
 from .session import Rejected
@@ -30,13 +31,20 @@ class StructuralControlRunner:
     reported when there is no independently specified final goal.
     """
 
-    def __init__(self, scope, target, reviewed, *, planner=plan_step, explainer=explain_semantic, paired=False):
+    def __init__(self, scope, target, reviewed, *, planner=plan_step, explainer=explain_semantic, paired=False, direct_output=None):
         if (type(scope) is not ControlSession or not scope.selected_structural or
                 not scope.allow_provider_frames or type(target) is not AgentNativeTarget or
                 target._known_navigation is not True or target.requires_action_review is not False or
                 not callable(planner) or not callable(explainer)):
             raise Rejected("Explicit known selected-app structural scope required.")
         validate_observation(reviewed, target.identity, max_age=MAX_APPROVAL_AGE)
+        from .direct_summary_output import DirectSummaryOutput
+        selected_output=getattr(scope,"selected_structural_direct_save",False)
+        if (selected_output and (paired or type(direct_output) is not DirectSummaryOutput
+                or direct_output.identity_key!=scope.workspace_identity
+                or os.path.normcase(direct_output.root)!=os.path.normcase(scope.output_directory))) or (not selected_output and direct_output is not None):
+            raise Rejected("Exact selected-app direct-output capability required.")
+        self.direct_output=direct_output
         self.scope, self.target, self.reviewed = scope, target, reviewed
         self._paired=paired is True
         if self._paired != bool(getattr(scope,"selected_targets",())):
@@ -50,6 +58,9 @@ class StructuralControlRunner:
     def close(self):
         self._closed = True
         if not self._paired:self.scope.close()
+        if self.direct_output is not None:
+            self.direct_output.close()
+            self.direct_output=None
         self.target.close()
 
     def _explain_current(self,command,cancel,*,guard_ok,emit):
@@ -63,10 +74,11 @@ class StructuralControlRunner:
                 return False
         if not guard():
             raise Rejected("Focus the exact reviewed selected app before read-only explanation; no focus changed.")
-        if not self._paired:self.scope.reserve_read_only(command)
+        source_bound=self._paired or self.direct_output is not None
+        if not source_bound:self.scope.reserve_read_only(command)
         current=self.target.observe()
         validate_observation(current,self.target.identity)
-        if self._paired:
+        if source_bound:
             self.scope.reserve_read_only(command,target_identity=self.target.identity,observation=current)
         if not guard() or not same_observation(current,self.reviewed) or current.png!=self.reviewed.png or (self._paired and not self.scope.selected_state_current(command,current)):
             self._used=True
@@ -89,6 +101,11 @@ class StructuralControlRunner:
             if not guard() or not same_observation(current,after) or current.png!=after.png:
                 raise Rejected("Selected app changed before explanation acceptance.")
             self.reviewed=after
+            if getattr(command,"selected_summary_only",False):
+                if self.scope.finish_selected_summary(command,current,after,explanation.text) is not True:
+                    raise Rejected("Selected visible-content summary source could not be independently retained.")
+                return ControlResult((),"Model summary retained from the exact reviewed visible content for optional direct save. Factual accuracy not independently verified. No input.",
+                                     summary=explanation.text,source="Selected app")
             offer=None
             if getattr(command,"teaching_only",False) and explanation.control_id is not None:
                 from .control_teaching import make_teaching_offer
@@ -97,6 +114,57 @@ class StructuralControlRunner:
                                  summary=explanation.text,source="Selected app",guide=offer)
         except Exception:
             self._used=True
+            if self.direct_output is not None:self.scope.invalidate_selected_summary()
+            raise
+
+    def _save_selected_summary(self,command,cancel,*,guard_ok,emit):
+        from .control_session import SelectedSummarySaveEvidence,DirectSaveEvidence
+        from .desktop_broker import _LinkedCancellation
+        def guard():
+            try:return (not self._closed and not cancel.is_set() and self.scope.current(command)
+                and guard_ok() is True and self.target._window()==self.target.identity.hwnd
+                and self.target._foreground()==self.target.identity.hwnd)
+            except Exception:return False
+        def actual_source():
+            if not guard():raise Rejected("Focus the exact reviewed summary source. No file operation authorized.")
+            actual=self.target.observe()
+            validate_observation(actual,self.target.identity)
+            if not guard() or not same_observation(actual,self.reviewed) or actual.png!=self.reviewed.png:
+                self.scope.invalidate_selected_summary()
+                raise Rejected("Exact reviewed summary source changed; review again. No further file operation authorized.")
+            return actual
+        text=self.scope.summary_text;path=self.scope.save_command_path(command);leaf=command.output_name
+        if self.direct_output is None or not text or not path or not leaf:
+            raise Rejected("No current exact source-bound selected summary or direct output grant.")
+        self.direct_output.check()
+        before=actual_source()
+        permit=self.scope.authorize(command,"direct_save","workspace",value=text,url=path,target_verified=True,
+            workspace_identity=self.direct_output.identity_key,evidence=SelectedSummarySaveEvidence(before))
+        began=False;returned=False
+        try:
+            self.scope.claim(permit)
+            # Authorization already pinned the exact fresh before capture.
+            # During native create only the current claimed permit, native
+            # foreground identity and bounded age are required; the distinct
+            # chronologically later source is checked only at receipt time.
+            def current():return (guard() and self.scope.permit_current(permit)
+                                  and 0<=time.monotonic()-before.captured_at<=MAX_AGE)
+            if not current():raise Rejected("Selected summary save revoked before creation.")
+            emit("acting","Creating one exact new summary text file directly. No provider call or editor.")
+            native_cancel=_LinkedCancellation(command.cancel,self.scope.deadline,time.monotonic)
+            began=True
+            evidence=self.direct_output.create(leaf,text,native_cancel,guard_ok=current)
+            returned=True
+            after=actual_source()
+            if not guard() or not self.scope.selected_summary_save_current(permit,after):
+                raise Rejected("Selected summary save revoked before receipt acceptance.")
+            self.scope.finish(permit,DirectSaveEvidence(self.direct_output.identity_key,evidence,after))
+            return ControlResult(("direct_save",),"Saved verified new selected-app summary directly: "+leaf+". Exact UTF-8 bytes verified; no editor opened.",saved=True)
+        except Exception as exc:
+            self.scope.fail(permit)
+            self.scope.invalidate_selected_summary()
+            if returned or (began and not isinstance(exc,Rejected)):
+                raise Rejected("Direct output may have been created, but its current source or receipt could not be verified. Inspect the folder; no retry or cleanup.") from None
             raise
 
     def capture_idle_live_frame(self,cancel):
@@ -138,6 +206,10 @@ class StructuralControlRunner:
             raise Rejected("Selected app preview consumed or command stale; re-arm a fresh exact preview.")
         if command.ordinal_only or command.reference_only:
             raise Rejected("Visual reference is not independently grounded in this selected app. Speak the exact safe visible control name and operation; no input.")
+        if self.direct_output is not None and getattr(command,"direct_file_save",False):
+            return self._save_selected_summary(command,cancel,guard_ok=guard_ok,emit=emit)
+        if self.direct_output is not None and not command.read_only:
+            raise Rejected("Selected-app summary export mode is read-only except its exact one-file save.")
         if command.read_only:
             return self._explain_current(command,cancel,guard_ok=guard_ok,emit=emit)
         self._used = True

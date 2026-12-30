@@ -284,3 +284,149 @@ class StructuralWindowSetTests(unittest.TestCase):
                     self.assertEqual(tuple(g.identity for g in c.control_session.selected_targets),expected)
                     self.assertEqual(panel.pinned,[]);self.assertIsNone(panel.target);c.live.assert_called_once_with(control=True)
                     c.control_runner.close()
+
+
+@unittest.skipUnless(__import__('sys').platform=="win32","Actual native Windows selected-summary file boundary")
+class ActualWindowsSelectedSummaryExportTests(unittest.TestCase):
+    """Actual pinned NTFS output through structural runner; semantic/provider source synthetic."""
+    def run_case(self,variant):
+        from hashlib import sha256
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from skydive_assist.control_session import SelectedTargetGrant
+        from skydive_assist.direct_summary_output import DirectSummaryOutput
+        temp=TemporaryDirectory(prefix="AeroSelectedSummary");self.addCleanup(temp.cleanup)
+        folder=Path(temp.name).resolve(strict=True)
+        output=DirectSummaryOutput(str(folder),confirmed=True);self.addCleanup(output.close)
+        target=NativeBoundary(time.monotonic)
+        target.identity=replace(target.identity,executable=r"C:\Windows\System32\notepad.exe",window_class="Notepad")
+        target._window=lambda:target.identity.hwnd
+        reviewed=target.observe()
+        scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,
+            allow_provider_frames=True,selected_structural_direct_save=True,output_folder=str(folder),
+            workspace_identity=output.identity_key,selected_summary_source=SelectedTargetGrant("current window",target.identity,reviewed.state_digest,sha256(reviewed.png).hexdigest()))
+        summary="Reviewed visible content • अभ्यास\nBonjour 😀"
+        requests=[];cancel=threading.Event()
+        def explain(frame,objective,**opts):
+            self.assertTrue(opts["guard_ok"]());self.assertEqual(frame.identity,target.identity)
+            requests.append(objective);return SemanticExplanation(summary,None)
+        with patch("skydive_assist.control_structural.AgentNativeTarget",NativeBoundary):
+            runner=StructuralControlRunner(scope,target,reviewed,direct_output=output,explainer=explain,
+                planner=lambda *_a,**_kw:self.fail("Export mode cannot run structural planner"))
+        self.addCleanup(runner.close)
+        def run(text,rev):
+            cmd=scope.begin_command(text,rev,rev,voice_current=lambda:True)
+            return runner.run(cmd,cancel,foreground=lambda *_:self.fail("No activation authorized"),
+                guard_ok=lambda:True,bind_broker=lambda _:self.fail("No editor or input authorized"),emit=lambda *a:None)
+        output_file=folder/"visible notes.txt"
+        run("Explain this screen",1);self.assertIsNone(scope.summary_text)
+        with self.assertRaises(Rejected):run("Save summary directly as visible notes.txt",2)
+        self.assertFalse(output_file.exists())
+        result=run("Summarize this visible content",3)
+        self.assertEqual(result.summary,summary);self.assertEqual(scope.summary_text,summary)
+        if variant=="existing":output_file.write_bytes(b"preserve")
+        if variant=="drift":
+            image=BytesIO();Image.new("RGB",(200,100),"black").save(image,format="PNG");target.png=image.getvalue()
+        if variant=="cancel":cancel.set()
+        if variant=="success":
+            saved=run("Save summary directly as visible notes.txt",4)
+            self.assertEqual(saved.verified_actions,("direct_save",));self.assertTrue(saved.saved)
+            self.assertEqual(output_file.read_bytes(),summary.encode("utf-8"))
+            with self.assertRaises(Rejected):run("Save summary directly as another.txt",5)
+            self.assertFalse((folder/"another.txt").exists())
+        else:
+            with self.assertRaises(Rejected):run("Save summary directly as visible notes.txt",4)
+            self.assertNotIn("direct_save",[r.kind for r in scope.receipts])
+            if variant=="existing":self.assertEqual(output_file.read_bytes(),b"preserve")
+            else:self.assertFalse(output_file.exists())
+        self.assertEqual(requests,["Explain this screen","Summarize this visible content"])
+        self.assertEqual(target.executed,[]);runner.close()
+    def test_real_native_selected_summary_new_utf8_file(self):self.run_case("success")
+    def test_real_native_selected_summary_existing_never_overwritten(self):self.run_case("existing")
+    def test_real_native_selected_summary_changed_source_no_file(self):self.run_case("drift")
+    def test_real_native_selected_summary_pre_cancel_no_file(self):self.run_case("cancel")
+
+
+class SelectedSummaryExportRunnerTests(unittest.TestCase):
+    """Connected local guard/receipt path; synthetic native file and provider boundary."""
+    def setUp(self):
+        from hashlib import sha256
+        from unittest.mock import Mock
+        from skydive_assist.control_session import SelectedTargetGrant
+        from skydive_assist.direct_summary_output import DirectSummaryOutput
+        from skydive_assist.workspace_output import WorkspaceEvidence
+        root=r"C:\Users\Fixture\Selected"
+        self.backend=Mock(root_path=root,_chain=[(123,(7,42),root)])
+        self.backend.check.return_value=True
+        self.backend.create_text.side_effect=lambda parts,text,**kw:WorkspaceEvidence(parts,"text",len(text.encode()),sha256(text.encode()).hexdigest())
+        factory=patch("skydive_assist.direct_summary_output.WorkspaceRoot",return_value=self.backend);factory.start();self.addCleanup(factory.stop)
+        output=DirectSummaryOutput(root,confirmed=True);self.addCleanup(output.close)
+        self.target=NativeBoundary(time.monotonic)
+        self.target.identity=replace(self.target.identity,executable=r"C:\Windows\System32\notepad.exe",window_class="Notepad")
+        self.target._window=lambda:self.target.identity.hwnd
+        frame=self.target.observe();self.summary="Visible reviewed summary • अभ्यास"
+        self.scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,allow_provider_frames=True,
+            selected_structural_direct_save=True,output_folder=root,workspace_identity=output.identity_key,
+            selected_summary_source=SelectedTargetGrant("current window",self.target.identity,frame.state_digest,sha256(frame.png).hexdigest()))
+        self.plans=[]
+        def explain(frame,objective,**kwargs):
+            self.assertTrue(kwargs["guard_ok"]());self.plans.append(objective);return SemanticExplanation(self.summary,None)
+        with patch("skydive_assist.control_structural.AgentNativeTarget",NativeBoundary):
+            self.runner=StructuralControlRunner(self.scope,self.target,frame,direct_output=output,explainer=explain,
+                planner=lambda *_a,**_kw:self.fail("No selected export structural planner"))
+        self.addCleanup(self.runner.close)
+    def run_command(self,text,rev):
+        c=self.scope.begin_command(text,rev,rev,voice_current=lambda:True)
+        return self.runner.run(c,threading.Event(),foreground=lambda *_:self.fail("No activation"),
+            guard_ok=lambda:True,bind_broker=lambda _:self.fail("No editor/input"),emit=lambda *a:None)
+    def test_explicit_summary_saved_once_without_provider_or_editor_fallback(self):
+        self.run_command("Explain this screen",1);self.assertIsNone(self.scope.summary_text)
+        with self.assertRaises(Rejected):self.run_command("Save summary directly as notes.txt",2)
+        self.run_command("Summarize this visible content",3)
+        result=self.run_command("Save summary directly as notes.txt",4)
+        self.assertEqual(result.verified_actions,("direct_save",));self.assertTrue(result.saved)
+        self.assertEqual(self.backend.create_text.call_args.args,(("notes.txt",),self.summary))
+        self.assertEqual(self.plans,["Explain this screen","Summarize this visible content"])
+        with self.assertRaises(Rejected):self.run_command("Save summary directly as another.txt",5)
+        self.assertEqual(self.backend.create_text.call_count,1)
+    def test_changed_source_after_dispatch_yields_uncertainty_not_receipt(self):
+        from hashlib import sha256
+        from skydive_assist.workspace_output import WorkspaceEvidence
+        self.run_command("Summarize this visible content",1)
+        def native(parts,text,**kwargs):
+            image=BytesIO();Image.new("RGB",(200,100),"black").save(image,format="PNG");self.target.png=image.getvalue()
+            return WorkspaceEvidence(parts,"text",len(text.encode()),sha256(text.encode()).hexdigest())
+        self.backend.create_text.side_effect=native
+        with self.assertRaisesRegex(Rejected,"may have been created"):self.run_command("Save summary directly as notes.txt",2)
+        self.assertNotIn("direct_save",[r.kind for r in self.scope.receipts])
+        with self.assertRaises(Rejected):self.run_command("Save summary directly as notes.txt",3)
+        self.assertEqual(self.backend.create_text.call_count,1)
+    def test_stale_source_before_save_no_dispatch(self):
+        self.run_command("Summarize this visible content",1)
+        image=BytesIO();Image.new("RGB",(200,100),"black").save(image,format="PNG");self.target.png=image.getvalue()
+        with self.assertRaises(Rejected):self.run_command("Save summary directly as notes.txt",2)
+        self.backend.create_text.assert_not_called();self.assertIsNone(self.scope.summary_text)
+    def test_actual_controller_entry_binds_exact_reviewed_source_and_folder(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from skydive_assist.concurrent_controller import ConcurrentDesktopController
+        c=object.__new__(ConcurrentDesktopController)
+        c.control_session=None;c.control_runner=None;c.closing=False
+        c.hotkey=SimpleNamespace(available=True);c._busy=lambda:False;c._media_busy=lambda:False
+        c._review_generation=lambda:1;c._review_valid=lambda _:True;c._dialog_parent=lambda:None
+        c._display=Mock();c._close_control=Mock();c._close_scoped_frames=Mock();c._drop_control_reply=Mock()
+        c._cancel_local_receipt=Mock();c.live=Mock(return_value=True);c._compose=Mock()
+        frame=self.target.observe()
+        panel=SimpleNamespace(closed=False,target=self.target,frame=frame,pinned=[],_clear_preview=Mock(),status=Mock())
+        c.agent_panel=panel
+        choices=SimpleNamespace(applications=(),domains=(),output_path=None,output_folder=self.backend.root_path,
+            allow_provider_frames=True,allow_provider_speech=True,ttl_seconds=60,max_commands=8,max_actions=8,
+            selected_structural=True,selected_structural_pair=False,selected_structural_set=False,
+            selected_structural_direct_save=True,allow_local_receipt_speech=False)
+        with patch.dict("os.environ",{"GEMINI_API_KEY":"synthetic"}), patch("skydive_assist.agent_native.AgentNativeTarget",NativeBoundary), patch("skydive_assist.control_structural.AgentNativeTarget",NativeBoundary), patch("skydive_assist.control_session_ui.review_control_session",return_value=choices), patch("skydive_assist.document_workflow._selected_path",side_effect=lambda p:p), patch("skydive_assist.document_workflow._parent_snapshot",return_value=("synthetic pinned parent",)):
+            self.assertTrue(c.control_toggle())
+        self.assertTrue(c.control_session.selected_structural_direct_save)
+        self.assertIs(c.control_runner.target,self.target);self.assertIsNone(panel.target)
+        self.assertEqual(c.control_runner.direct_output.identity_key,c.control_session.workspace_identity)
+        self.assertEqual(c.control_session.output_folder,self.backend.root_path)
+        c.live.assert_called_once_with(control=True);c.control_runner.close()

@@ -312,6 +312,37 @@ boundaries. Real owned activation is separately tested across four approved
 HWNDs and a fifth unrelated HWND through actual Windows foreground helper,
 not proof of external selected-app parity or actual voice-driven execution.
 
+### Selected ordinary app summary export (separate single-app scope)
+
+This separate default-off mode uses one exact locally reviewed known ordinary
+app, explicit task-specific provider frame consent, and one explicitly chosen
+existing ordinary local folder. It is intentionally read-only except the
+single exact new-file save. It cannot combine with Chrome/Notepad grants,
+structural input, multi-window sets, ambient continuation or continuous frame
+sharing. The user deliberately requests `Summarize this visible content`, then
+`Save summary directly as learning notes.txt` (safe literal `.txt` name).
+Generic screen explanations or teaching are never retained for export.
+
+The scope pins actual reviewed source identity and semantic/PNG digests.
+The existing read-only selected-frame explainer verifies fresh native source
+before provider transfer and again after response; a distinct fresh unchanged
+observation and exact explicit summary request are required to retain model
+text locally. This is source binding, not independent factual verification of
+the model summary. An intervening different command, physical takeover or
+uncertain source clears export authority. Immediately before direct save,
+reobserve exactly the same foreground source; no file path or summary is
+resent to the model. Existing pinned native workspace exclusive-create and
+actual UTF-8 byte readback verify the new file, and a distinct fresh source
+observation is required at receipt acceptance. If source or guard changes
+after possible creation, inspect the folder; no retry, cleanup or completion
+claim. No editor launches or substitutes for a direct file.
+
+Windows product-runner fixture uses a synthetic selected semantic/provider
+source with actual secure NTFS file creation/readback, existing-file refusal,
+changed-source no dispatch and pre-dispatch cancellation. Additional portable
+synthetic tests exercise actual connected scope/runner and late source drift;
+none prove real Gemini, live microphone or external selected-app recognition.
+
 ### Opt-in direct summary-file output
 
 This alternate, default-off grant intentionally excludes Notepad and fixed

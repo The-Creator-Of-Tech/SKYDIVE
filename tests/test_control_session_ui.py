@@ -229,6 +229,25 @@ class LocalChoicesTests(unittest.TestCase):
             self.choices(**primary,selected_structural_set=True,allow_live_scoped_frames=True,
                 allow_hands_free=True,hands_free_model_path=r"C:\Test\wake",model_check=lambda _:True,ttl="120")
 
+    def test_selected_structural_direct_export_requires_explicit_single_target_folder(self):
+        folder=r"C:\Users\Test\Output"
+        exact=dict(chrome=False,notepad=False,selected_structural=True,
+                   selected_structural_label="Reviewed Reader",output_path=None,
+                   output_folder=folder,folder_check=lambda path:path==folder)
+        self.assertFalse(self.choices(**exact).selected_structural_direct_save)
+        value=self.choices(**exact,selected_structural_direct_save=True)
+        self.assertTrue(value.selected_structural_direct_save)
+        self.assertFalse(value.direct_file_save)
+        self.assertEqual(value.output_folder,folder)
+        self.assertEqual(value.applications,())
+        for change in ({"chrome":True},{"notepad":True},{"frames":False},
+                       {"selected_structural":False},{"output_folder":None},
+                       {"output_path":r"C:\output.txt"},{"direct_file_save":True},
+                       {"selected_structural_pair":True},{"selected_structural_set":True},
+                       {"allow_live_scoped_frames":True},{"allow_followup_reply":True}):
+            with self.subTest(change=change),self.assertRaises(Rejected):
+                self.choices(**dict(exact,**change),selected_structural_direct_save=True)
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",
@@ -388,6 +407,42 @@ class ActualConsentModalTests(unittest.TestCase):
             cancel.invoke()
         self._modal_interaction(interact,selected_structural_label="Reviewed Settings",
             pinned_structural_labels=("Reviewed Explorer","Reviewed Calculator","Reviewed Clock"))
+
+    def test_actual_selected_direct_summary_is_single_target_and_disables_live_frames(self):
+        def interact(dialog,children):
+            find=lambda kind,caption:next(w for w in children if isinstance(w,kind)
+                                          and w.cget("text").startswith(caption))
+            structural=find(ttk.Checkbutton,"Allow structural control")
+            direct=find(ttk.Checkbutton,"Optional direct visible-content summary")
+            pair=find(ttk.Checkbutton,"Also authorize the exact previously pinned")
+            frames=find(ttk.Checkbutton,"Allow fresh frames")
+            hands=find(ttk.Checkbutton,"Allow hands-free microphone")
+            live=find(ttk.Checkbutton,"Share fresh live scoped frames")
+            folder=find(ttk.Button,"Choose existing dedicated folder")
+            exact=find(ttk.Button,"Choose exact new .txt")
+            cancel=find(ttk.Button,"Cancel")
+            self.assertIn("disabled",direct.state())
+            structural.invoke()
+            self.assertIn("disabled",direct.state())
+            frames.invoke()
+            hands.invoke()
+            live.invoke()
+            self.assertIn("selected",live.state())
+            self.assertNotIn("disabled",direct.state())
+            self.assertNotIn("selected",direct.state())
+            direct.invoke()
+            self.assertIn("selected",direct.state())
+            self.assertNotIn("disabled",folder.state())
+            self.assertIn("disabled",exact.state())
+            self.assertIn("disabled",live.state())
+            self.assertNotIn("selected",live.state())
+            pair.invoke()
+            self.assertIn("disabled",direct.state())
+            self.assertNotIn("selected",direct.state())
+            self.assertIn("disabled",folder.state())
+            cancel.invoke()
+        self._modal_interaction(interact,selected_structural_label="Reviewed Reader",
+                                pinned_structural_label="Reviewed Clock")
 
     def test_actual_direct_mode_requires_frame_consent_and_excludes_editor(self):
         def interact(dialog,children):

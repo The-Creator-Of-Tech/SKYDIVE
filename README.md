@@ -154,6 +154,14 @@ operations and guidance use only the active approved window. Changed preview,
 unrelated foreground or Windows activation refusal stops the lane. No generic
 launch, arbitrary click, or continuous multi-window sharing.
 
+For a non-browser reviewed ordinary app, a separate optional **selected-app
+summary export** mode is read-only, with an explicitly chosen local folder.
+Deliberately say “Summarize this visible content” then “Save summary directly
+as learning notes.txt”. Generic explanations never become export authority.
+Only an unchanged freshly reviewed source and exact native verified file bytes
+can yield a save receipt; no editor, overwrite, app input, multi-window or
+continuous frame stream in this particular export scope.
+
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See
 [development evidence and limitations](docs/DELIBERATE-CONTROL.md) and

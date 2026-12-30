@@ -41,6 +41,7 @@ class ControlSessionChoices:
     direct_file_save: bool = False
     selected_structural_pair: bool = False
     selected_structural_set: bool = False
+    selected_structural_direct_save: bool = False
 
     @property
     def max_tasks(self):
@@ -108,14 +109,22 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   allow_live_scoped_frames=False, allow_followup_reply=False,
                   output_folder=None, folder_check=_ordinary_output_folder, direct_file_save=False,
                   selected_structural_pair=False, pinned_structural_label=None,
-                  selected_structural_set=False, pinned_structural_labels=()):
+                  selected_structural_set=False, pinned_structural_labels=(),
+                  selected_structural_direct_save=False):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
     public network eligibility, provider authorization or native scope.
     """
-    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply, direct_file_save, selected_structural_pair, selected_structural_set)):
+    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply, direct_file_save, selected_structural_pair, selected_structural_set, selected_structural_direct_save)):
         raise Rejected("Invalid authorization choices.")
+    if selected_structural_direct_save:
+        if (not selected_structural or not frames or chrome or notepad
+                or direct_file_save or selected_structural_pair or selected_structural_set
+                or allow_live_scoped_frames or allow_followup_reply):
+            raise Rejected("Selected-app direct summary requires one explicitly reviewed ordinary app, approved frames, no other app or continuous/reply mode.")
+        if output_path is not None or output_folder is None or not folder_check(output_folder):
+            raise Rejected("Selected-app direct summary requires one exact existing dedicated output folder.")
     if selected_structural_pair and selected_structural_set:
         raise Rejected("Choose one exact reviewed window set, not both pair and larger set.")
     if selected_structural_pair:
@@ -153,7 +162,9 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
     domains = _domains(hosts) if chrome else ()
     if chrome and "www.google.com" not in domains:
         raise Rejected("Chrome public search requires the exact www.google.com host in the scope.")
-    if direct_file_save:
+    if selected_structural_direct_save:
+        pass  # The exclusive local folder scope was verified above.
+    elif direct_file_save:
         if not (chrome and frames) or notepad or selected_structural:
             raise Rejected("Direct file summary scope requires approved public Chrome only, without Notepad.")
         if output_path is not None or output_folder is None or not folder_check(output_folder):
@@ -184,7 +195,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  selected_structural, allow_local_receipt_speech, allow_hands_free,
                                  hands_free_model_path, allow_live_scoped_frames, allow_followup_reply,
                                  output_folder, direct_file_save, selected_structural_pair,
-                                 selected_structural_set)
+                                 selected_structural_set, selected_structural_direct_save)
 
 
 def _eligible_label(label):
@@ -362,11 +373,18 @@ def review_control_session(parent, *, initial_directory=None,
     label("Opening a result on an unlisted host requires fresh local review.")
     label("One new local .txt output", headline=True)
     direct_file=tk.BooleanVar(master=dialog,value=False)
+    structural_direct=tk.BooleanVar(master=dialog,value=False)
     output_mode=tk.StringVar(master=dialog,value="exact")
     direct_choice=ttk.Checkbutton(body,variable=direct_file,
         text="Optional direct summary file (without opening Notepad)")
     direct_choice.pack(anchor="w")
     label("Off by default. Direct mode requires approved public Chrome frame consent and an explicitly chosen dedicated local folder, with Notepad excluded. Say Save summary directly as learning notes.txt. Creates one new named text file directly from the verified retained summary; no editor fallback, model-chosen filename, overwrite or other file access.")
+    structural_direct_choice=None
+    if _eligible_label(selected_structural_label):
+        structural_direct_choice=ttk.Checkbutton(body,variable=structural_direct,
+            text="Optional direct visible-content summary from this exact reviewed app")
+        structural_direct_choice.pack(anchor="w")
+        label("Off by default. Requires one exact reviewed ordinary app, only separate approved current-app frame/text sharing, and one existing dedicated folder. This mode replaces normal structural action authority with read-only explanation, explicit visible-content summary and one direct save only: no scroll, focus, other native application input, paired/numbered windows or live-frame sharing. Say Summarize this visible content, then Save summary directly as learning notes.txt. Generic explanations are not retained for export. Visible content may be sensitive; do not share private content. Explicitly name one new .txt only, no editor launch, no fallback, no overwrite or model-selected filename.")
     exact_mode_choice=ttk.Radiobutton(body,text="Choose the exact new filename now (default)",
                     variable=output_mode,value="exact")
     exact_mode_choice.pack(anchor="w")
@@ -426,7 +444,16 @@ def review_control_session(parent, *, initial_directory=None,
             if not direct_eligible and direct_file.get():
                 direct_file.set(False)
                 result_folder.set("")
-            is_direct=direct_file.get()
+            structural_direct_eligible=(structural.get() and frames.get()
+                and not structural_pair.get() and not structural_set.get()
+                and not chrome.get() and not notepad.get()
+                and _eligible_label(selected_structural_label))
+            if structural_direct_choice is not None:
+                structural_direct_choice.state(["!disabled"] if structural_direct_eligible else ["disabled"])
+            if not structural_direct_eligible and structural_direct.get():
+                structural_direct.set(False)
+                result_folder.set("")
+            is_direct=direct_file.get() or structural_direct.get()
             if is_direct:
                 notepad.set(False)
                 notepad_choice.state(["disabled"])
@@ -434,7 +461,7 @@ def review_control_session(parent, *, initial_directory=None,
             elif not structural.get():
                 notepad_choice.state(["!disabled"])
             enabled=notepad.get() and not is_direct
-            folder_eligible=direct_eligible and (enabled or is_direct)
+            folder_eligible=(direct_eligible and (enabled or direct_file.get())) or (structural_direct_eligible and structural_direct.get())
             if not folder_eligible and output_mode.get()=="folder":
                 output_mode.set("exact")
             folder_mode=output_mode.get()=="folder"
@@ -454,7 +481,9 @@ def review_control_session(parent, *, initial_directory=None,
         result_path.set("")
         output_mode_changed()
     direct_choice.configure(command=direct_changed)
-    for variable in (output_mode,notepad,chrome,frames,structural):
+    if structural_direct_choice is not None:
+        structural_direct_choice.configure(command=direct_changed)
+    for variable in (output_mode,notepad,chrome,frames,structural,structural_pair,structural_set):
         variable.trace_add("write",output_mode_changed)
     output_mode_changed()
     label("Limits", headline=True)
@@ -532,7 +561,7 @@ def review_control_session(parent, *, initial_directory=None,
     label("Optional live scoped frame sharing", headline=True)
     live_frames = tk.BooleanVar(master=dialog, value=False)
     def change_live_frames(*_):
-        eligible = hands_free.get() and frames.get() and (chrome.get() or structural.get()) and not structural_pair.get() and not structural_set.get()
+        eligible = hands_free.get() and frames.get() and (chrome.get() or structural.get()) and not structural_pair.get() and not structural_set.get() and not structural_direct.get()
         live_choice.state(["!disabled"] if eligible else ["disabled"])
         if not eligible:
             live_frames.set(False)
@@ -548,7 +577,7 @@ def review_control_session(parent, *, initial_directory=None,
         text="Share fresh live scoped frames during this hands-free session",
         command=adjust_live_limit)
     live_choice.pack(anchor="w")
-    for var in (hands_free, frames, chrome, structural, structural_pair, structural_set):
+    for var in (hands_free, frames, chrome, structural, structural_pair, structural_set, structural_direct):
         var.trace_add("write",change_live_frames)
     change_live_frames()
     label("Off by default; requires hands-free and separate approved app-frame consent, at most 120 seconds. Fresh pixels from the exact current foreground approved isolated public Chrome or reviewed known app may be delivered to Gemini Live. Visible pixels may include sensitive information; do not expose private content. No whole desktop, unrelated windows, background captures or new action authority. Pause mic, Stop, lost scope or expiry ends sharing.")
@@ -589,6 +618,7 @@ def review_control_session(parent, *, initial_directory=None,
             value = build_choices(output_path=result_path.get() or None,
                                   output_folder=result_folder.get() or None,
                                   direct_file_save=direct_file.get(),
+                                  selected_structural_direct_save=structural_direct.get(),
                                   ttl=values[0].get(), commands=values[1].get(),
                                   actions=values[2].get(), voice=voice.get(),
                                   frames=frames.get(), chrome=chrome.get(),

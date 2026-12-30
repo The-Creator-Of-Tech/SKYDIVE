@@ -2,7 +2,7 @@ import hashlib
 from dataclasses import replace
 import unittest
 from skydive_assist.control_session import (ControlSession, ActionEvidence, VisibleLink, BackEvidence,
-                                            OrganicResult,OrganicRankEvidence,DirectSaveEvidence,SelectedTargetGrant)
+                                            OrganicResult,OrganicRankEvidence,DirectSaveEvidence,SelectedTargetGrant,SelectedSummarySaveEvidence)
 from skydive_assist.workspace_output import WorkspaceEvidence
 from skydive_assist.session import Rejected
 
@@ -552,6 +552,85 @@ class ControlSessionTests(unittest.TestCase):
                 with self.assertRaises(Rejected):self.session.finish(p,evidence)
                 self.assertNotIn("direct_save",[r.kind for r in self.session.receipts])
                 with self.assertRaises(Rejected):self.command("Save summary directly as report.txt")
+
+    def _selected_summary_ready(self):
+        from tests.test_agent_session import TestNative, IDENTITY
+        target=TestNative(self.clock)
+        target.identity=replace(IDENTITY,hwnd=111,pid=211,executable=r"C:\Windows\System32\mspaint.exe")
+        frame=target.observe()
+        grant=SelectedTargetGrant("current window",frame.identity,frame.state_digest,hashlib.sha256(frame.png).hexdigest())
+        self.session=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,
+            selected_structural=True,selected_structural_direct_save=True,selected_summary_source=grant,
+            output_folder=r"C:\Users\Owner\Desktop",workspace_identity="local-root",clock=self.clock)
+        self.rev=0
+        return target,grant
+
+    def _retain_selected_summary(self,target,text="Visible result text"):
+        c=self.command("Summarize this visible content")
+        self.assertTrue(c.selected_summary_only and c.read_only)
+        before=target.observe()
+        self.session.reserve_read_only(c,target_identity=target.identity,observation=before)
+        self.clock.now+=0.01
+        after=target.observe()
+        self.assertTrue(self.session.finish_selected_summary(c,before,after,text))
+        self.session.end_addressed_turn(c)
+        return text
+
+    def test_selected_summary_exact_source_direct_save_receipt(self):
+        target,grant=self._selected_summary_ready()
+        value=self._retain_selected_summary(target)
+        c=self.command("Save summary directly as report.txt")
+        path=self.session.save_command_path(c)
+        before=target.observe()
+        p=self.session.authorize(c,"direct_save","workspace",value=value,url=path,target_verified=True,
+            workspace_identity="local-root",evidence=SelectedSummarySaveEvidence(before))
+        self.session.claim(p)
+        self.clock.now+=0.01
+        after=target.observe()
+        self.assertTrue(self.session.selected_summary_save_current(p,after))
+        receipt=self.session.finish(p,DirectSaveEvidence("local-root",WorkspaceEvidence(("report.txt",),"text",len(value.encode()),digest(value)),after))
+        self.assertEqual(receipt.kind,"direct_save")
+        with self.assertRaises(Rejected):self.command("Save summary directly as another.txt")
+
+    def test_selected_summary_no_generic_retention_and_mutation_and_source_drift(self):
+        target,grant=self._selected_summary_ready()
+        self._retain_selected_summary(target)
+        c=self.command("Explain this screen")
+        self.assertFalse(c.selected_summary_only)
+        before=target.observe()
+        self.session.reserve_read_only(c,target_identity=target.identity,observation=before)
+        self.assertIsNone(self.session.summary_text)
+        with self.assertRaises(Rejected):self.command("Save summary directly as report.txt")
+        with self.assertRaises(Rejected):self.command("Scroll down")
+        self._retain_selected_summary(target)
+        c=self.command("Save summary directly as report.txt")
+        path=self.session.save_command_path(c)
+        with self.assertRaises(Rejected):self.session.authorize(c,"direct_save","workspace",value=self.session.summary_text,url=path,
+            target_verified=True,workspace_identity="local-root",evidence=SelectedSummarySaveEvidence(replace(target.observe(),state_digest="0"*64)))
+        self.assertIsNone(self.session.summary_text)
+
+    def test_selected_summary_rejects_old_or_equal_timestamp_frame_replay(self):
+        target,grant=self._selected_summary_ready()
+        old=target.observe()
+        self.clock.now+=0.1
+        c=self.command("Summarize this visible content")
+        with self.assertRaises(Rejected):self.session.reserve_read_only(c,target_identity=target.identity,observation=old)
+        c=self.command("Summarize this visible content")
+        before=target.observe()
+        self.session.reserve_read_only(c,target_identity=target.identity,observation=before)
+        with self.assertRaises(Rejected):self.session.finish_selected_summary(c,before,target.observe(),"Old timestamp")
+        value=self._retain_selected_summary(target)
+        old=target.observe()
+        self.clock.now+=0.1
+        c=self.command("Save summary directly as report.txt")
+        path=self.session.save_command_path(c)
+        p=self.session.authorize(c,"direct_save","workspace",value=value,url=path,target_verified=True,
+            workspace_identity="local-root",evidence=SelectedSummarySaveEvidence(target.observe()))
+        self.session.claim(p)
+        self.clock.now+=0.1
+        with self.assertRaises(Rejected):self.session.finish(p,DirectSaveEvidence("local-root",WorkspaceEvidence(("report.txt",),"text",len(value.encode()),digest(value)),old))
+        self.assertIsNone(self.session.summary_text)
+        with self.assertRaises(Rejected):self.command("Save summary directly as report.txt")
 
     def _pair_ready(self):
         from tests.test_agent_session import TestNative, IDENTITY

@@ -392,7 +392,15 @@ class ConcurrentDesktopController(DesktopController):
                 output_parents=_parent_snapshot(selected) if selected else None
             if choices.allow_provider_speech is not True:
                 raise Rejected("CONTROL: Deliberate speech consent required.")
-            if getattr(choices,"direct_file_save",False):
+            selected_summary_source=None
+            selected_export=getattr(choices,"selected_structural_direct_save",False)
+            if selected_export:
+                if (selected_export is not True or not eligible() or getattr(choices,"selected_structural_pair",False)
+                        or getattr(choices,"selected_structural_set",False)):
+                    raise Rejected("CONTROL: Exact single locally reviewed app summary source required.")
+                from .control_session import SelectedTargetGrant
+                selected_summary_source=SelectedTargetGrant("current window",target.identity,reviewed.state_digest,sha256(reviewed.png).hexdigest())
+            if getattr(choices,"direct_file_save",False) or selected_export:
                 from .direct_summary_output import DirectSummaryOutput
                 direct_output=DirectSummaryOutput(folder,confirmed=True)
             selected_targets=()
@@ -415,7 +423,8 @@ class ConcurrentDesktopController(DesktopController):
                 allow_reply_slot=getattr(choices,"allow_followup_reply",False),
                 direct_file_save=getattr(choices,"direct_file_save",False),
                 workspace_identity=direct_output.identity_key if direct_output is not None else None,
-                selected_targets=selected_targets,active_selected_alias="current window" if selected_targets else None)
+                selected_targets=selected_targets,active_selected_alias="current window" if selected_targets else None,
+                selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source)
             if choices.selected_structural:
                 if not eligible():
                     scope.close()
@@ -436,8 +445,9 @@ class ConcurrentDesktopController(DesktopController):
                     panel.status.set("Exact reviewed window set transferred. Focus Current window before a command.")
                 else:
                     from .control_structural import StructuralControlRunner
-                    runner=StructuralControlRunner(scope,target,reviewed)
+                    runner=StructuralControlRunner(scope,target,reviewed,direct_output=direct_output)
                     self.control_runner=runner
+                    direct_output=None  # transfer the exact pinned output capability
                     panel.target=None
                     panel._clear_preview()
                     panel.status.set("Exact selected app transferred to the finite Control session.")
@@ -752,6 +762,7 @@ class ConcurrentDesktopController(DesktopController):
         self.control_guide_offer=None
         scope=getattr(self,"control_session",None)
         if scope is not None:
+            scope.invalidate_selected_summary()
             scope.revoke_command()
         self.control_final_pending=None
         if self.coordinator.cancel_action():

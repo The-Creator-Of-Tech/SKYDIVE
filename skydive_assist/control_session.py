@@ -69,6 +69,7 @@ class ControlCommand:
     summary_save: bool = False
     direct_file_save: bool = False
     selected_switch_alias: str | None = None
+    selected_summary_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,12 @@ class SelectedTargetGrant:
     identity: object = field(repr=False)
     state_digest: str = field(repr=False)
     png_sha256: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class SelectedSummarySaveEvidence:
+    """Trusted fresh native source observation; never model-provided."""
+    observation: object = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -98,6 +105,7 @@ class DirectSaveEvidence:
     """Exact pinned workspace adapter identity plus its actual native receipt."""
     identity_key: str = field(repr=False)
     result: WorkspaceEvidence = field(repr=False)
+    source_observation: object = field(default=None,repr=False)
 
 
 @dataclass(frozen=True)
@@ -243,6 +251,24 @@ def _validate_selected_pair(grants,active):
             return False
         aliases.add(grant.alias);handles.add(grant.identity.hwnd)
     return aliases==expected and type(active) is str and active in aliases
+
+
+def _valid_selected_summary_source(grant):
+    from .agent_session import _identity
+    if (type(grant) is not SelectedTargetGrant or grant.alias!="current window" or
+            not _identity(grant.identity) or
+            ntpath.basename(grant.identity.executable).casefold() not in {"mspaint.exe","calc.exe","calculatorapp.exe","notepad.exe"} or
+            type(grant.state_digest) is not str or re.fullmatch(r"[0-9a-f]{64}",grant.state_digest) is None or
+            type(grant.png_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}",grant.png_sha256) is None):
+        return False
+    exe=PureWindowsPath(grant.identity.executable)
+    return exe.is_absolute() and re.fullmatch(r"[A-Za-z]:",exe.drive) is not None and ".." not in exe.parts
+
+
+def _selected_summary_request(text):
+    n=_norm(_addressed_text(text)).strip(" .!")
+    n=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",n)
+    return bool(re.fullmatch(r"summarize (?:this visible content|the visible content|this screen|the current screen|this selected app)",n))
 
 
 _FILENAME=r"(?P<stem>[A-Za-z0-9][A-Za-z0-9_-]*(?: [A-Za-z0-9][A-Za-z0-9_-]*)*)(?:\.txt| dot txt)"
@@ -724,6 +750,7 @@ class ControlSession:
                  max_actions=24, selected_structural=False, allow_live_frames=False,
                  hands_free_consent=False, allow_reply_slot=False, direct_file_save=False,
                  workspace_identity=None, selected_targets=(), active_selected_alias=None,
+                 selected_structural_direct_save=False, selected_summary_source=None,
                  clock=time.monotonic):
         if (authorized is not True or type(allow_provider_frames) is not bool or
                 type(selected_structural) is not bool or
@@ -736,11 +763,18 @@ class ControlSession:
                 (direct_file_save and (approved_apps!=("chrome",) or not allow_provider_frames or
                                        output_path is not None or output_folder is None or selected_structural or
                                        not _plain(workspace_identity,256))) or
-                (not direct_file_save and workspace_identity is not None) or
+                type(selected_structural_direct_save) is not bool or
+                (selected_structural_direct_save and (direct_file_save or not selected_structural or approved_apps or approved_hosts or
+                    output_path is not None or output_folder is None or not allow_provider_frames or allow_live_frames or
+                    allow_reply_slot or selected_targets or not _plain(workspace_identity,256) or
+                    not _valid_selected_summary_source(selected_summary_source))) or
+                (not selected_structural_direct_save and selected_summary_source is not None) or
+                (not (direct_file_save or selected_structural_direct_save) and workspace_identity is not None) or
                 (allow_live_frames and (not allow_provider_frames or not hands_free_consent or
                                         (not selected_structural and "chrome" not in approved_apps))) or
                 (allow_reply_slot and (not allow_provider_frames or not hands_free_consent or "chrome" not in approved_apps)) or
-                (selected_structural and (approved_apps or approved_hosts or output_path is not None or output_folder is not None or not allow_provider_frames)) or
+                (selected_structural and (approved_apps or approved_hosts or output_path is not None or
+                    (output_folder is not None and not selected_structural_direct_save) or not allow_provider_frames)) or
                 (output_path is not None and output_folder is not None) or
                 any(type(x) is not str or x not in APPS for x in approved_apps) or len(set(approved_apps))!=len(approved_apps) or
                 type(approved_hosts) is not tuple or len(approved_hosts)>16 or
@@ -762,7 +796,7 @@ class ControlSession:
             self._root=_root(output_folder)
             test_leaf=(ntpath.join(output_folder,"_scope-check.txt") if self._root[0]=="windows"
                        else str(PurePosixPath(output_folder)/"_scope-check.txt"))
-            if ((not direct_file_save and "notepad" not in approved_apps) or output_folder.endswith(("/","\\")) or
+            if ((not (direct_file_save or selected_structural_direct_save) and "notepad" not in approved_apps) or output_folder.endswith(("/","\\")) or
                     not _safe_output(test_leaf,self._root)):
                 raise Rejected("Named local output requires one exact approved non-root directory and blank editor scope.")
         else:
@@ -777,6 +811,11 @@ class ControlSession:
         self._hands_free_consent=hands_free_consent
         self._allow_reply_slot=allow_reply_slot
         self._direct_file_save=direct_file_save
+        self._selected_structural_direct_save=selected_structural_direct_save
+        self._selected_summary_source=selected_summary_source
+        self._selected_summary=None
+        self._selected_summary_pending=None
+        self._selected_save_started=None
         self._workspace_identity=workspace_identity
         self._selected_structural=selected_structural
         self._selected_targets=selected_targets
@@ -836,6 +875,10 @@ class ControlSession:
     def allow_reply_slot(self): return self._allow_reply_slot
     @property
     def direct_file_save(self): return self._direct_file_save
+    @property
+    def selected_structural_direct_save(self): return self._selected_structural_direct_save
+    @property
+    def selected_summary_source(self): return self._selected_summary_source
     @property
     def workspace_identity(self):
         """Exact local pinned adapter key; never include in a provider payload."""
@@ -897,7 +940,24 @@ class ControlSession:
     def summary_text(self):
         """Local controller only. Never display as verified factual content."""
         with self._lock:
-            return self._summary[1] if self._summary is not None else None
+            summary=self._selected_summary if self.selected_structural_direct_save else self._summary
+            return summary[1] if summary is not None else None
+
+    def _selected_summary_matches(self,observation):
+        from .agent_session import validate_observation
+        grant=self._selected_summary_source
+        if grant is None:return False
+        try:
+            validate_observation(observation,grant.identity,self._clock())
+            return (observation.state_digest,sha256(observation.png).hexdigest())==(grant.state_digest,grant.png_sha256)
+        except Exception:return False
+
+    def invalidate_selected_summary(self):
+        """Manual takeover/source loss or uncertain safety invalidates export."""
+        with self._lock:
+            self._selected_summary=None
+            self._selected_summary_pending=None
+            if self.selected_structural_direct_save:self._revoke_locked()
 
     def _live(self):
         now=self._clock()
@@ -906,6 +966,10 @@ class ControlSession:
     def _revoke_locked(self):
         if self._command is not None:
             self._command.cancel.set()
+        if self._selected_summary_pending is not None or (self.selected_structural_direct_save and self._pending is not None):
+            self._selected_summary=None
+        self._selected_summary_pending=None
+        self._selected_save_started=None
         if self._selected_switch_pending is not None or self._selected_step_pending is not None:
             # A focus transition or native action may have been dispatched.
             # The exact retained selected-window state cannot silently recover.
@@ -942,6 +1006,7 @@ class ControlSession:
             self._closed=True
             self._selected_pair_valid=False
             self._summary=None
+            self._selected_summary=None
             self._draft=None
             self._identities.clear()
             self._browser_url=""
@@ -1129,7 +1194,7 @@ class ControlSession:
                 return None
             if self.output_path is not None:
                 return self.output_path
-            if self.output_folder is None or command.output_name is None or self._summary is None:
+            if self.output_folder is None or command.output_name is None or self.summary_text is None:
                 return None
             path=(ntpath.join(self.output_folder,command.output_name) if self._root[0]=="windows"
                   else str(PurePosixPath(self.output_folder)/command.output_name))
@@ -1142,7 +1207,7 @@ class ControlSession:
         role_sets={"scroll":SCROLL_ROLES,"expand":EXPAND_ROLES,"collapse":EXPAND_ROLES,
                    "focus":FOCUS_ROLES,"wait":ROLES,"select":frozenset({"tab-item"})}
         with self._lock:
-            if (not self._selected_structural or not self.allow_provider_frames or
+            if (not self._selected_structural or self.selected_structural_direct_save or not self.allow_provider_frames or
                     not self._current_locked(command) or command.search_query is not None or command.read_only or command.ordinal_only or command.reference_only or
                     self._pending is not None or type(steps) is not int or steps != 1 or
                     self._actions >= self.max_actions or type(kind) is not str or kind not in selected_structural_kinds(command) or
@@ -1178,9 +1243,32 @@ class ControlSession:
                         self._selected_step_pending is not None or not self._selected_state_matches(grant.alias,observation)):
                     self._invalidate_selected_pair()
                     raise Rejected("Exact active reviewed read-only target changed; re-arm all selected windows.")
+            if self.selected_structural_direct_save:
+                if (target_identity!=self._selected_summary_source.identity or not self._selected_summary_matches(observation) or
+                        observation.captured_at<command.issued_at):
+                    self.invalidate_selected_summary()
+                    raise Rejected("Selected summary source changed; no provider transfer or export.")
+                if command.selected_summary_only:
+                    self._selected_summary_pending=(command,observation,self._clock())
             self._actions += 1
             self._observation_reserved=True
             return command.cancel
+
+    def finish_selected_summary(self,command,before,after,text):
+        """Retain only an explicit summary of the same fresh reviewed source."""
+        with self._lock:
+            pending=self._selected_summary_pending
+            digest=_text_digest(text)
+            if (not self.selected_structural_direct_save or not self._current_locked(command) or
+                    not command.selected_summary_only or pending is None or pending[0] is not command or
+                    pending[1] is not before or not self._observation_reserved or
+                    not self._selected_summary_matches(before) or not self._selected_summary_matches(after) or
+                    before.revision==after.revision or after.captured_at<=before.captured_at or after.captured_at<pending[2] or digest is None):
+                self.invalidate_selected_summary()
+                raise Rejected("Selected source summary not independently retained.")
+            self._selected_summary=(secrets.token_hex(24),text,digest,after.captured_at)
+            self._selected_summary_pending=None
+            return True
 
     def record_selected_transition(self,command,before,receipt):
         """Advance paired retained hashes only from actual verified broker receipt."""
@@ -1242,6 +1330,9 @@ class ControlSession:
             raise Rejected("Malformed read-only follow-up provenance.")
         with self._lock:
             self._revoke_locked()
+            if self.selected_structural_direct_save and (not isinstance(transcript,str) or
+                    _direct_named_summary(_addressed_text(transcript)) is None):
+                self._selected_summary=None
             if (not self._live() or self._commands>=self.max_commands or self._actions>=self.max_actions or
                     not _plain(transcript,MAX_TRANSCRIPT,multiline=True) or
                     type(voice_revision) is not int or voice_revision<=self._last_voice or
@@ -1266,7 +1357,8 @@ class ControlSession:
                         (_word(spoken,("switch","return")) and not _word(spoken,("tab","टैब")))):
                     raise Rejected("Use one exact paired-window alias switch in a separate command; no mixed or guessed target.")
             teaching_only=_teaching_request(interpreted)
-            read_only=teaching_only or _read_only_request(interpreted)
+            selected_summary_only=self.selected_structural_direct_save and _selected_summary_request(interpreted)
+            read_only=teaching_only or selected_summary_only or _read_only_request(interpreted)
             back_only=_back_request(interpreted)
             direct_query=_direct_search_query(interpreted)
             correction_query=_correction_query(interpreted)
@@ -1290,8 +1382,8 @@ class ControlSession:
             if direct_query is None and _save_word(interpreted):
                 save_only=True
                 direct_name=_direct_named_summary(interpreted)
-                if self.direct_file_save:
-                    if direct_name is None or self._summary is None or self.output_folder is None or self._save_used:
+                if self.direct_file_save or self.selected_structural_direct_save:
+                    if direct_name is None or self.summary_text is None or self.output_folder is None or self._save_used:
                         raise Rejected("Direct-file mode requires a current retained summary and an exact 'save summary directly as <filename>.txt' instruction.")
                     direct_save=True;output_name=direct_name
                 else:
@@ -1300,7 +1392,7 @@ class ControlSession:
                     output_name=_named_summary(interpreted)
                 if output_name is not None:
                     summary_save=True
-                    if (self._summary is None or (not direct_save and "notepad" not in self.approved_apps) or
+                    if (self.summary_text is None or (not direct_save and "notepad" not in self.approved_apps) or
                             self.output_directory is None or self._save_used):
                         raise Rejected("Named output requires an actual retained summary and a current explicit local output grant.")
                     named=(ntpath.join(self.output_directory,output_name) if self._root[0]=="windows"
@@ -1323,6 +1415,7 @@ class ControlSession:
             mixed_back=any(interpreted[m.end():].strip() and _back_request(interpreted[:m.start()]) for m in
                            re.finditer(r"\s+(?:and(?:\s+then)?|then|aur|और|phir|फिर)\s+|[;,.!?]",interpreted,re.I))
             if (not valid or _private_text(transcript) or _mixed_read_only(interpreted) or _mixed_reference(interpreted) or mixed_back or (read_only and not self.allow_provider_frames) or
+                    (self.selected_structural_direct_save and not (read_only or direct_save)) or
                     (back_only and ("chrome" not in self.approved_apps or self._previous_browser_url in ("","about:blank",self._browser_url))) or
                     (not read_only and not back_only and not reference_only and direct_app is None and selected_switch_alias is None and not verified_correction and not _imperative(interpreted)) or
                     (not read_only and _indirect(interpreted)) or
@@ -1335,7 +1428,7 @@ class ControlSession:
                 self._clock(),secrets.token_hex(24),threading.Event(),direct_query,read_only,ordinal_only,reference_only,teaching_only,back_only,
                 output_name=output_name,requested_rank=requested_rank,direct_app=direct_app,direct_app_mode=direct_app_mode,
                 save_only=save_only,summary_save=summary_save,direct_file_save=direct_save,
-                selected_switch_alias=selected_switch_alias)
+                selected_switch_alias=selected_switch_alias,selected_summary_only=selected_summary_only)
             self._command=command
             self._voice_current=voice_current
             return command
@@ -1365,7 +1458,7 @@ class ControlSession:
             if not self._current_locked(command):
                 if self._command is command:self._revoke_locked()
                 raise Rejected("Control command is stale or cancelled.")
-            workspace_request=(self.direct_file_save and command.direct_file_save and kind=="direct_save" and app=="workspace" and
+            workspace_request=((self.direct_file_save or self.selected_structural_direct_save) and command.direct_file_save and kind=="direct_save" and app=="workspace" and
                                workspace_identity==self._workspace_identity and type(workspace_identity) is str)
             if (self._pending is not None or self._actions>=self.max_actions or type(kind) is not str or kind not in KINDS or
                     type(app) is not str or (app not in self.approved_apps and not workspace_request) or type(target_verified) is not bool or
@@ -1478,12 +1571,19 @@ class ControlSession:
                     value==self._draft[1] and _text_digest(value)==self._draft[2] and _same_output(url,self.save_command_path(command),self._root) and
                     _word(heard,("save","सेव","सहेज","सहेजो")) and not title and ordinal==0 and evidence is None)
             elif kind=="direct_save":
-                summary=self._summary
-                expected_source=self._browser_url
+                selected=self.selected_structural_direct_save
+                summary=self._selected_summary if selected else self._summary
+                expected_source=(summary[0] if summary is not None else "") if selected else self._browser_url
+                source_ok=(type(evidence) is SelectedSummarySaveEvidence and self._selected_summary_matches(evidence.observation) and
+                           summary is not None and evidence.observation.captured_at>=max(command.issued_at,summary[3])) if selected else evidence is None
+                if selected and not source_ok:
+                    self.invalidate_selected_summary()
+                    raise Rejected("Selected source changed or is not independently verified; no export.")
+                if selected:observed_revision=evidence.observation.revision
                 ok=(workspace_request and command.save_only and command.summary_save and not self._save_used and
                     summary is not None and summary[0]==expected_source and expected_source not in ("","about:blank") and
                     value==summary[1] and _text_digest(value)==summary[2] and bool(validate_text(value)) and
-                    _same_output(url,self.save_command_path(command),self._root) and not title and ordinal==0 and evidence is None)
+                    _same_output(url,self.save_command_path(command),self._root) and not title and ordinal==0 and source_ok)
             elif kind=="structural":
                 # No unrestricted clicks, shortcuts or model text. Existing
                 # broker remains responsible for exact control/foreground and
@@ -1509,6 +1609,7 @@ class ControlSession:
                     not self._current_locked(self._command) or self._actions>=self.max_actions):
                 raise Rejected("Invalid, stale or already consumed action permit.")
             self._claimed=True
+            if self.selected_structural_direct_save and permit.kind=="direct_save":self._selected_save_started=self._clock()
             self._actions+=1
             if permit.kind=="summarize" and self._command.read_only:self._observation_reserved=True
             if permit.kind in {"save","direct_save"}:self._save_used=True # no retry after uncertain creation
@@ -1524,6 +1625,17 @@ class ControlSession:
             valid=(type(permit) is ActionPermit and self._pending is permit and self._claimed and self._current_locked(self._command))
             if not valid and self._pending is permit:
                 self._revoke_locked()
+            return valid
+
+    def selected_summary_save_current(self,permit,observation):
+        """Independent source equality check on typed fresh native observation."""
+        with self._lock:
+            valid=(self.selected_structural_direct_save and self.permit_current(permit) and
+                   permit.kind=="direct_save" and self._selected_summary is not None and
+                   self._selected_summary[0]==permit.expected_source and self._selected_summary_matches(observation) and
+                   self._selected_save_started is not None and observation.captured_at>self._selected_save_started and
+                   observation.revision!=permit.observed_revision)
+            if not valid:self.invalidate_selected_summary()
             return valid
 
     def finish(self, permit, evidence):
@@ -1543,10 +1655,16 @@ class ControlSession:
                 raw=validate_text(permit.value)
                 exact=(ntpath.join(self.output_folder,command.output_name) if self._root[0]=="windows"
                        else str(PurePosixPath(self.output_folder)/command.output_name))
-                valid=(self.direct_file_save and command.direct_file_save and permit.app=="workspace" and self._save_used and
+                selected=self.selected_structural_direct_save
+                summary=self._selected_summary if selected else self._summary
+                source_ok=(type(evidence) is DirectSaveEvidence and self._selected_summary_matches(evidence.source_observation) and
+                           evidence.source_observation.revision!=permit.observed_revision and self._selected_save_started is not None and
+                           evidence.source_observation.captured_at>self._selected_save_started) if selected else (
+                    type(evidence) is DirectSaveEvidence and evidence.source_observation is None and permit.expected_source==self._browser_url)
+                valid=((self.direct_file_save or selected) and command.direct_file_save and permit.app=="workspace" and self._save_used and
                        type(evidence) is DirectSaveEvidence and evidence.identity_key==permit.expected_identity==self._workspace_identity and
-                       self._summary is not None and self._summary[0]==permit.expected_source==self._browser_url and
-                       self._summary[1]==permit.value and _same_output(permit.url,exact,self._root) and
+                       summary is not None and summary[0]==permit.expected_source and source_ok and
+                       summary[1]==permit.value and _same_output(permit.url,exact,self._root) and
                        type(result) is WorkspaceEvidence and type(result.parts) is tuple and result.parts==(command.output_name,) and
                        type(result.kind) is str and result.kind=="text" and type(result.size) is int and result.size==len(raw) and
                        type(result.sha256) is str and result.sha256==sha256(raw).hexdigest())
@@ -1615,6 +1733,7 @@ class ControlSession:
             self._last_receipt_command=self._command
             self._pending=None
             self._claimed=False
+            self._selected_save_started=None
             return receipt
 
     def fail(self, permit):
