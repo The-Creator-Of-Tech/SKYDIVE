@@ -162,8 +162,11 @@ class StructuralControlRunner:
             except Exception:
                 self.scope.invalidate_selected_summary();self.scope.close()
                 raise Rejected("Exact reviewed summary source or authority lost; re-arm after local review. No further file operation authorized.") from None
-        text=self.scope.summary_text;path=self.scope.save_command_path(command);leaf=command.output_name
-        if self.direct_output is None or not text or not path or not leaf:
+        combined=getattr(command,"combined_summary_save",False) is True
+        text=self.scope.combined_summary_text(command) if combined else self.scope.summary_text
+        count=self.scope.combined_summary_count(command) if combined else 1
+        path=self.scope.save_command_path(command);leaf=command.output_name
+        if self.direct_output is None or not text or not path or not leaf or (combined and (type(count) is not int or count<2)):
             raise Rejected("No current exact source-bound selected summary or direct output grant.")
         try:self.direct_output.check()
         except Exception:
@@ -183,7 +186,8 @@ class StructuralControlRunner:
             def current():return (guard() and self.scope.permit_current(permit)
                                   and 0<=time.monotonic()-before.captured_at<=MAX_AGE)
             if not current():raise Rejected("Selected summary save revoked before creation.")
-            emit("acting","Creating one exact new summary text file directly. No provider call or editor.")
+            emit("acting","Creating one new text file of explicitly retained source-labelled snapshots. No inactive capture, provider call or editor."
+                 if combined else "Creating one exact new summary text file directly. No provider call or editor.")
             native_cancel=_LinkedCancellation(command.cancel,self.scope.deadline,time.monotonic)
             began=True
             evidence=self.direct_output.create(leaf,text,native_cancel,guard_ok=current)
@@ -193,7 +197,10 @@ class StructuralControlRunner:
             if not guard() or not self.scope.selected_summary_save_current(permit,after):
                 raise Rejected("Selected summary save revoked before receipt acceptance.")
             self.scope.finish(permit,DirectSaveEvidence(self.direct_output.identity_key,evidence,after))
-            return ControlResult(("direct_save",),"Saved verified new selected-app summary directly: "+leaf+". Exact UTF-8 bytes verified; no editor opened.",saved=True)
+            message=("Saved one new combined retained-summaries file: "+leaf+". "+str(count)+
+                     " separately consented source snapshots; exact UTF-8 bytes verified. Inactive content may have changed; no factual comparison or new provider call."
+                     if combined else "Saved verified new selected-app summary directly: "+leaf+". Exact UTF-8 bytes verified; no editor opened.")
+            return ControlResult(("direct_save",),message,saved=True)
         except Exception as exc:
             self.scope.fail(permit)
             self.scope.invalidate_selected_summary()

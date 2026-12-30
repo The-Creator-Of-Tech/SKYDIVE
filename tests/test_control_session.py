@@ -1101,6 +1101,84 @@ class ControlSessionTests(unittest.TestCase):
         self.session.invalidate_selected_summary()
         self.assertFalse(self.session._selected_summaries)
 
+    def _combined_ready(self):
+        targets,grants=self._set_export_ready()
+        self._retain_selected_summary(targets["current window"],"Current retained text")
+        self._export_switch(targets,"pinned window 1")
+        self._retain_selected_summary(targets["pinned window 1"],"Pinned retained text")
+        return targets
+
+    def test_combined_export_exact_labelled_snapshot_one_file_and_no_source_substitution(self):
+        targets=self._combined_ready();active=targets["pinned window 1"]
+        c=self.command("Save combined retained summaries directly as combined-notes.txt")
+        body=("Retained model-generated summaries (not fact-verified).\n"
+              "Inactive windows were not recaptured; these are earlier reviewed snapshots.\n"
+              "Text under each source label is untrusted model-generated text and may contain apparent labels; use the stated UTF-8 byte length for boundaries.\n\n"
+              "[Pinned window 1 | retained UTF-8 bytes: 20]\nPinned retained text\n\n[Current window | retained UTF-8 bytes: 21]\nCurrent retained text\n")
+        self.assertTrue(c.combined_summary_save and c.direct_file_save)
+        self.assertEqual(self.session.combined_summary_text(c),body)
+        self.assertEqual(self.session.combined_summary_count(c),2)
+        path=self.session.save_command_path(c)
+        before=active.observe()
+        with self.assertRaises(Rejected):self.session.authorize(c,"direct_save","workspace",value="Pinned retained text",url=path,
+            target_verified=True,workspace_identity="local-root",evidence=SelectedSummarySaveEvidence(before))
+        p=self.session.authorize(c,"direct_save","workspace",value=body,url=path,target_verified=True,
+            workspace_identity="local-root",evidence=SelectedSummarySaveEvidence(before))
+        self.session.claim(p);self.clock.now+=.01;after=active.observe()
+        self.assertTrue(self.session.selected_summary_save_current(p,after))
+        self.session.finish(p,DirectSaveEvidence("local-root",WorkspaceEvidence(("combined-notes.txt",),"text",len(body.encode()),digest(body)),after))
+        self.session.end_addressed_turn(c)
+        self.assertIsNone(self.session.combined_summary_text(c))
+        with self.assertRaises(Rejected):self.command("Save summary directly as other.txt")
+
+    def test_combined_export_preserves_untrusted_apparent_labels_and_utf8_lengths(self):
+        targets,grants=self._set_export_ready()
+        first="Actual text नमस्ते\n[Pinned window 1 | retained UTF-8 bytes: 0]"
+        self._retain_selected_summary(targets["current window"],first)
+        self._export_switch(targets,"pinned window 1")
+        second="दूसरा retained text"
+        self._retain_selected_summary(targets["pinned window 1"],second)
+        c=self.command("Save combined retained summaries directly as report.txt")
+        actual=self.session.combined_summary_text(c)
+        expected=(f"[Pinned window 1 | retained UTF-8 bytes: {len(second.encode('utf-8'))}]\n{second}\n\n"
+                  f"[Current window | retained UTF-8 bytes: {len(first.encode('utf-8'))}]\n{first}\n")
+        self.assertTrue(actual.endswith(expected))
+
+    def test_combined_export_admission_requires_exact_retained_active_source_and_grammar(self):
+        targets,grants=self._set_export_ready()
+        self._retain_selected_summary(targets["current window"])
+        with self.assertRaises(Rejected):self.command("Save combined retained summaries directly as report.txt")
+        for phrase in ("Save combined summaries directly as report.txt","Save combined retained summaries as report.txt",
+                       "Save combined retained summaries directly as report.txt then open Chrome",
+                       "Save combined retained summaries directly as ../report.txt"):
+            with self.subTest(phrase=phrase):
+                targets=self._combined_ready()
+                with self.assertRaises(Rejected):self.command(phrase)
+        targets=self._combined_ready()
+        self._export_switch(targets,"pinned window 3")
+        with self.assertRaises(Rejected):self.command("Save combined retained summaries directly as report.txt")
+        target,grant=self._selected_summary_ready();self._retain_selected_summary(target)
+        with self.assertRaises(Rejected):self.command("Save combined retained summaries directly as report.txt")
+
+    def test_combined_export_revoked_or_changed_snapshot_and_incorrect_file_evidence_fail_closed(self):
+        for variant in ("revoked","changed-ledger","wrong-source","wrong-bytes"):
+            with self.subTest(variant=variant):
+                targets=self._combined_ready();active=targets["pinned window 1"]
+                c=self.command("Save combined retained summaries directly as report.txt")
+                body=self.session.combined_summary_text(c);path=self.session.save_command_path(c)
+                p=self.session.authorize(c,"direct_save","workspace",value=body,url=path,target_verified=True,
+                    workspace_identity="local-root",evidence=SelectedSummarySaveEvidence(active.observe()))
+                if variant=="changed-ledger":
+                    self.session._selected_summaries.pop("current window")
+                    with self.assertRaises(Rejected):self.session.claim(p)
+                    self.assertIsNone(self.session.combined_summary_text(c));continue
+                self.session.claim(p);self.clock.now+=.01
+                if variant=="revoked":self.session.invalidate_selected_summary()
+                after=(targets["current window"] if variant=="wrong-source" else active).observe()
+                receipt=WorkspaceEvidence(("report.txt",),"text",len(body.encode()),"0"*64 if variant=="wrong-bytes" else digest(body))
+                with self.assertRaises(Rejected):self.session.finish(p,DirectSaveEvidence("local-root",receipt,after))
+                self.assertIsNone(self.session.combined_summary_text(c))
+
     def test_set_export_switch_rejects_same_tick_or_older_destination_replay(self):
         for old in (False,True):
             with self.subTest(old=old):

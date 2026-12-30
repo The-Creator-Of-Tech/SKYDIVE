@@ -192,7 +192,13 @@ nonexport app. Never inactive, editor, multi-window or selected export
 frames; no automatic fallback, and no wake-free replies. A selected-source
 export grant remains source-bound
 and excludes a second browser output; no automatic generic-explanation or
-cross-source transfer is authorized.
+cross-lane transfer is authorized. In the separately consented reviewed-set
+summary-export mode, explicitly summarize at least two approved sources
+including the current one, then say “Save combined retained summaries directly
+as learning notes.txt” to create a single source-labelled local document of
+all retained eligible snapshots. No inactive capture, new model request,
+semantic comparison, overwrite or automatic export. Inactive content may
+have changed; verified file bytes do not verify model-generated facts.
 
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See

@@ -402,8 +402,22 @@ uses only the current exact approved alias, reobserves that same source, and
 accepts a distinct later current-source observation plus actual pinned native
 file readback. Unknown/changed/stale/uncertain target or physical takeover
 invalidates affected authority; no automatic inactive source reuse or
-substitution. One shared new file, no editor fallback or overwrite. No
-multi-source aggregate or semantic comparison is implemented here.
+substitution. One shared new file, no editor fallback or overwrite.
+
+After explicitly summarizing at least two independently export-consented
+reviewed aliases (including the current exact foreground source), deliberately
+say `Save combined retained summaries directly as learning notes.txt`.
+This selects all currently retained eligible summaries, in stable reviewed
+alias order, for one deterministic local source-labelled UTF-8 document;
+it does not select all armed windows or automatically summarize missing
+sources. Each retained body is exact model-generated text with independently
+verified source provenance, not independently verified facts. The document
+explicitly identifies retained snapshots: inactive content may since have
+changed. The active source is independently checked again before and after
+the exclusive native new-file create/readback. The exact immutable retained
+ledger and body are tied to the one-use shared output permit. No inactive
+window recapture, provider call, cross-lane source transfer or overwrite;
+no semantic comparison is performed.
 
 The single-app form has no numbered aliases:
 

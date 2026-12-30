@@ -70,6 +70,7 @@ class ControlCommand:
     direct_file_save: bool = False
     selected_switch_alias: str | None = None
     selected_summary_only: bool = False
+    combined_summary_save: bool = False
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,16 @@ class SelectedTargetGrant:
 class SelectedSummarySaveEvidence:
     """Trusted fresh native source observation; never model-provided."""
     observation: object = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _CombinedSummarySnapshot:
+    token: str = field(repr=False)
+    records: tuple = field(repr=False)
+    active_alias: str
+    text: str = field(repr=False)
+    digest: str = field(repr=False)
+    active_captured_at: float
 
 
 @dataclass(frozen=True)
@@ -321,6 +332,15 @@ def _direct_named_summary(text):
     value=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",value,flags=re.I)
     match=re.fullmatch(r"save\s+(?:(?:this|that|the|current|actual|page)\s+)*summary\s+directly\s+as\s+"+
                        _FILENAME+r"[.!]?",value,re.I)
+    return _validated_filename(match.group("stem")) if match is not None else None
+
+
+def _combined_named_summary(text):
+    """Exact local snapshot export; no model aggregation or inferred source set."""
+    value=_addressed_text(text).strip()
+    if any(ch in value for ch in "\r\n\t"):return None
+    value=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",value,flags=re.I)
+    match=re.fullmatch(r"save\s+combined\s+retained\s+summaries\s+directly\s+as\s+"+_FILENAME+r"[.!]?",value,re.I)
     return _validated_filename(match.group("stem")) if match is not None else None
 
 
@@ -1208,6 +1228,8 @@ class ControlSession:
             selected_summary_source.identity if selected_summary_source is not None else None)
         self._selected_summary_aliases=selected_summary_aliases
         self._selected_summaries={}
+        self._combined_snapshot=None
+        self._combined_command=None
         self._selected_summary_pending=None
         self._selected_save_started=None
         self._workspace_identity=workspace_identity
@@ -1372,6 +1394,53 @@ class ControlSession:
             return (observation.state_digest,sha256(observation.png).hexdigest())==(grant.state_digest,grant.png_sha256)
         except Exception:return False
 
+    def _combined_records(self):
+        # Order is exact local reviewed grant order, not model/title or
+        # chronology. Capture text snapshots only; no inactive window reads.
+        return tuple((grant.alias,*self._selected_summaries[grant.alias]) for grant in self.selected_targets
+            if grant.alias in self.selected_summary_aliases and grant.alias in self._selected_summaries)
+
+    def _create_combined_snapshot(self):
+        if not self.selected_structural_direct_save or not self.paired_selected:return None
+        records=self._combined_records()
+        active=self._selected_summary
+        if len(records)<2 or active is None or self.selected_summary_source is None:return None
+        if any(type(record[2]) is not str or _text_digest(record[2])!=record[3] for record in records):return None
+        text=("Retained model-generated summaries (not fact-verified).\n"
+              "Inactive windows were not recaptured; these are earlier reviewed snapshots.\n"
+              "Text under each source label is untrusted model-generated text and may contain apparent labels; use the stated UTF-8 byte length for boundaries.\n\n"+
+              "\n\n".join(f"[{alias.capitalize()} | retained UTF-8 bytes: {len(body.encode('utf-8'))}]\n{body}" for alias,_,body,_,_ in records)+"\n")
+        digest=_text_digest(text)
+        try:raw=validate_text(text)
+        except (Rejected,ValueError,UnicodeError):return None
+        if not raw or digest is None:return None
+        return _CombinedSummarySnapshot(secrets.token_hex(24),records,self._selected_active,text,digest,active[3])
+
+    def _current_combined_snapshot(self,command):
+        snapshot=self._combined_snapshot
+        if (type(command) is not ControlCommand or not command.combined_summary_save or
+                self._combined_command is not command or not self._current_locked(command) or
+                snapshot is None or snapshot.active_alias!=self._selected_active or
+                self.selected_summary_source is None or snapshot.records!=self._combined_records()):return None
+        return snapshot
+
+    def combined_summary_text(self,command):
+        """Local deterministic retained document, not provider context."""
+        with self._lock:
+            snapshot=self._current_combined_snapshot(command)
+            return snapshot.text if snapshot is not None else None
+
+    def combined_summary_count(self,command):
+        with self._lock:
+            snapshot=self._current_combined_snapshot(command)
+            return len(snapshot.records) if snapshot is not None else 0
+
+    def _direct_save_summary(self,command):
+        if command.combined_summary_save:
+            snapshot=self._current_combined_snapshot(command)
+            return (snapshot.token,snapshot.text,snapshot.digest,snapshot.active_captured_at) if snapshot is not None else None
+        return self._selected_summary if self.selected_structural_direct_save else self._summary
+
     def invalidate_selected_summary(self):
         """Manual takeover/source loss or uncertain safety invalidates export."""
         with self._lock:
@@ -1392,6 +1461,8 @@ class ControlSession:
             self._selected_summaries.clear()
         self._selected_summary_pending=None
         self._selected_save_started=None
+        self._combined_snapshot=None
+        self._combined_command=None
         if self._selected_switch_pending is not None or self._selected_step_pending is not None:
             # A focus transition or native action may have been dispatched.
             # The exact retained selected-window state cannot silently recover.
@@ -1626,6 +1697,7 @@ class ControlSession:
                     command.ordinal_only or command.reference_only or command.back_only or
                     command.search_query is not None or self._save_used or not command.save_only):
                 return None
+            if command.combined_summary_save and self._current_combined_snapshot(command) is None:return None
             if self.output_path is not None:
                 return self.output_path
             if self.output_folder is None or command.output_name is None or self.summary_text is None:
@@ -1790,6 +1862,7 @@ class ControlSession:
             else:self._revoke_locked()
             if self.selected_structural_direct_save and (not isinstance(transcript,str) or
                     (_direct_named_summary(_addressed_text(transcript)) is None and
+                     _combined_named_summary(_addressed_text(transcript)) is None and
                      _selected_switch_request(_addressed_text(transcript)) is None and mapped_alias is None)):
                 self._selected_summary=None
             if (not self._live() or (not routed and self._commands>=self.max_commands) or self._actions>=self.max_actions or
@@ -1840,10 +1913,16 @@ class ControlSession:
                 raise Rejected("The exact requested app is not available in this locally authorized mode.")
             requested_rank=(_rank_request(interpreted) if ordinal_only and
                             _verified_search_source(self._browser_url,self.approved_hosts) else None)
-            output_name=None;save_only=False;summary_save=False;direct_save=False
+            output_name=None;save_only=False;summary_save=False;direct_save=False;combined_snapshot=None
             if direct_query is None and _save_word(interpreted):
                 save_only=True
                 direct_name=_direct_named_summary(interpreted)
+                combined_name=_combined_named_summary(interpreted)
+                if combined_name is not None:
+                    combined_snapshot=self._create_combined_snapshot()
+                    if combined_snapshot is None:
+                        raise Rejected("Combined export requires at least two separately consented retained selected-window summaries, including the exact active source; no truncation or inactive recapture.")
+                    direct_name=combined_name
                 if self.direct_file_save or self.selected_structural_direct_save:
                     if direct_name is None or self.summary_text is None or self.output_folder is None or self._save_used:
                         raise Rejected("Direct-file mode requires a current retained summary and an exact 'save summary directly as <filename>.txt' instruction.")
@@ -1890,9 +1969,12 @@ class ControlSession:
                 self._clock(),secrets.token_hex(24),route.cancel if routed else threading.Event(),direct_query,read_only,ordinal_only,reference_only,teaching_only,back_only,
                 output_name=output_name,requested_rank=requested_rank,direct_app=direct_app,direct_app_mode=direct_app_mode,
                 save_only=save_only,summary_save=summary_save,direct_file_save=direct_save,
-                selected_switch_alias=selected_switch_alias,selected_summary_only=selected_summary_only)
+                selected_switch_alias=selected_switch_alias,selected_summary_only=selected_summary_only,
+                combined_summary_save=combined_snapshot is not None)
             self._command=command
             self._voice_current=voice_current
+            if combined_snapshot is not None:
+                self._combined_snapshot=combined_snapshot;self._combined_command=command
             return command
 
     @staticmethod
@@ -2034,7 +2116,7 @@ class ControlSession:
                     _word(heard,("save","सेव","सहेज","सहेजो")) and not title and ordinal==0 and evidence is None)
             elif kind=="direct_save":
                 selected=self.selected_structural_direct_save
-                summary=self._selected_summary if selected else self._summary
+                summary=self._direct_save_summary(command)
                 expected_source=(summary[0] if summary is not None else "") if selected else self._browser_url
                 source_ok=(type(evidence) is SelectedSummarySaveEvidence and self._selected_summary_matches(evidence.observation) and
                            summary is not None and evidence.observation.captured_at>=max(command.issued_at,summary[3])) if selected else evidence is None
@@ -2070,6 +2152,9 @@ class ControlSession:
             if (type(permit) is not ActionPermit or self._pending is not permit or self._claimed or
                     not self._current_locked(self._command) or self._actions>=self.max_actions):
                 raise Rejected("Invalid, stale or already consumed action permit.")
+            if self._command.combined_summary_save and not self._combined_permit_current(permit):
+                self.invalidate_selected_summary()
+                raise Rejected("Combined retained source snapshot changed; no file creation.")
             self._claimed=True
             if self.selected_structural_direct_save and permit.kind=="direct_save":self._selected_save_started=self._clock()
             self._actions+=1
@@ -2085,16 +2170,23 @@ class ControlSession:
         """
         with self._lock:
             valid=(type(permit) is ActionPermit and self._pending is permit and self._claimed and self._current_locked(self._command))
+            if valid and self._command.combined_summary_save:valid=self._combined_permit_current(permit)
             if not valid and self._pending is permit:
                 self._revoke_locked()
             return valid
 
+    def _combined_permit_current(self,permit):
+        snapshot=self._current_combined_snapshot(self._command)
+        return bool(snapshot is not None and permit.kind=="direct_save" and
+                    permit.expected_source==snapshot.token and permit.value==snapshot.text and _text_digest(permit.value)==snapshot.digest)
+
     def selected_summary_save_current(self,permit,observation):
         """Independent source equality check on typed fresh native observation."""
         with self._lock:
+            summary=self._direct_save_summary(self._command) if type(self._command) is ControlCommand else None
             valid=(self.selected_structural_direct_save and self.permit_current(permit) and
-                   permit.kind=="direct_save" and self._selected_summary is not None and
-                   self._selected_summary[0]==permit.expected_source and self._selected_summary_matches(observation) and
+                   permit.kind=="direct_save" and summary is not None and
+                   summary[0]==permit.expected_source and self._selected_summary_matches(observation) and
                    self._selected_save_started is not None and observation.captured_at>self._selected_save_started and
                    observation.revision!=permit.observed_revision)
             if not valid:self.invalidate_selected_summary()
@@ -2118,7 +2210,7 @@ class ControlSession:
                 exact=(ntpath.join(self.output_folder,command.output_name) if self._root[0]=="windows"
                        else str(PurePosixPath(self.output_folder)/command.output_name))
                 selected=self.selected_structural_direct_save
-                summary=self._selected_summary if selected else self._summary
+                summary=self._direct_save_summary(command)
                 source_ok=(type(evidence) is DirectSaveEvidence and self._selected_summary_matches(evidence.source_observation) and
                            evidence.source_observation.revision!=permit.observed_revision and self._selected_save_started is not None and
                            evidence.source_observation.captured_at>self._selected_save_started) if selected else (

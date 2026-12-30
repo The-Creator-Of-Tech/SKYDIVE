@@ -442,7 +442,7 @@ def review_control_session(parent, *, initial_directory=None,
             alias_labels={"current window":selected_structural_label}
             alias_labels.update({f"pinned window {i}":text for i,text in enumerate(pinned_structural_labels,1)})
         if alias_labels:
-            label("For multi-window export, separately opt in to each exact reviewed source below. Only the active checked source can create an export summary; no automatic all-window export.")
+            label("For multi-window export, separately opt in to each exact reviewed source below. Only the active checked source can create an export summary. After explicitly summarizing at least two approved windows, including the current one, say Save combined retained summaries directly as learning notes.txt to save their previously verified source-bound snapshots in one new file. Inactive snapshots may differ from the current screen; no new inactive capture, provider call, automatic export or second file.")
             for alias,text in alias_labels.items():
                 approved=tk.BooleanVar(master=dialog,value=False)
                 check=ttk.Checkbutton(body,variable=approved,text="Allow summary export from "+alias+": "+text)
