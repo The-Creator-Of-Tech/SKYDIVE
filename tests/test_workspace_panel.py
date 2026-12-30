@@ -4,6 +4,7 @@ The controller and dialog are test fixtures; no provider, user interaction,
 application automation or complete real desktop task is claimed.
 """
 import hashlib
+import gc
 from pathlib import Path
 import queue
 import tempfile
@@ -103,6 +104,10 @@ class ActualTkWorkspaceLayout(unittest.TestCase):
         import tkinter as tk
         from unittest.mock import patch
         from skydive_assist.agent_panel import AgentPanel
+        # Unittest cleanups are LIFO: destroy child and root first, then
+        # collect unreachable Tcl/Tk graphs here on their original owner
+        # thread. Do not defer finalization until a later workspace worker.
+        self.addCleanup(gc.collect)
         root=tk.Tk(); self.addCleanup(root.destroy)
         root.withdraw()
         c=Mock(); c.root=root; c._busy.return_value=False
@@ -111,7 +116,12 @@ class ActualTkWorkspaceLayout(unittest.TestCase):
         with patch.object(AgentPanel,'refresh',return_value=None):
             agent=AgentPanel(c)
         agent.window.geometry('780x700'); root.update()
-        self.addCleanup(lambda:agent.close(parent_closing=True))
+        def dispose_agent():
+            try:
+                agent.close(parent_closing=True)
+            finally:
+                c.root=None
+        self.addCleanup(dispose_agent)
         def inside(widget):
             viewport=agent.content_canvas
             return (widget.winfo_viewable() and viewport.winfo_viewable()

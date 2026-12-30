@@ -2,6 +2,7 @@
 from pathlib import PureWindowsPath
 import sys
 import stat
+import gc
 from types import SimpleNamespace
 from unittest.mock import patch
 import time
@@ -240,7 +241,18 @@ class ActualConsentModalTests(unittest.TestCase):
         self.root=tk.Tk()
         self.root.geometry("320x160")
         self.root.update()
-        self.addCleanup(self.root.destroy)
+        self.addCleanup(self._destroy_on_ui_thread)
+
+    def _destroy_on_ui_thread(self):
+        # Tk/Tcl must finalize on its owning test thread before later worker
+        # tests allocate and trigger Python's cyclic collector.
+        root=self.root
+        self.root=None
+        try:
+            root.destroy()
+        finally:
+            root=None
+            gc.collect()
 
     @staticmethod
     def _children(widget):
