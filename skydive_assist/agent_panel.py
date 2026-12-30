@@ -19,6 +19,7 @@ class AgentPanel(SemanticPanel):
         self.literal_choices=()
         self.pinned=[]
         self.pending_draft=None
+        self.workspace_panel=None
         super().__init__(controller)
         self.window.title("Aero Workbench — scoped desktop task agent")
         self.window.geometry("860x860")
@@ -54,6 +55,8 @@ class AgentPanel(SemanticPanel):
         ttk.Checkbutton(task_row,text="Allow unverified working notes and local draft preview across approved apps",variable=self.draft_mode).pack(anchor="w",padx=5,pady=2)
         self.draft_button=ttk.Button(task_row,text="Copy local draft into exact editor-text box (review first)",command=self.use_draft,state="disabled")
         self.draft_button.pack(anchor="w",padx=5,pady=2)
+        self.workspace_button=ttk.Button(task_row,text="Create new local folder / text file (review exact output)",command=self.open_workspace)
+        self.workspace_button.pack(anchor="w",padx=5,pady=2)
         self.review_unknown=tk.BooleanVar(master=self.window,value=False)
         ttk.Checkbutton(task_row,text="Permit structural actions in unfamiliar ordinary app (every action reviewed)",variable=self.review_unknown).pack(anchor="w",padx=5,pady=2)
         self._set_goals(None)
@@ -95,12 +98,30 @@ class AgentPanel(SemanticPanel):
         self._pin_label()
 
     def invalidate_scope(self):
+        self._close_workspace(invalidate=True)
         self._drop_pinned()
         self.pending_draft=None
         if hasattr(self,"draft_button"):
             self.draft_button.configure(state="disabled")
         super().invalidate_scope()
 
+
+    def _close_workspace(self, *, invalidate=False):
+        panel=getattr(self,"workspace_panel",None)
+        if panel is not None and not panel.closed:
+            panel.close(invalidate=invalidate)
+        self.workspace_panel=None
+
+    def open_workspace(self):
+        if self.closed or self.controller._busy():
+            return False
+        panel=getattr(self,"workspace_panel",None)
+        if panel is not None and not panel.closed:
+            panel.window.lift()
+            return True
+        from .workspace_panel import WorkspaceOutputPanel
+        self.workspace_panel=WorkspaceOutputPanel(self,draft=getattr(self,"pending_draft",None))
+        return True
 
     def use_draft(self):
         from .agent_native import LiteralEditTarget
@@ -291,7 +312,7 @@ class AgentPanel(SemanticPanel):
         action_description+=f" Total shared budget: {budget} steps, {ttl} seconds."
         allow_draft=bool(hasattr(self,"draft_mode") and self.draft_mode.get())
         if allow_draft:
-            action_description+=" Permit bounded unverified model working notes within this approved app set and a local draft preview. Draft text is never native input until separately reviewed and authorized for a fresh blank editor."
+            action_description+=" Permit bounded unverified model working notes within this approved app set and a local draft preview. Draft text is never native input until separately reviewed and authorized for a fresh blank editor or a new local workspace output."
         approved_names="\n".join(t.identity.label+(" (review every native action; effects uncertain)" if getattr(t,"requires_action_review",False) is True else "") for t,_ in app_pairs)
         if not messagebox.askyesno("Authorize one bounded desktop agent session?",
             "Exact approved app windows (all locally previewed):\n"+approved_names+"\nUser goal: "+objective+
@@ -525,7 +546,7 @@ class AgentPanel(SemanticPanel):
                 if frame is not None:
                     self._render(frame)
                 self._text(self.answer,"Unverified local model draft — review and edit before any writing:\n\n"+self.pending_draft)
-                self.status.set("Draft preview only. Select a fresh blank editor to copy this text into local review box.")
+                self.status.set("Draft preview only. Choose fresh blank editor or explicitly reviewed new local text file.")
                 self.draft_button.configure(state="normal")
             elif kind=="action-review":
                 self._show_action_review(gen,value)
@@ -536,13 +557,14 @@ class AgentPanel(SemanticPanel):
             self.window.after(60,self.poll)
 
     def stop(self):
-        if getattr(self.controller,"kind",None) in {"agent-preview","general-agent"}:
+        if getattr(self.controller,"kind",None) in {"agent-preview","general-agent","workspace-output"}:
             self.controller._manual_takeover()
         self.invalidate_scope()
 
     def close(self,parent_closing=False):
-        if not parent_closing and getattr(self.controller,"kind",None) in {"agent-preview","general-agent"}:
+        if not parent_closing and getattr(self.controller,"kind",None) in {"agent-preview","general-agent","workspace-output"}:
             self.controller._manual_takeover()
+        self._close_workspace(invalidate=True)
         self._drop_pinned()
         self.pending_draft=None
         super().close(parent_closing=parent_closing)

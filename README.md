@@ -230,3 +230,31 @@ available in this development environment.
 
 See [scope, verification and native regression analysis](docs/SCOPED-ACTION-ENGINE.md).
 This is a development branch, **not a production release or a full parity claim**.
+
+## Local workspace output development
+
+From **Dynamic scoped desktop agent**, open **Create new local folder / text
+file (review exact output)**. Explicitly choose an existing local workspace,
+enter a relative destination and review the exact content in the scrollable
+local confirmation. An unverified cross-app draft can prefill the text box;
+review/edit it before confirming. No Gemini key or external application is
+required to create an approved local item. One explicit confirmation creates
+one new directory or one new UTF-8 `.txt` file (up to 65,536 bytes); existing
+parents are required. The output lane never overwrites, deletes, moves, opens an
+existing file for content, or accepts executable extensions. The planner cannot
+access a filesystem handle or approve its own output. Stop cancels new work;
+if system creation was already dispatched, partial/new output may remain and
+must be inspected manually. No automatic retry or cleanup deletion.
+
+The Windows backend pins the selected ordinary fixed local NTFS path and its
+ancestor handles without delete-sharing, uses native exclusive handle-relative
+creation, refuses reparse points and aliases, and verifies the actual created
+object. Text is flushed and independently read back with exact byte length and
+SHA-256. Linux is a separate development/testing backend with explicit limits
+and no-follow/exclusive direct-child text-file operations; Linux directory
+creation is deliberately unavailable because mkdir does not return an exact
+created directory handle. Select an existing subfolder as its own reviewed root
+on Linux. On Windows the native returned-handle directory operation is separately
+verified by the actual host tests. This is genuine local
+file output, not Notepad/browser automation, autonomous folder management, or
+verified end-to-end voice/task parity. See [local file output scope](docs/WORKSPACE-OUTPUT.md).

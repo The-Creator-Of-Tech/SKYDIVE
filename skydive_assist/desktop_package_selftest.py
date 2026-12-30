@@ -133,6 +133,16 @@ def run_selftest(directory_value):
                 or agent.review_unknown.get() or agent.review_effects.get() or agent.draft_mode.get()
                 or not agent.draft_button.instate(["disabled"])):
             raise Rejected("Actual agent UI did not open in no-target/no-dispatch state.")
+        if not agent.workspace_button.winfo_viewable():
+            raise Rejected("Actual reviewed local workspace output entry is not visible.")
+        agent.workspace_button.invoke()
+        root.update()
+        output=agent.workspace_panel
+        if (not output or not output.window.winfo_viewable() or output.root_path is not None
+                or not output.create_button.instate(["disabled"]) or controller._busy()):
+            raise Rejected("Local workspace output opened with unexpected authority.")
+        output.close()
+        report["checks"].append("actual reviewed local new-item panel visible; no root, no create authority, no upload")
         agent.close()
         root.update()
         report["checks"].append("actual dynamic navigation agent opens with no selected target and no action authority")
