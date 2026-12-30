@@ -1,6 +1,7 @@
 import hashlib
 import unittest
-from skydive_assist.control_session import ControlSession, ActionEvidence, VisibleLink, BackEvidence
+from skydive_assist.control_session import (ControlSession, ActionEvidence, VisibleLink, BackEvidence,
+                                            OrganicResult,OrganicRankEvidence)
 from skydive_assist.session import Rejected
 
 
@@ -148,6 +149,42 @@ class ControlSessionTests(unittest.TestCase):
         self.session.claim(p);self.assertTrue(self.session.permit_current(p))
         self.live=False
         self.assertFalse(self.session.permit_current(p));self.assertTrue(p.cancel.is_set())
+
+    def test_exact_rank_requires_fresh_native_complete_organic_prefix_and_selected_host(self):
+        cmd=self.command("Chrome kholo");self.launch(cmd)
+        cmd=self.command("Search Python");source=self.search(cmd,"Python")
+        cmd=self.command("Second result kholo")
+        self.assertTrue(cmd.ordinal_only);self.assertEqual(cmd.requested_rank,2)
+        groups=(OrganicResult(1,"group-a","link-a","Unapproved first result","https://docs.python.org/3/tutorial/"),
+                OrganicResult(2,"group-b","link-b","Approved second result","https://www.youtube.com/watch?v=J9aZ3_0LxQ1"))
+        proof=OrganicRankEvidence("native-chrome","native-rev",source,self.clock.now,groups)
+        duplicate=(OrganicResult(1,"group-a","link-a","ＡＰＰＲＯＶＥＤ SECOND RESULT",groups[0].url),groups[1])
+        sponsored=(OrganicResult(1,"group-a","link-a","Sponsored: unrelated result",groups[0].url),groups[1])
+        navigation=(OrganicResult(1,"group-a","link-a","People also ask",groups[0].url),groups[1])
+        for bad,rank,title,url in ((OrganicRankEvidence("wrong","r",source,self.clock.now,groups),2,groups[1].title,groups[1].url),
+                                   (OrganicRankEvidence("native-chrome","r",source,self.clock.now-11,groups),2,groups[1].title,groups[1].url),
+                                   (OrganicRankEvidence("native-chrome","r","https://www.google.com/search?q=Other",self.clock.now,groups),2,groups[1].title,groups[1].url),
+                                   (OrganicRankEvidence("native-chrome","r",source,self.clock.now,(groups[1],)),2,groups[1].title,groups[1].url),
+                                   (OrganicRankEvidence("native-chrome","r",source,self.clock.now,duplicate),2,groups[1].title,groups[1].url),
+                                   (OrganicRankEvidence("native-chrome","r",source,self.clock.now,sponsored),2,groups[1].title,groups[1].url),
+                                   (OrganicRankEvidence("native-chrome","r",source,self.clock.now,navigation),2,groups[1].title,groups[1].url),
+                                   (proof,1,groups[0].title,groups[0].url),
+                                   (proof,2,"Wrong title",groups[1].url)):
+            with self.subTest(bad=bad),self.assertRaises(Rejected):self.session.authorize(cmd,"open_link","chrome",title=title,url=url,ordinal=rank,evidence=bad,target_verified=True)
+        self.action(cmd,"open_link","chrome",ActionEvidence("open_link","chrome","native-chrome",True,url=groups[1].url,source_url=source),title=groups[1].title,url=groups[1].url,ordinal=2,evidence=proof,target_verified=True)
+        cmd=self.command("Second result kholo")
+        self.assertIsNone(cmd.requested_rank)  # no rank authority on non-search page
+
+    def test_unapproved_rank_is_not_relabelled_or_authorized(self):
+        cmd=self.command("Chrome kholo");self.launch(cmd)
+        cmd=self.command("Search Python");source=self.search(cmd,"Python")
+        cmd=self.command("First result kholo")
+        groups=(OrganicResult(1,"group-a","link-a","Outside grant","https://docs.python.org/3/tutorial/"),
+                OrganicResult(2,"group-b","link-b","Allowed","https://www.youtube.com/watch?v=J9aZ3_0LxQ1"))
+        proof=OrganicRankEvidence("native-chrome","r",source,self.clock.now,groups)
+        for rank,group in enumerate(groups,1):
+            with self.subTest(rank=rank),self.assertRaises(Rejected):self.session.authorize(cmd,"open_link","chrome",title=group.title,url=group.url,ordinal=rank,evidence=proof,target_verified=True)
+        self.assertFalse(self.session.reserve_disambiguation(cmd).is_set())
 
     def test_read_only_explanation_has_no_native_or_persisted_draft_authority(self):
         cmd=self.command("Chrome kholo");self.launch(cmd)
@@ -369,6 +406,99 @@ class ControlSessionTests(unittest.TestCase):
         self.session.fail(permit)
         new=self.command("Save Notepad")
         with self.assertRaises(Rejected):self.session.authorize(new,"save","notepad",value=text,url=path,target_verified=True)
+
+    def _summary_ready(self):
+        self.rev=0
+        c=self.command("Chrome kholo");self.launch(c)
+        c=self.command("Search lunar observation");source=self.search(c,"lunar observation")
+        c=self.command("Summarize this page")
+        text="Source-bound current lunar observation summary."
+        self.action(c,"summarize","chrome",ActionEvidence("summarize","chrome","native-chrome",True,text=text,sha256=digest(text),source_url=source),target_verified=True)
+        return text
+
+    def test_fixed_named_output_mismatch_refused_before_any_native_permit(self):
+        self.session=ControlSession(authorized=True,allow_provider_frames=True,output_path=r"C:\Users\Owner\Desktop\notes.txt",max_commands=20,clock=self.clock)
+        text=self._summary_ready()
+        for t in ("Save as report.txt", "Save as report", "Save as 'notes.txt'", "Save as notes.txt and other.txt",
+                  "Don't save as notes.txt", "Save as ..\\notes.txt", "Save as notes.txt then open Chrome",
+                  "Save summary to report.docx", "Save summary into another folder", "Save summary to Downloads",
+                  "Save summary in Documents", "Downloads par save kar do", "Save summary /tmp/report"):
+            with self.subTest(t=t),self.assertRaises(Rejected):self.command(t)
+        c=self.command("Save as NOTES.TXT")
+        self.assertEqual(c.output_name,"NOTES.txt")
+        self.assertEqual(self.session.save_command_path(c),self.session.output_path)
+        with self.assertRaises(Rejected):self.session.authorize(c,"search","chrome",value="lunar observation",target_verified=True)
+
+    def test_fixed_summary_save_positive_whole_grammar_and_exact_known_location(self):
+        self.session=ControlSession(authorized=True,allow_provider_frames=True,output_path=r"C:\Users\Owner\Desktop\notes.txt",max_commands=20,clock=self.clock)
+        self._summary_ready()
+        for t in ("Save summary on Downloads", "Save summary on Documents", "Save summary at Documents",
+                  "Save summary under Downloads", "Save summary on a USB drive", "Save summary beside the old file",
+                  "Save summary immediately and open Chrome", "Write hello world and save"):
+            with self.subTest(t=t),self.assertRaises(Rejected):self.command(t)
+        for t in ("Save summary", "Save it", "Save summary in Notepad", "Save summary on Desktop",
+                  "Save summary at Desktop", "Save summary under Desktop",
+                  "Ab iska summary Notepad mein likh kar Desktop par save kar do"):
+            with self.subTest(t=t):
+                c=self.command(t)
+                self.assertTrue(c.summary_save and c.save_only)
+                self.assertEqual(self.session.save_command_path(c),self.session.output_path)
+                with self.assertRaises(Rejected):self.session.authorize(c,"search","chrome",value="lunar observation",target_verified=True)
+
+    def test_fixed_summary_location_never_inferred_from_unmatched_desktop_hint(self):
+        self.session=ControlSession(authorized=True,allow_provider_frames=True,output_path=r"C:\Users\Owner\Downloads\notes.txt",max_commands=20,clock=self.clock)
+        self._summary_ready()
+        for t in ("Save summary on Desktop", "Save summary to Desktop",
+                  "Ab iska summary Notepad mein likh kar Desktop par save kar do"):
+            with self.subTest(t=t),self.assertRaises(Rejected):self.command(t)
+        c=self.command("Save summary on Downloads")
+        self.assertTrue(c.summary_save and c.save_only)
+        self.assertEqual(self.session.save_command_path(c),self.session.output_path)
+
+    def test_folder_named_summary_only_one_exact_new_direct_child(self):
+        folder=r"C:\Users\Owner\Desktop"
+        self.session=ControlSession(authorized=True,allow_provider_frames=True,output_folder=folder,max_commands=20,clock=self.clock)
+        text=self._summary_ready()
+        for t in ("Save summary", "Open Notepad", "Save summary as ../report.txt", "Save summary as CON.txt",
+                  "Save summary as a.txt and b.txt", "Save summary as report.txt then search lunar observation",
+                  "Save summary as report and delete.txt", "Save summary as learning  notes.txt", "Save summary as learning\tnotes.txt"):
+            with self.subTest(t=t),self.assertRaises(Rejected):self.command(t)
+        c=self.command("Save as learning notes dot txt")
+        self.assertEqual(c.output_name,"learning notes.txt")
+        path=folder+r"\learning notes.txt"
+        self.assertEqual(self.session.save_command_path(c),path)
+        with self.assertRaises(Rejected):self.session.authorize(c,"launch","chrome")
+        self.action(c,"launch","notepad",ActionEvidence("launch","notepad","native-notepad",True,blank=True))
+        with self.assertRaises(Rejected):self.session.authorize(c,"draft","notepad",value="report dot txt",target_verified=True)
+        self.action(c,"draft","notepad",ActionEvidence("draft","notepad","native-notepad",True,text=text,sha256=digest(text)),value=text,target_verified=True)
+        with self.assertRaises(Rejected):self.session.authorize(c,"save","notepad",value=text,url=folder+r"\other.txt",target_verified=True)
+        self.action(c,"save","notepad",ActionEvidence("save","notepad","native-notepad",True,text=text,sha256=digest(text),path=path),value=text,url=path,target_verified=True)
+        c=self.command("Open Notepad")
+        self.assertEqual((c.direct_app,c.direct_app_mode),("notepad","open"))
+        with self.assertRaises(Rejected):self.session.authorize(c,"draft","notepad",value=text,target_verified=True)
+        self.action(c,"switch","notepad",ActionEvidence("switch","notepad","native-notepad",True),target_verified=True)
+        with self.assertRaises(Rejected):self.command("Save as second.txt")
+
+    def test_output_folder_grant_mutually_exclusive_and_nonroot(self):
+        for opts in ({"output_folder":"C:\\"},{"output_folder":r"C:\Users\Owner\Desktop","output_path":r"C:\Users\Owner\Desktop\one.txt"},
+                     {"output_folder":r"C:\Users\Owner\Desktop","approved_apps":("chrome",)}):
+            with self.subTest(opts=opts),self.assertRaises(Rejected):ControlSession(authorized=True,**opts)
+
+    def test_direct_app_scope_one_launch_or_exact_switch_never_other_operation(self):
+        with self.assertRaises(Rejected):self.command("Switch to Chrome")
+        c=self.command("Open Chrome")
+        self.assertEqual((c.direct_app,c.direct_app_mode),("chrome","open"))
+        with self.assertRaises(Rejected):self.session.authorize(c,"launch","notepad")
+        self.launch(c)
+        with self.assertRaises(Rejected):self.session.authorize(c,"switch","chrome",target_verified=True)
+        c=self.command("Return to Chrome")
+        self.assertEqual((c.direct_app,c.direct_app_mode),("chrome","switch"))
+        with self.assertRaises(Rejected):self.session.authorize(c,"search","chrome",value="Chrome",target_verified=True)
+        self.action(c,"switch","chrome",ActionEvidence("switch","chrome","native-chrome",True),target_verified=True)
+        with self.assertRaises(Rejected):self.session.authorize(c,"switch","chrome",target_verified=True)
+        c=self.command("Search Python")
+        self.search(c,"Python")
+        with self.assertRaises(Rejected):self.session.authorize(c,"search","chrome",value="Python",target_verified=True)
 
     def test_bounds_and_non_boolean_proof(self):
         cmd=self.command("Chrome kholo")

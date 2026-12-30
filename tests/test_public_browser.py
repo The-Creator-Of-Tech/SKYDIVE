@@ -153,6 +153,104 @@ class PublicBrowserTests(unittest.TestCase):
         self.assertEqual([link.allowed for link in links], [False, True, True])
         self.assertEqual(text, ("Actual visible text",))
 
+    def test_organic_card_rank_from_positive_group_structure_not_geometry(self):
+        from hashlib import sha256
+        pid=22;geometry=(0,0,800,600);bounds=(0,0,800,600)
+        serial=0
+        def node(kind=50026,name="",level=0,url=None,rect=(10,10,600,40),off=False,children=()):
+            nonlocal serial
+            serial+=1
+            n=SimpleNamespace(rid=(serial,),CurrentControlType=kind,CurrentName=name,CurrentProcessId=pid,
+                CurrentIsPassword=False,CurrentIsOffscreen=off,CurrentIsEnabled=True,url=url,rect=rect,
+                GetCurrentPropertyValue=lambda prop:level,children=list(children),parent=None)
+            for child in children:child.parent=n
+            return n
+        first_link=node(50005,"Uno tutorial",url="https://unapproved.org/tutorial",rect=(10,200,600,220))
+        second_link=node(50005,"Two tutorial",url="https://docs.python.org/tutorial",rect=(10,100,600,130))
+        first=node(children=(node(50020,"Web results",80052),first_link,node(50000,"About this result")))
+        second=node(children=(second_link,node(50000,"About this result")))
+        grouped=node(children=(node(50020,"Images",80052),node(50005,"Image"),node(50000,"About this result")))
+        rso=node(children=(first,second,grouped));center=node(children=(rso,));cnt=node(children=(node(50020,"Search Results",80051),center));doc=node(50030,children=(cnt,))
+        pattern=SimpleNamespace(CurrentVerticallyScrollable=True,CurrentVerticalScrollPercent=0.0)
+        doc.GetCurrentPropertyValue=lambda prop:True if prop==30034 else 0
+        doc.GetCurrentPattern=lambda _:SimpleNamespace(QueryInterface=lambda __:pattern)
+        module=SimpleNamespace(IUIAutomationScrollPattern=object())
+        def sibling(n):
+            items=n.parent.children;i=next(i for i,x in enumerate(items) if x is n)
+            return items[i+1] if i+1<len(items) else None
+        walker=SimpleNamespace(GetFirstChildElement=lambda n:n.children[0] if n.children else None,
+            GetNextSiblingElement=sibling,GetParentElement=lambda n:n.parent)
+        uia=SimpleNamespace(RawViewWalker=walker)
+        def visible(n,allowed):
+            key="link-"+sha256(repr((n.rid,n.CurrentName,n.url,n.rect)).encode()).hexdigest()[:24]
+            return browser.BrowserLink(key,n.CurrentName,n.url,n.rect,allowed)
+        # Explicit reverse screen order: ranking must follow structural raw
+        # sibling sequence, including the true unapproved first result.
+        links=(visible(second_link,True),visible(first_link,False))
+        hosts=("www.google.com","docs.python.org")
+        url=browser.native._search_url("Python tutorials")
+        with patch.object(browser.native,"_runtime",side_effect=lambda n:n.rid),patch.object(browser.native,"_elements",side_effect=lambda _,__,___,name,____:[{"cnt":cnt,"center_col":center,"rso":rso}[name]]),patch.object(browser.native,"_bounds",side_effect=lambda n,_:n.rect),patch.object(browser,"_link_url",side_effect=lambda n,_:n.url):
+            def proof():return browser._collect_organic_prefix(uia,module,doc,geometry,pid,bounds,hosts,links,url,"Python tutorials")
+            ranked=proof()
+            self.assertEqual([x.url for x in ranked],[first_link.url,second_link.url])
+            self.assertEqual([x.ordinal for x in ranked],[1,2]);self.assertNotEqual(ranked[0].group_id,ranked[1].group_id)
+            h=PublicBrowserHarness();h.committed=url;obs=h.observation()
+            obs=replace(obs,links=links,ranked_results=ranked)
+            self.assertEqual(browser.verified_organic_result(obs,2,hosts),ranked[1])
+            self.assertEqual(browser.verified_organic_result(obs,1,hosts),ranked[0])
+            self.assertIsNone(browser.verified_organic_result(replace(obs,ranked_results=(ranked[1],)),2,hosts))
+            self.assertIsNone(browser.verified_organic_result(obs,2,hosts,now=obs.frame.captured_at+11))
+            first.CurrentIsOffscreen=True;self.assertEqual(proof(),());first.CurrentIsOffscreen=False
+            pattern.CurrentVerticalScrollPercent=10.;self.assertEqual(proof(),());pattern.CurrentVerticalScrollPercent=0.
+            first.children[0].CurrentName="Sponsored results";self.assertEqual(proof(),());first.children[0].CurrentName="Web results"
+            # Actual structural marker must reject qualified/separated labels,
+            # not merely exact bare "Sponsored". A card prefix cannot skip it.
+            marker=node(50020,"Ordinary tutorial information")
+            marker.parent=first;first.children.append(marker)
+            self.assertEqual(len(proof()),2)
+            for ad in ("Sponsored","Sponsored by Example Company","Ad · Example Company",
+                       "Promoted result from Example","Advertisement: Example","People also ask about X",
+                       "Related searches for Python","Page navigation: 2","Spon\u200bsored by Example"):
+                marker.CurrentName=ad
+                self.assertEqual(proof(),(),ad)
+            marker.CurrentName="A tutorial about how advertisements work"
+            self.assertEqual(len(proof()),2)
+            marker.CurrentIsOffscreen=True
+            self.assertEqual(proof(),())
+            marker.CurrentIsOffscreen=False
+            first.CurrentName="Sponsored by Example Company"
+            self.assertEqual(proof(),())
+            first.CurrentName=""
+            self.assertEqual(len(proof()),2)
+            second.children[1].CurrentName="About this ad";self.assertEqual(len(proof()),1)
+
+    def test_rank_source_rejects_other_pages_and_filtered_results(self):
+        source=browser.native._search_url("Python tutorials")
+        self.assertTrue(browser._rank_source(source,"Python tutorials"))
+        for value in (source+"&start=10",source+"&udm=2",source+"&tbm=vid",source+"#x","https://www.google.com/"):
+            self.assertFalse(browser._rank_source(value))
+
+    def test_ranked_open_exact_group_and_no_stale_native_execution(self):
+        h=PublicBrowserHarness();h.rank_enabled=True
+        with h.patch_native():
+            result=h.target.search("Python tutorial",h.observation(),h.cancel,guard_ok=lambda:True)
+            target=h.target.rank_evidence(result,2)
+            self.assertEqual(target.link_id,result.links[1].id)
+            self.assertIsNone(h.target.rank_evidence(replace(result),2))
+            with self.assertRaises(Rejected):h.target.open_ranked_link(2,"wrong",target.link_id,result,h.cancel,guard_ok=lambda:True)
+            article=h.target.open_ranked_link(2,target.group_id,target.link_id,result,h.cancel,guard_ok=lambda:True)
+            self.assertEqual(article.url,target.url)
+        self.assertEqual(h.insertions,[result.url,target.url])
+
+    def test_ranked_open_group_changes_before_input_rejects(self):
+        h=PublicBrowserHarness();h.rank_enabled=True
+        with h.patch_native():
+            result=h.target.search("Python tutorial",h.observation(),h.cancel,guard_ok=lambda:True)
+            target=h.target.rank_evidence(result,2)
+            with patch.object(h.target,"_focus_editor",side_effect=lambda *args:setattr(h,"rank_enabled",False)),patch.object(h.target,"release_inputs"):
+                with self.assertRaises(Rejected):h.target.open_ranked_link(2,target.group_id,target.link_id,result,h.cancel,guard_ok=lambda:True)
+            self.assertEqual(h.insertions,[result.url]);self.assertTrue(h.target._closed)
+
     def test_search_open_dynamic_visible_result_and_corrected_search_synthetic_native_boundary(self):
         h = PublicBrowserHarness()
         with h.patch_native():
@@ -268,6 +366,7 @@ class PublicBrowserHarness:
         self.target._current_url = "about:blank"
         self.target._current_query = None
         self.target._previous_page = None
+        self.rank_enabled=False
         self.geometry = (0, 0, 800, 600)
         self.root = SimpleNamespace()
         self.editor = SimpleNamespace(CurrentName="Address and search bar")
@@ -275,6 +374,7 @@ class PublicBrowserHarness:
     def state(self, url):
         links = ()
         visible_text = ()
+        ranked=()
         doc = None
         if url != "about:blank":
             doc = (3,)
@@ -284,14 +384,16 @@ class PublicBrowserHarness:
                     browser.BrowserLink("one", "First documentation", "https://docs.python.org/3/tutorial/index.html", (10, 100, 600, 120), True),
                     browser.BrowserLink("two", "Second documentation", "https://dev.java/learn/", (10, 130, 600, 150), True),
                 )
+                if self.rank_enabled:
+                    ranked=tuple(browser.BrowserRankedResult(i,"group-"+str(i)*24,x.id,x.label,x.url) for i,x in enumerate(links,1))
         return browser._Page(self.geometry, (1,), (2,), (0, 0, 799, 38), url,
-                             doc, (0, 40, 800, 600) if doc else None, links, visible_text)
+                             doc, (0, 40, 800, 600) if doc else None, links, visible_text,ranked)
 
     def observation(self):
         page = self.state(self.committed)
         frame = DesktopFrame(self.target.identity, "rev-"+str(len(self.insertions)), time.monotonic(), page.digest,
                              b"synthetic-boundary-test", 800, 600, (), page.doc_id is not None, "", page.url)
-        obs = browser.BrowserObservation(frame, page.links, page.visible_text)
+        obs = browser.BrowserObservation(frame, page.links, page.visible_text,page.ranked_results)
         self.target._pending = obs
         return obs
 
@@ -315,7 +417,7 @@ class PublicBrowserHarness:
             if expected != self.committed:
                 raise Rejected("Unexpected committed URL in test boundary")
             page = self.state(expected)
-            return page.doc_id, page.doc_bounds, page.links, page.visible_text
+            return page.doc_id, page.doc_bounds, page.links, page.visible_text,page.ranked_results
 
         stack = self.ExitStack()
         stack.enter_context(patch.object(browser.native, "_run_uia", side_effect=run))

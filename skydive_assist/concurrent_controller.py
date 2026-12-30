@@ -5,6 +5,7 @@ source of task frames; no independent capture races native execution.
 """
 import os
 import queue
+import secrets
 import threading
 import time
 from tkinter import messagebox
@@ -354,13 +355,26 @@ class ConcurrentDesktopController(DesktopController):
         if choices is None or not self._review_valid(generation):
             return False
         try:
+            folder=getattr(choices,"output_folder",None)
+            if choices.output_path is not None and folder is not None:
+                raise Rejected("CONTROL: Choose either one exact new file or one dedicated output folder.")
             selected=_selected_path(choices.output_path) if choices.output_path else None
-            if selected is not None and selected.exists():
+            if selected is not None and os.path.lexists(selected):
                 raise Rejected("CONTROL: Output file already exists.")
+            # Folder consent pins the actual local ordinary ancestor chain
+            # using an absent sentinel child only for path validation. It is
+            # never created or named by the model, and grants no folder edits.
+            if folder is not None:
+                sentinel=_selected_path(os.path.join(folder,"AeroScope-"+secrets.token_hex(12)+".txt"))
+                if os.path.lexists(sentinel):
+                    raise Rejected("CONTROL: Unable to pin the selected output directory.")
+                output_parents=_parent_snapshot(sentinel)
+            else:
+                output_parents=_parent_snapshot(selected) if selected else None
             if choices.allow_provider_speech is not True:
                 raise Rejected("CONTROL: Deliberate speech consent required.")
             scope=ControlSession(authorized=True,approved_apps=choices.applications,
-                approved_hosts=choices.domains,output_path=choices.output_path,
+                approved_hosts=choices.domains,output_path=choices.output_path,output_folder=folder,
                 allow_provider_frames=choices.allow_provider_frames,ttl_seconds=choices.ttl_seconds,
                 max_commands=choices.max_commands,max_actions=choices.max_actions,
                 selected_structural=choices.selected_structural,
@@ -381,7 +395,7 @@ class ConcurrentDesktopController(DesktopController):
                 self.control_runner=runner
             else:
                 self.control_runner=ControlRunner(scope,output_path=choices.output_path,
-                    output_parents=_parent_snapshot(selected) if selected else None)
+                    output_parents=output_parents,switch_foreground=self._switch_foreground)
             self._close_scoped_frames()
             self._drop_control_reply()
             self.control_guide_offer=None

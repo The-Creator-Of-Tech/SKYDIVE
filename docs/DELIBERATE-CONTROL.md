@@ -227,3 +227,72 @@ the full continuous Gemini/native workflow. The official Vosk Indian English
 small model (36 MB) and Hindi small model (42 MB) are Apache-2.0 models with
 different benchmark corpora; English/Hindi mixed speech has no established
 recognition guarantee for this product. See the [official model catalogue](https://alphacephei.com/vosk/models).
+
+
+## Exact organic result selection, named summary save and direct operations
+
+An addressed “Open the second result” or “Second result kholo” now uses
+the actual native current Google Web results accessibility structure, not
+generic hyperlink position. The local adapter requires the exact current
+verified first Google search page at the top of the document, positive
+Search Results / Web results section ancestry and contiguous visible
+organic cards with an exact same-card public title link and About this
+result marker. Actual native sibling order determines the complete prefix.
+Sponsored, navigation, nested/ambiguous groups, offscreen preceding cards,
+duplicate/unsafe links and unsupported native layouts stop the proof.
+Preceding independently observed public cards outside the host grant still
+count; only the selected exact known destination may be opened, and only
+if its host is already expressly approved. The source/groups/title/URL
+must still match immediately before native input, and the actual exact
+committed URL must match afterwards. If rank cannot be established, the
+local exact-title clarification remains the fallback; no model ranking or
+geometry inference. If rank is verified but its host is outside the grant,
+the local result names the host and asks for a fresh explicit grant.
+Google layout/accessibility may change; installed ordinary-user Windows
+organic rank acceptance remains unverified. A cloud public AX structural
+observation informed this approach, not proof of Windows UIA interoperability.
+
+The exact preselected file grant remains the default. A separate opt-in
+dedicated existing ordinary local folder grant requires both approved
+Chrome (with frame consent) and Notepad. It permits just one **new .txt**
+for the actual locally retained source-bound summary. For example, after
+an explicit summary request, address “Save summary as learning notes.txt”
+(or “learning notes dot txt”). An entire exact positive literal filename
+request is checked locally, not by a model; safe bounded ASCII words and
+single spaces, hyphens/underscores are supported, path separators, traversal,
+multiple names, device names, ambiguous instructions and overwrites are
+rejected. Parent directory identity is pinned at consent and compared
+again before native creation and readback. A named request that conflicts
+with a fixed preselected filename stops before planner or native edits.
+An exact unqualified summary save uses the preselected file, and an explicit
+known location must match that grant. Unknown modifiers, paths or destinations
+require clarification rather than silently substituting the preselected file.
+Both exact summary-save forms run locally without a second model plan.
+Native Save As still uses the independent verified editor broker. After
+its receipt, the controller independently rereads exact ordinary new-file
+UTF-8 bytes and compares the source summary's expected LF/CRLF equivalent
+hash; a claimed receipt with wrong actual bytes cannot report completion.
+The file grant is consumed on save; no automatic retry or second file.
+The successfully verified editor identity can remain available for an
+explicit focus-only return, not further edits or saving.
+
+Exact addressed simple app open/focus and direct literal public search
+requests now run through existing independent local permits without a
+second provider planning request. This is a reusable primitive path, not
+a topic-specific demonstration; other supported objectives retain the
+bounded dynamic planner. Returning between two actual previously
+authorized app identities uses the existing normal Windows scoped
+activation with verified old and new foreground identity. Windows refusal,
+unrelated foreground, cancelled/uncertain effect or popup stops rather
+than bypassing focus/security. The selected-app structural scroll adapter
+also fixes the actual Microsoft UI Automation ScrollPattern property
+names for vertical/horizontal scrollability and retains verified effect
+checks. An opt-in owned Win32 listbox test independently checks actual UIA
+scroll and native position readback, not a substitute for external app
+acceptance. Actual ordinary-user Windows+Gemini+microphone complete
+workflow remains blocked.
+
+See the independent [actual generated English command evidence](../qa/GENERATED-COMMAND-EVIDENCE.md)
+for measured local wake/transcription limitations. No wake alias or confidence
+threshold was weakened, and no real Hindi/Hinglish microphone accuracy is
+claimed.

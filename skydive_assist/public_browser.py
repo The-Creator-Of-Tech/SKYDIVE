@@ -139,10 +139,21 @@ class BrowserLink:
 
 
 @dataclass(frozen=True)
+class BrowserRankedResult:
+    """One exact independently observed organic card in a complete prefix."""
+    ordinal: int
+    group_id: str
+    link_id: str
+    title: str
+    url: str
+
+
+@dataclass(frozen=True)
 class BrowserObservation:
     frame: DesktopFrame
     links: tuple[BrowserLink, ...] = ()
     visible_text: tuple[str, ...] = ()
+    ranked_results: tuple[BrowserRankedResult,...] = ()
 
     @property
     def url(self):
@@ -249,6 +260,7 @@ class _Page:
     doc_bounds: tuple[int, int, int, int] | None = None
     links: tuple[BrowserLink, ...] = ()
     visible_text: tuple[str, ...] = ()
+    ranked_results: tuple[BrowserRankedResult,...] = ()
 
     @property
     def digest(self):
@@ -358,6 +370,227 @@ def _collect_document(uia, module, doc, geometry, pid, document_bounds, hosts):
     return tuple(links[:_MAX_VISIBLE_LINKS]), tuple(visible)
 
 
+_RANK_LIMIT=5
+_GROUP_TYPES={50025,50026,50033}  # custom/group/pane, not clickable page controls
+_HEADING=30173
+
+
+def _rank_source(url,query=None):
+    """Only the first ordinary public Google search page, not other filters."""
+    try:
+        p=urlsplit(url);q=parse_qs(p.query,keep_blank_values=True)
+        values=q.get("q",[])
+        if (len(values)!=1 or (query is not None and values[0]!=query) or not _public_query(values[0])
+                or not _valid_public_search_url(url,values[0]) or p.fragment
+                or q.get("start",["0"])!=["0"] or "udm" in q or "tbm" in q):
+            return False
+        return True
+    except (TypeError,ValueError,UnicodeError):
+        return False
+
+
+def _rank_label(label):
+    # This exact current UIA hyperlink name may include public attribution
+    # breadcrumbs. It remains local evidence, not a model prompt or overlay.
+    return (type(label) is str and _visible_label(label,200)==label and _public_query(label)
+            and not re.search(r"\b(?:ignore|disregard|override|bypass|execute|reveal|exfiltrate|send|delete|purchase|pay|buy|login|sign in|checkout|download|upload|secret|credential|system prompt|developer message)\b",label,re.I))
+
+
+def verified_organic_result(observed,rank,approved_hosts,*,now=None):
+    """Return an independently evidenced member of a fresh complete prefix, or None."""
+    clock=time.monotonic() if now is None else now
+    try:
+        _validate_scope(PublicBrowserScope(approved_hosts))
+        if (type(observed) is not BrowserObservation or type(observed.frame) is not DesktopFrame
+                or type(observed.frame.identity) is not DesktopIdentity or observed.frame.identity.app!="chrome"
+                or not observed.frame.settled or not _rank_source(observed.url)
+                or type(clock) not in (int,float) or type(observed.frame.captured_at) not in (int,float)
+                or not 0<=clock-observed.frame.captured_at<=_MAX_AGE
+                or type(rank) is not int or not 1<=rank<=_RANK_LIMIT
+                or type(observed.ranked_results) is not tuple or not rank<=len(observed.ranked_results)<=_RANK_LIMIT):
+            return None
+        if type(observed.links) is not tuple or len(observed.links)>_MAX_VISIBLE_LINKS:
+            return None
+        ids=set();groups=set();urls=set();labels=set()
+        for ordinal,result in enumerate(observed.ranked_results,1):
+            if (type(result) is not BrowserRankedResult or type(result.ordinal) is not int or result.ordinal!=ordinal
+                    or type(result.group_id) is not str or not re.fullmatch(r"group-[0-9a-f]{24}",result.group_id)
+                    or result.group_id in groups or type(result.link_id) is not str or result.link_id in ids
+                    or not _rank_label(result.title) or not _public_link_url(result.url) or result.url in urls):
+                return None
+            matches=[link for link in observed.links if type(link) is BrowserLink and link.id==result.link_id]
+            label=unicodedata.normalize("NFKC",result.title).casefold()
+            if (len(matches)!=1 or matches[0].allowed is not (urlsplit(result.url).hostname in approved_hosts)
+                    or matches[0].url!=result.url or matches[0].label!=result.title or label in labels):
+                return None
+            groups.add(result.group_id);ids.add(result.link_id);urls.add(result.url);labels.add(label)
+        return observed.ranked_results[rank-1]
+    except (Rejected,ValueError,TypeError,UnicodeError):
+        return None
+
+
+def _children(walker,parent,pid,limit=64):
+    """Actual bounded raw UIA sibling order, never position-sorted."""
+    items=[];seen=set();item=walker.GetFirstChildElement(parent)
+    while item:
+        rid=native._runtime(item)
+        if len(items)>=limit or rid in seen or item.CurrentProcessId!=pid or item.CurrentIsPassword:
+            raise Rejected("Organic result group structure is ambiguous.")
+        seen.add(rid);items.append(item);item=walker.GetNextSiblingElement(item)
+    return items
+
+
+def _heading(element):
+    value=element.GetCurrentPropertyValue(_HEADING)
+    return value if type(value) is int and 80051<=value<=80059 else 0
+
+
+def _rank_at_top(doc,module):
+    """Require actual document scroll state; a virtualized/scrolled prefix is unsafe."""
+    try:
+        if doc.GetCurrentPropertyValue(30034) not in (True,1,-1):return False
+        pattern=doc.GetCurrentPattern(10004).QueryInterface(module.IUIAutomationScrollPattern)
+        scrollable=pattern.CurrentVerticallyScrollable
+        percent=pattern.CurrentVerticalScrollPercent
+        return (type(percent) in (int,float) and ((scrollable in (True,1,-1) and percent==0.0)
+                                                 or (scrollable in (False,0) and percent==-1.0)))
+    except Exception:return False
+
+
+def _rank_excluded_marker(name):
+    if type(name) is not str:
+        return False
+    # Qualified accessibility labels (e.g. "Sponsored by ...", "Ad · ...")
+    # mark a potentially nonorganic card just as a bare label does. Normalize
+    # formatting characters and require an anchored complete word, rather
+    # than rejecting ordinary titles mentioning these words internally.
+    value=unicodedata.normalize("NFKC",name).casefold()
+    value="".join(ch for ch in value if unicodedata.category(ch)!="Cf").lstrip(" \t\r\n·•|:—–-[]()")
+    return re.match(r"(?:ads?|advertisements?|sponsored|promoted|shopping|people\s+also\s+ask|"
+                    r"videos?|images?|related\s+searches|more\s+results|page\s+navigation|search\s+filters)"
+                    r"(?=$|[\W_])",value) is not None
+
+
+def _rank_card_metadata(walker,card,pid,first):
+    """Prove a direct Web-results card, its own title link and about control."""
+    if card.CurrentIsOffscreen or _rank_excluded_marker(card.CurrentName):
+        return None
+    children=_children(walker,card,pid,48)
+    headings=[el for el in children if _heading(el)==80052]
+    if (first and (len(headings)!=1 or headings[0].CurrentName!="Web results")) or (not first and headings):
+        return None
+    links=[el for el in children if el.CurrentControlType==50005]
+    buttons=[el for el in children if el.CurrentControlType==50000]
+    if len(links)!=1 or len(buttons)!=1:
+        return None
+    link,about=links[0],buttons[0]
+    if about.CurrentName!="About this result" or not about.CurrentIsEnabled or about.CurrentIsOffscreen:
+        return None
+    if first and children.index(headings[0])>=children.index(link):
+        return None
+    # Reject nested links, additional interactive cards, ads/group headings,
+    # explicit sponsored markers. A known H3 is permitted only beneath the
+    # card's sole title hyperlink. Never read offscreen article/body values.
+    stack=[(el,0,False) for el in reversed(children)];seen=set()
+    link_id=native._runtime(link);about_id=native._runtime(about)
+    while stack:
+        element,depth,in_title=stack.pop();rid=native._runtime(element)
+        if depth>12 or len(seen)>=192 or rid in seen:
+            return None
+        seen.add(rid);in_title=in_title or rid==link_id
+        kind=element.CurrentControlType;level=_heading(element)
+        web_marker=level==80052 and first and rid==native._runtime(headings[0])
+        if ((kind==50005 and rid!=link_id) or (kind==50000 and rid!=about_id)
+                or kind in {50004,50009,50010,50011,50030}
+                or (level and not web_marker
+                    and not (level==80053 and in_title))):
+            return None
+        if element.CurrentIsOffscreen and (kind in _GROUP_TYPES or kind==50020 or level) and not web_marker:
+            # Do not read an unknown hidden/offscreen qualifier to classify
+            # the card. The single exact known Web results marker is allowed
+            # for screen-reader layouts; other hidden metadata means no rank.
+            return None
+        if not element.CurrentIsOffscreen and (kind in _GROUP_TYPES or kind==50020 or level):
+            name=element.CurrentName
+            if _rank_excluded_marker(name):
+                return None
+        stack.extend((child,depth+1,in_title) for child in reversed(_children(walker,element,pid,48)))
+    return link,about
+
+
+def _collect_organic_prefix(uia,module,doc,geometry,pid,document_bounds,hosts,links,actual,query):
+    """Positive strict Google Web-results sibling structure; unsupported UIA returns no rank.
+
+    Google Search Accessibility docs describe H1 major sections and H2 grouped
+    results (H3 includes ads, so headings alone are insufficient). Chromium
+    exposes author HTML IDs as AutomationId and heading level 30173. The
+    observed public layout has Search Results H1, center_col/rso, Web results
+    H2 inside the first organic card, then same-card title+About this result.
+    These current structures are not a stable vendor contract. Fail closed if
+    the actual installed UIA layout is flattened, renamed, or ambiguous.
+    https://support.google.com/websearch/answer/181196?hl=en
+    https://chromium.googlesource.com/chromium/src/+/refs/heads/main/ui/accessibility/platform/ax_platform_node_win.cc
+    """
+    if query is None or not _rank_source(actual,query) or not _rank_at_top(doc,module):
+        return ()
+    prefix=[]
+    try:
+        walker=uia.RawViewWalker
+        roots={}
+        for name in ("cnt","center_col","rso"):
+            matches=native._elements(uia,doc,30011,name,4)
+            if len(matches)!=1 or matches[0].CurrentProcessId!=pid or matches[0].CurrentIsPassword:
+                return ()
+            roots[name]=matches[0]
+        cnt,center,rso=(roots[k] for k in ("cnt","center_col","rso"))
+        cnt_children=_children(walker,cnt,pid,64)
+        center_id=native._runtime(center)
+        matches=[i for i,item in enumerate(cnt_children) if native._runtime(item)==center_id]
+        headings=[i for i,item in enumerate(cnt_children) if _heading(item)==80051 and item.CurrentName=="Search Results"]
+        if len(matches)!=1 or len(headings)!=1 or headings[0]>=matches[0]:
+            return ()
+        # The results column must be under the exact Search Results section,
+        # not a nearby unrelated navigation or sponsored H1 area.
+        if any(_heading(item)==80051 for item in cnt_children[headings[0]+1:matches[0]]):
+            return ()
+        parent=walker.GetParentElement(rso);parent_seen=set()
+        for _ in range(8):
+            if not parent or parent.CurrentProcessId!=pid or parent.CurrentIsPassword:
+                return ()
+            rid=native._runtime(parent)
+            if rid==center_id:break
+            if rid in parent_seen or parent.CurrentControlType not in _GROUP_TYPES:return ()
+            parent_seen.add(rid);parent=walker.GetParentElement(parent)
+        else:return ()
+        groups=_children(walker,rso,pid,64)
+        used_urls=set();used_titles=set();used_ids=set()
+        for card in groups[:_RANK_LIMIT]:
+            # Do not skip an offscreen, sponsored or uncertain preceding
+            # candidate. Count observed safe public out-of-scope cards too;
+            # only the selected destination requires host grant to navigate.
+            if card.CurrentControlType not in _GROUP_TYPES or card.CurrentIsOffscreen:break
+            proof=_rank_card_metadata(walker,card,pid,not prefix)
+            if proof is None:break
+            title,about=proof
+            native._element_safe(title,pid)
+            label=_visible_label(title.CurrentName,300);url=_link_url(title,module)
+            rect=native._bounds(title,geometry)
+            if not _rank_label(label) or url is None or not _inside(rect,document_bounds):break
+            rid=native._runtime(title);link_id="link-"+sha256(repr((rid,label,url,rect)).encode("utf-8")).hexdigest()[:24]
+            matches=[link for link in links if link.id==link_id and link.label==label and link.url==url
+                     and link.allowed is (urlsplit(url).hostname in hosts)]
+            folded=unicodedata.normalize("NFKC",label).casefold()
+            if len(matches)!=1 or url in used_urls or folded in used_titles or link_id in used_ids:break
+            group_id="group-"+sha256(repr((native._runtime(doc),native._runtime(rso),native._runtime(card),rid,native._runtime(about))).encode("utf-8")).hexdigest()[:24]
+            prefix.append(BrowserRankedResult(len(prefix)+1,group_id,link_id,label,url))
+            used_urls.add(url);used_titles.add(folded);used_ids.add(link_id)
+    except Exception:
+        # A structural read error means no complete independent proof, not
+        # permission to infer order from the general visible hyperlink list.
+        return ()
+    return tuple(prefix)
+
+
 class PublicBrowserTarget(native.DesktopTarget):
     """One isolated owned Chrome, exact local scope, one cancellable operation lane."""
     def __init__(self, descriptor, scope: PublicBrowserScope):
@@ -410,11 +643,11 @@ class PublicBrowserTarget(native.DesktopTarget):
         if not self._expected(actual, expected, query):
             raise Rejected("Selected Chrome is not on the exact approved page; no page content captured.")
         doc_id = doc_bounds = None
-        links = visible_text = ()
+        links = visible_text = ranked_results = ()
         if actual != "about:blank":
-            doc_id, doc_bounds, links, visible_text = self._document_state(uia, module, root, geometry, actual, query)
+            doc_id, doc_bounds, links, visible_text, ranked_results = self._document_state(uia, module, root, geometry, actual, query)
         page = _Page(geometry, tab_id, native._runtime(edit), native._bounds(edit, geometry), actual,
-                     doc_id, doc_bounds, links, visible_text)
+                     doc_id, doc_bounds, links, visible_text, ranked_results)
         if self._require_foreground() != hwnd or native._geometry(hwnd) != geometry:
             raise Rejected("Selected Chrome identity or geometry changed during observation.")
         return page, edit
@@ -437,7 +670,8 @@ class PublicBrowserTarget(native.DesktopTarget):
         doc_id = native._runtime(doc)
         doc_bounds = native._bounds(doc, geometry)
         links, visible_text = _collect_document(uia, module, doc, geometry, pid, doc_bounds, self._scope.hosts)
-        return doc_id, doc_bounds, links, visible_text
+        ranked_results=_collect_organic_prefix(uia,module,doc,geometry,pid,doc_bounds,self._scope.hosts,links,actual,query)
+        return doc_id, doc_bounds, links, visible_text, ranked_results
 
     def _capture_browser(self, cancelled):
         if self._observations >= 256:
@@ -467,7 +701,7 @@ class PublicBrowserTarget(native.DesktopTarget):
                                  "", after.url)
             self._require_foreground()
             self._live(local_cancelled)
-            return BrowserObservation(frame, after.links, after.visible_text)
+            return BrowserObservation(frame, after.links, after.visible_text,after.ranked_results)
 
         return native._run_uia(work, cancelled, on_timeout=self.close)
 
@@ -546,6 +780,22 @@ class PublicBrowserTarget(native.DesktopTarget):
             raise Rejected("Selected visible link is unavailable or outside the locally approved public host scope.")
         return self._navigate(matches[0].url, None, observed, cancel, guard_ok, matches[0])
 
+    def rank_evidence(self,observed,rank):
+        """Exact fresh pending native evidence only; no model or geometry ordering."""
+        if type(observed) is not BrowserObservation or observed is not self._pending or observed.frame.identity!=self.identity:
+            return None
+        return verified_organic_result(observed,rank,self._scope.hosts)
+
+    def open_ranked_link(self,rank,group_id,link_id,observed,cancel,*,guard_ok=None):
+        result=self.rank_evidence(observed,rank)
+        if (result is None or result.group_id!=group_id or result.link_id!=link_id
+                or urlsplit(result.url).hostname not in self._scope.hosts):
+            raise Rejected("No exact current approved organic search result rank is verified.")
+        link=next((item for item in observed.links if item.id==link_id),None)
+        if link is None or link.allowed is not True:
+            raise Rejected("Exact organic result destination is outside the local grant.")
+        return self._navigate(result.url,None,observed,cancel,guard_ok,link,ranked_result=result)
+
     def return_to_previous(self,expected_url,observed,cancel,*,guard_ok=None):
         """Revisit only the immediately preceding distinct verified public page.
 
@@ -559,11 +809,13 @@ class PublicBrowserTarget(native.DesktopTarget):
             raise Rejected("No exact previous verified public Chrome page is available.")
         return self._navigate(expected_url,previous[1],observed,cancel,guard_ok,None,return_previous=True)
 
-    def _navigate(self, url, query, observed, cancel, guard_ok, link,*,return_previous=False):
+    def _navigate(self, url, query, observed, cancel, guard_ok, link,*,return_previous=False,ranked_result=None):
         if not self._browser_lane.acquire(blocking=False):
             raise Rejected("Another selected Chrome operation is in progress; no action queued.")
         try:
             self._authorize(observed, cancel, guard_ok)
+            if ranked_result is not None and verified_organic_result(observed,ranked_result.ordinal,self._scope.hosts)!=ranked_result:
+                raise Rejected("Exact organic result rank changed before native navigation.")
             prior_source=(observed.url,self._current_query)
             # Recheck the independent locally retained one-page history under
             # the serialized lane, with exact current/previous URL proof.
@@ -584,8 +836,11 @@ class PublicBrowserTarget(native.DesktopTarget):
                 running()
                 page, edit = self._browser_state(uia, module, self._current_url, self._current_query)
                 if (page.digest != observed.frame.state_digest or page.links != observed.links
-                        or page.visible_text != observed.visible_text or page.url != observed.url):
+                        or page.visible_text != observed.visible_text or page.url != observed.url
+                        or page.ranked_results!=observed.ranked_results):
                     raise Rejected("Chrome visible document/revision changed since observation; no input sent.")
+                if ranked_result is not None and ranked_result not in page.ranked_results:
+                    raise Rejected("Exact organic search result group no longer matches current document.")
                 if link is not None and link not in page.links:
                     raise Rejected("Exact observed Chrome link no longer exists at the verified URL.")
                 running()
@@ -625,7 +880,7 @@ class PublicBrowserTarget(native.DesktopTarget):
                     if page.doc_id is not None:
                         source = self._document_state(uia, module, root, page.geometry,
                                                       page.url, self._current_query)
-                        if source != (page.doc_id, page.doc_bounds, page.links, page.visible_text):
+                        if source != (page.doc_id, page.doc_bounds, page.links, page.visible_text,page.ranked_results):
                             raise Rejected("Chrome source document changed; navigation submission cancelled.")
 
                 self._send([native._keyboard(0x0D), native._keyboard(0x0D, flags=2)], cancelled, guard)

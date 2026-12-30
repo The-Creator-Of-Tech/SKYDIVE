@@ -44,7 +44,8 @@ unapproved external actions are excluded.
 
 The new **Control** button in the floating bar arms one finite local grant.
 Choose isolated public Chrome and/or a new blank Notepad, exact public HTTPS
-hosts, one absent local .txt output path, and explicit provider-sharing
+hosts, and one absent local .txt output path (or an explicitly selected dedicated
+local folder for one named Chrome-summary file), plus explicit provider-sharing
 choices. Then use **Hold talk** for each deliberate instruction; ordinary
 operations inside that grant do not require a second transcript submission.
 The control session uses the existing normal Windows activation, exact native
@@ -115,16 +116,24 @@ unverified in factual accuracy; actual native/file receipts are authoritative.
 Voice output is not a receipt for native work. No paid fallback.
 
 Dynamic browser navigation selects only exact independently observed public
-links on preapproved hosts. Generic link order is **not** evidence of organic
-search-result rank. If an ordinal cannot be verified, the read-only Result tab
+links on preapproved hosts. An exact addressed organic ordinal can open the
+matching result only when the current first public Google results page exposes
+a fresh complete native accessibility card prefix with positive organic group
+markers. Generic link order/geometry/model opinion is **not** rank evidence.
+If the native structure or exact selected destination cannot be verified, the read-only Result tab
 shows up to six independently observed safe unique approved visible titles in
-alphabetical (not result-ranked) order. No link is opened. Deliberately speak
+alphabetical (not result-ranked) order; no link is opened on that fallback. Deliberately speak
 the exact title on the current page to request navigation. A deliberately
 addressed “Go back” returns only to the exact immediately previous independently
 verified public URL in the same session (not arbitrary browser history).
-New document saving verifies exact
-native readback and the actual new file's digest; no overwrite or model-chosen
-output path. Unexpected/uncertain effects stop rather than retry silently.
+New document saving verifies exact native readback and independently rereads
+the actual new file bytes. With a dedicated folder grant, say “Save summary as
+learning notes.txt”; the exact literal safe name is locally derived and one new
+file is permitted. A different name cannot silently override a preselected file.
+No overwrite or model-chosen output path. Exact addressed app open/return and
+public-search primitives run directly under local scope without another model
+planning call. Cross-app return only uses the normal exact two-window scoped
+activation; the successfully saved editor is retained for focus only. Unexpected/uncertain effects stop rather than retry silently.
 
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See

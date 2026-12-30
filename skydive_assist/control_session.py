@@ -18,6 +18,7 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 from pathlib import PureWindowsPath, PurePosixPath
 from urllib.parse import parse_qs, urlsplit
 
@@ -60,6 +61,12 @@ class ControlCommand:
     teaching_only: bool = False
     back_only: bool = False
     follow_up: bool = False
+    output_name: str | None = field(default=None,repr=False)
+    requested_rank: int | None = None
+    direct_app: str | None = None
+    direct_app_mode: str | None = None
+    save_only: bool = False
+    summary_save: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,6 +88,26 @@ class BackEvidence:
     revision: str
     source_url: str = field(repr=False)
     captured_at: float
+
+
+@dataclass(frozen=True)
+class OrganicResult:
+    """One native-verified organic group, no model-supplied rank."""
+    ordinal: int
+    group_id: str
+    link_id: str
+    title: str = field(repr=False)
+    url: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class OrganicRankEvidence:
+    """Actual ordered, complete approved native organic prefix."""
+    identity_key: str
+    revision: str
+    source_url: str = field(repr=False)
+    captured_at: float
+    groups: tuple[OrganicResult,...] = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -152,6 +179,102 @@ def _plain(value, limit, *, empty=False, multiline=False):
 
 def _norm(text):
     return " ".join(text.casefold().split())
+
+
+_FILENAME=r"(?P<stem>[A-Za-z0-9][A-Za-z0-9_-]*(?: [A-Za-z0-9][A-Za-z0-9_-]*)*)(?:\.txt| dot txt)"
+
+
+def _named_summary(text):
+    """One complete direct positive save-summary/current-summary filename."""
+    value=_addressed_text(text).strip()
+    if any(ch in value for ch in "\r\n\t"):
+        return None
+    value=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",value,flags=re.I)
+    # The optional 'it' / plain 'save as' still requires a retained actual
+    # source-bound summary in the scope, checked independently at admission.
+    pattern=(r"save\s+(?:(?:this|that|the|current|actual|page)\s+)*(?:summary\s+|it\s+)?"
+             r"(?:in\s+notepad\s+)?(?:as|to|into)\s+"+_FILENAME+r"(?:\s+in\s+notepad)?[.!]?")
+    m=re.fullmatch(pattern,value,re.I)
+    if m is None:
+        m=re.fullmatch(r"(?:(?:iska|is page ka|ye|yeh|uska)\s+)?summary\s+(?:notepad\s+(?:mein|me)\s+)?"
+                       +_FILENAME+r"\s+(?:naam se\s+)?save\s+(?:karo|kar do)[.!]?",value,re.I)
+    if m is None:return None
+    stem=m.group("stem")
+    if (not 1<=len(stem)<=80 or _word(_norm(stem),("and","then","aur","phir","open","launch","delete","remove",
+            "send","save","search","click","type","write","draft","pay","purchase","publish","post","login",
+            "overwrite","switch","stop","cancel","not","never","kholo","likho","bhejo","hatado","karo"))):
+        return None
+    name=stem+".txt"
+    try:validate_parts((name,),"text")
+    except (Rejected,ValueError):return None
+    return name
+
+
+def _save_word(text):
+    return _word(_norm(text),("save","सेव","सहेज","सहेजो"))
+
+
+def _fixed_save_intent(text):
+    """Whole fixed-file save intent; no inferred modifiers or destinations.
+
+    Return (summary, explicit known folder) or None. Only the current summary
+    or the legacy exact user-literal write-and-save lane can use this grammar.
+    The actual selected local path remains authoritative and independently
+    pinned. Known folder words are equality checks, never directory grants.
+    """
+    n=_norm(_addressed_text(text)).strip(" .!")
+    n=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",n)
+    location=r"(?P<folder>desktop|downloads|documents)"
+    where=r"(?:\s+(?:on|at|to|into|under|in)\s+(?:(?:my|the)\s+)?"+location+r")?"
+    m=re.fullmatch(r"save\s+(?:(?:this|that|the|current|actual|page)\s+)*(?:summary|it)"
+                   r"(?:\s+in\s+notepad)?"+where,n)
+    if m is not None:return True,m.group("folder")
+    m=re.fullmatch(r"(?:write|type)\s+(?:(?:this|that|the|current|actual|page)\s+)*summary"
+                   r"(?:\s+in\s+notepad)?\s+and\s+save"+where,n)
+    if m is not None:return True,m.group("folder")
+    m=re.fullmatch(r"(?:(?:iska|is page ka|ye|yeh|uska)\s+)?summary(?:\s+ko)?"
+                   r"(?:\s+notepad\s+(?:mein|me)(?:\s+likh\s+kar)?)?"
+                   r"(?:\s+"+location+r"\s+(?:par|mein|me))?\s+save\s+(?:karo|kar do)",n)
+    if m is not None:return True,m.group("folder")
+    if re.fullmatch(r"(?:इसका|यह|इस पेज का)?\s*(?:सारांश|समरी)\s*(?:सेव करो|सेव कर दो|सहेजो)",n):return True,None
+    if n=="save notepad":return False,None
+    # Legacy direct literal form; not a permissive summary-save fallback.
+    m=re.fullmatch(r"(?:write|type|draft)\s+([a-z0-9][a-z0-9 _,-]{0,199})\s+and\s+save",n)
+    if m is not None and not _word(m.group(1),("summary","notepad","desktop","downloads","documents","usb",
+                                               "drive","folder","file","path","on","at","under","to","into","in",
+                                               "open","launch","search","delete","send","click","and","then","aur","phir")):
+        return False,None
+    return None
+
+
+def _rank_request(text):
+    """Whole addressed rank only; ordinal words inside titles never suffice."""
+    value=_norm(_addressed_text(text)).strip(" .!")
+    value=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",value)
+    aliases={1:("first","1st","pehla","pehli","पहला","पहली"),2:("second","2nd","dusra","doosra","दूसरा","दूसरी"),
+             3:("third","3rd","teesra","तीसरा"),4:("fourth","4th","चौथा"),5:("fifth","5th","पाँचवाँ")}
+    for rank,words in aliases.items():
+        term="(?:"+"|".join(map(re.escape,words))+f"|{rank})"
+        if re.fullmatch(r"(?:open|click)\s+(?:the\s+)?"+term+r"\s+(?:(?:visible|organic|relevant)\s+){0,2}(?:result|link)",value):return rank
+        if re.fullmatch(term+r"\s+(?:(?:visible|organic|relevant)\s+){0,2}(?:result|link|wala|waala|वाला|रिजल्ट)\s+(?:kholo|khol do|open karo|click karo|खोलो|खोल दो)",value):return rank
+    return None
+
+
+def _direct_app_request(text):
+    """Whole explicit app launch/focus request, fixed reusable app identities."""
+    value=_norm(_addressed_text(text)).strip(" .!")
+    value=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",value)
+    aliases={"chrome":("chrome","browser","क्रोम","ब्राउज़र"),
+             "notepad":("notepad","note pad","नोटपैड","नोट पैड")}
+    for app,words in aliases.items():
+        target="(?:"+"|".join(map(re.escape,words))+")"
+        if (re.fullmatch(r"(?:open|launch|start)\s+(?:the\s+)?"+target,value) or
+                re.fullmatch(target+r"\s+(?:kholo|khol do|open karo|खोलो|खोल दो)",value)):
+            return app,"open"
+        if (re.fullmatch(r"(?:switch to|return to|go back to)\s+(?:the\s+)?"+target,value) or
+                re.fullmatch(target+r"\s+(?:(?:par|mein|me)\s+)?(?:wapas jao|waapas jao|switch karo|वापस जाओ)",value)):
+            return app,"switch"
+    return None,None
 
 
 def _reply_phrase(text):
@@ -415,6 +538,38 @@ def _search_url(url, query, hosts):
         return False
 
 
+def _verified_search_source(url,hosts):
+    try:
+        values=parse_qs(urlsplit(url).query,keep_blank_values=True).get("q")
+        return type(values) is list and len(values)==1 and _public_query(values[0]) and _search_url(url,values[0],hosts)
+    except (TypeError,ValueError,UnicodeError):return False
+
+
+def _organic_groups(evidence):
+    """Validate native-local complete prefix shape without changing its rank."""
+    if (type(evidence.groups) is not tuple or not 1<=len(evidence.groups)<=20):return False
+    group_ids=set();link_ids=set();urls=set();titles=set()
+    for index,group in enumerate(evidence.groups,1):
+        if (type(group) is not OrganicResult or type(group.ordinal) is not int or group.ordinal!=index or
+                not _plain(group.group_id,128) or not _plain(group.link_id,128) or not _plain(group.title,200) or
+                group.group_id in group_ids or group.link_id in link_ids or type(group.url) is not str or group.url in urls):return False
+        title=unicodedata.normalize("NFKC",group.title).casefold()
+        # Obvious structural/ad labels and duplicate normalized titles cannot
+        # confer rank authority. A non-marked title is NOT proof of organic
+        # status; that remains the independent native semantic card check.
+        markers=r"(?:ads?|advertisements?|sponsored(?: results?)?|promoted(?: results?)?|shopping|people also ask|videos?|images?|web results|search results|about this result|next|previous|more results)"
+        if (title in titles or group.title!=group.title.strip() or not _public_query(group.title) or
+                re.fullmatch(markers,title) or re.match(markers+r"\s*[:|·–—-]\s*",title)):
+            return False
+        try:host=urlsplit(group.url).hostname
+        except (ValueError,UnicodeError):return False
+        # Unapproved preceding groups still count. Only their safe public shape
+        # is checked here; selected group gets the separate actual host grant.
+        if not _host(host) or not _public_url(group.url,(host,),result=True):return False
+        group_ids.add(group.group_id);link_ids.add(group.link_id);urls.add(group.url);titles.add(title)
+    return True
+
+
 def _root(value):
     if value is None:
         return None
@@ -486,7 +641,7 @@ class ControlSession:
     Rejected authorization is not a suggestion to bypass or retry.
     """
     def __init__(self, *, authorized, approved_apps=("chrome","notepad"),
-                 approved_hosts=("www.google.com",), output_path=None,
+                 approved_hosts=("www.google.com",), output_path=None, output_folder=None,
                  allow_provider_frames=False, ttl_seconds=600, max_commands=8,
                  max_actions=24, selected_structural=False, allow_live_frames=False,
                  hands_free_consent=False, allow_reply_slot=False, clock=time.monotonic):
@@ -497,7 +652,8 @@ class ControlSession:
                 (allow_live_frames and (not allow_provider_frames or not hands_free_consent or
                                         (not selected_structural and "chrome" not in approved_apps))) or
                 (allow_reply_slot and (not allow_provider_frames or not hands_free_consent or "chrome" not in approved_apps)) or
-                (selected_structural and (approved_apps or approved_hosts or output_path is not None or not allow_provider_frames)) or
+                (selected_structural and (approved_apps or approved_hosts or output_path is not None or output_folder is not None or not allow_provider_frames)) or
+                (output_path is not None and output_folder is not None) or
                 any(type(x) is not str or x not in APPS for x in approved_apps) or len(set(approved_apps))!=len(approved_apps) or
                 type(approved_hosts) is not tuple or len(approved_hosts)>16 or
                 any(not _host(x) for x in approved_hosts) or len(set(approved_hosts))!=len(approved_hosts) or
@@ -514,10 +670,18 @@ class ControlSession:
             self._root=_root(str(path.parent))
             if not _safe_output(output_path,self._root) or "notepad" not in approved_apps:
                 raise Rejected("Local output requires an exact approved new .txt path and blank editor scope.")
+        elif output_folder is not None:
+            self._root=_root(output_folder)
+            test_leaf=(ntpath.join(output_folder,"_scope-check.txt") if self._root[0]=="windows"
+                       else str(PurePosixPath(output_folder)/"_scope-check.txt"))
+            if ("notepad" not in approved_apps or output_folder.endswith(("/","\\")) or
+                    not _safe_output(test_leaf,self._root)):
+                raise Rejected("Named local output requires one exact approved non-root directory and blank editor scope.")
         else:
             self._root=None
         self._output_path=output_path
-        self._output_directory=str(path.parent) if output_path is not None else None
+        self._output_folder=output_folder
+        self._output_directory=str(path.parent) if output_path is not None else output_folder
         self._approved_apps=approved_apps
         self._approved_hosts=approved_hosts
         self._allow_provider_frames=allow_provider_frames
@@ -549,6 +713,7 @@ class ControlSession:
         self._summary=None
         self._draft=None
         self._save_used=False
+        self._saved_verified=False
         self._receipts=[]
         self._last_receipt_command=None
         self._reply_offer=None
@@ -557,6 +722,8 @@ class ControlSession:
     def deadline(self): return self._expires
     @property
     def output_path(self): return self._output_path
+    @property
+    def output_folder(self): return self._output_folder
     @property
     def output_directory(self): return self._output_directory
     @property
@@ -760,6 +927,25 @@ class ControlSession:
                 return None
             return self._previous_browser_url
 
+    def save_command_path(self,command):
+        """Exact local destination pinned by UI + literal named-summary turn.
+
+        No path from planner/provider and no new authority over another file.
+        The controller separately pins real ancestor identities and absence.
+        """
+        with self._lock:
+            if (not self._current_locked(command) or command.read_only or command.follow_up or
+                    command.ordinal_only or command.reference_only or command.back_only or
+                    command.search_query is not None or self._save_used or not command.save_only):
+                return None
+            if self.output_path is not None:
+                return self.output_path
+            if self.output_folder is None or command.output_name is None or self._summary is None:
+                return None
+            path=(ntpath.join(self.output_folder,command.output_name) if self._root[0]=="windows"
+                  else str(PurePosixPath(self.output_folder)/command.output_name))
+            return path if _safe_output(path,self._root) else None
+
     def reserve_structural(self, command, steps=1, *, kind:str, role:str, label:str=""):
         """Trusted selected-target broker reserves independently bounded steps."""
         from .agent_session import SCROLL_ROLES, EXPAND_ROLES, FOCUS_ROLES, ROLES
@@ -844,19 +1030,54 @@ class ControlSession:
                           _word(_norm(transcript),("first","second","third","fourth","fifth","1st","2nd","3rd","4th","5th","1","2","3","4","5","pehla","pehli","dusra","doosra","teesra","पहला","पहली","दूसरा","दूसरी","तीसरा","चौथा","पाँचवाँ")))
             reference_only=(not read_only and direct_query is None and not ordinal_only and _reference_request(interpreted))
             candidate=_search_candidate(interpreted)
+            direct_app,direct_app_mode=_direct_app_request(interpreted)
+            if direct_app is not None and (direct_app not in self.approved_apps or
+                    (direct_app_mode=="switch" and not self._identities.get(direct_app)) or
+                    (direct_app=="notepad" and self.output_folder is not None and
+                     (not self._saved_verified or not self._identities.get("notepad")))):
+                raise Rejected("The exact requested app is not available in this locally authorized mode.")
+            requested_rank=(_rank_request(interpreted) if ordinal_only and
+                            _verified_search_source(self._browser_url,self.approved_hosts) else None)
+            output_name=None;save_only=False;summary_save=False
+            if direct_query is None and _save_word(interpreted):
+                save_only=True
+                output_name=_named_summary(interpreted)
+                if output_name is not None:
+                    summary_save=True
+                    if self._summary is None or "notepad" not in self.approved_apps or self.output_directory is None or self._save_used:
+                        raise Rejected("Named output requires an actual retained summary and a current explicit local output grant.")
+                    named=(ntpath.join(self.output_directory,output_name) if self._root[0]=="windows"
+                           else str(PurePosixPath(self.output_directory)/output_name))
+                    if (not _safe_output(named,self._root) or
+                            (self.output_path is not None and not _same_output(named,self.output_path,self._root))):
+                        raise Rejected("Spoken filename does not match the exact preselected file. Choose the intended new file locally first.")
+                else:
+                    fixed=_fixed_save_intent(interpreted)
+                    if fixed is None or self.output_path is None or "notepad" not in self.approved_apps:
+                        raise Rejected("Use one complete explicit summary-save instruction and the exact preselected local destination.")
+                    summary_save,location=fixed
+                    if location is not None and (self.output_directory is None or
+                            ntpath.basename(self.output_directory).casefold()!=location):
+                        raise Rejected("Spoken output location does not match the exact locally selected file or folder.")
+                    if summary_save and self._summary is None:
+                        raise Rejected("No actual retained source-bound summary is available to save.")
+                    if not summary_save and self._summary is not None:
+                        raise Rejected("Use an explicit source-bound summary-save instruction for this current document.")
             mixed_back=any(interpreted[m.end():].strip() and _back_request(interpreted[:m.start()]) for m in
                            re.finditer(r"\s+(?:and(?:\s+then)?|then|aur|और|phir|फिर)\s+|[;,.!?]",interpreted,re.I))
             if (not valid or _private_text(transcript) or _mixed_read_only(interpreted) or _mixed_reference(interpreted) or mixed_back or (read_only and not self.allow_provider_frames) or
                     (back_only and ("chrome" not in self.approved_apps or self._previous_browser_url in ("","about:blank",self._browser_url))) or
-                    (not read_only and not back_only and not reference_only and not verified_correction and not _imperative(interpreted)) or
+                    (not read_only and not back_only and not reference_only and direct_app is None and not verified_correction and not _imperative(interpreted)) or
                     (not read_only and _indirect(interpreted)) or
                     (not read_only and "?" in transcript) or
                     (correction_query is not None and direct_query!=correction_query) or
                     (candidate is not None and not _public_query(candidate[0])) or
-                    (not read_only and not back_only and not reference_only and direct_query is None and not _positive(interpreted))):
+                    (not read_only and not back_only and not reference_only and direct_app is None and direct_query is None and not _positive(interpreted))):
                 raise Rejected("Command is not an exact deliberate authorized ordinary task.")
             command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,
-                self._clock(),secrets.token_hex(24),threading.Event(),direct_query,read_only,ordinal_only,reference_only,teaching_only,back_only)
+                self._clock(),secrets.token_hex(24),threading.Event(),direct_query,read_only,ordinal_only,reference_only,teaching_only,back_only,
+                output_name=output_name,requested_rank=requested_rank,direct_app=direct_app,direct_app_mode=direct_app_mode,
+                save_only=save_only,summary_save=summary_save)
             self._command=command
             self._voice_current=voice_current
             return command
@@ -892,14 +1113,30 @@ class ControlSession:
                     not _plain(title,500,empty=True) or type(ordinal) is not int or not 0<=ordinal<=20):
                 raise Rejected("Invalid or exhausted scoped operation.")
             heard=_norm(command.transcript)
+            if command.direct_app is not None:
+                required="switch" if self._identities.get(command.direct_app) else "launch"
+                if (self._last_receipt_command is command or app!=command.direct_app or kind!=required or
+                        (required=="launch" and command.direct_app_mode!="open")):
+                    raise Rejected("Direct app command authorizes only exact approved launch or focus.")
+            if command.output_name is not None and (app!="notepad" or kind not in {"launch","draft","save"}):
+                raise Rejected("Named summary output grants only the exact local Notepad save workflow.")
+            if command.save_only and (app!="notepad" or kind not in {"launch","draft","save"}):
+                raise Rejected("Exact save command grants only the approved local Notepad document workflow.")
+            if (self.output_folder is not None and app=="notepad" and command.output_name is None and
+                    not (command.direct_app=="notepad" and kind=="switch" and self._saved_verified and self._identities.get("notepad"))):
+                raise Rejected("Selected output directory permits only one explicitly named summary save, not arbitrary editing.")
             if command.back_only and (command.follow_up or app!="chrome" or kind!="back"):
                 raise Rejected("Addressed return only grants the exact previous public page operation.")
-            if command.ordinal_only or command.reference_only:
+            if command.reference_only or (command.ordinal_only and
+                    (kind!="open_link" or app!="chrome" or command.requested_rank is None or type(evidence) is not OrganicRankEvidence)):
                 raise Rejected("Ambiguous visible result request needs local title clarification; exact target is not verified.")
             if command.read_only and (app!="chrome" or kind!="summarize"):
                 raise Rejected("Read-only explanation grants no native action authority.")
             if command.search_query is not None and (app!="chrome" or kind not in {"launch","search"}):
                 raise Rejected("This deliberate turn authorizes only the exact public search, not interpreting its query as another command.")
+            if (command.search_query is not None and self._last_receipt_command is command and self._receipts and
+                    self._receipts[-1].kind=="search"):
+                raise Rejected("Exact deliberate search has already completed; a new command is required.")
             current=self._identities.get(app, "")
             # Every current-window action uses the actual local target identity;
             # launch is separately verified afterward as an exact fresh blank.
@@ -913,7 +1150,7 @@ class ControlSession:
                     appwords=("chrome","क्रोम","browser","ब्राउज़र") if app=="chrome" else ("notepad","note pad","नोटपैड","नोट पैड")
                     explicit=_word(heard,appwords) and _word(heard,("open","launch","start","kholo","khol","खोलो","खोल"))
                     implied=(app=="chrome" and self._search_intent(heard,self._last_search) or
-                             app=="notepad" and (_word(heard,appwords) or self._summary is not None and self.output_path is not None) and _word(heard,("write","type","save","likho","likh","लिखो","लिख","सेव")))
+                             app=="notepad" and (_word(heard,appwords) or self._summary is not None and self.output_directory is not None) and _word(heard,("write","type","save","likho","likh","लिखो","लिख","सेव")))
                     ok=explicit or implied
             elif kind=="search":
                 ok=(app=="chrome" and self.allow_provider_frames and _public_query(value) and
@@ -922,14 +1159,23 @@ class ControlSession:
                     not url and not title and ordinal==0 and evidence is None)
             elif kind=="open_link":
                 expected_source=self._browser_url
-                ok=(app=="chrome" and self.allow_provider_frames and not value and bool(expected_source) and
-                    type(evidence) is VisibleLink and evidence.identity_key==current and _plain(evidence.revision,128) and
-                    evidence.source_url==expected_source and type(evidence.captured_at) in (int,float) and abs(evidence.captured_at)<10**12 and math.isfinite(evidence.captured_at) and
-                    0<=self._clock()-evidence.captured_at<=MAX_OBSERVATION_AGE and type(evidence.ordinal) is int and
-                    ordinal==evidence.ordinal and ordinal>0 and type(evidence.result_rank_verified) is bool and title==evidence.title and bool(title.strip()) and url==evidence.url and
-                    _public_url(url,self.approved_hosts,result=True) and url!=expected_source and
-                    _word(heard,("open","kholo","khol","खोलो","खोल","click")) and
-                    ((evidence.result_rank_verified and self._ordinal_matches(heard,ordinal)) or _contains_literal(heard,title)))
+                common=(app=="chrome" and self.allow_provider_frames and not value and bool(expected_source) and
+                        _public_url(url,self.approved_hosts,result=True) and url!=expected_source and
+                        type(evidence) in (VisibleLink,OrganicRankEvidence) and evidence.identity_key==current and
+                        _plain(evidence.revision,128) and evidence.source_url==expected_source and
+                        type(evidence.captured_at) in (int,float) and math.isfinite(evidence.captured_at) and
+                        0<=self._clock()-evidence.captured_at<=MAX_OBSERVATION_AGE)
+                if command.ordinal_only:
+                    ranked=(common and not self._observation_reserved and type(evidence) is OrganicRankEvidence and _organic_groups(evidence) and
+                            _verified_search_source(expected_source,self.approved_hosts) and type(command.requested_rank) is int and
+                            ordinal==command.requested_rank and 1<=ordinal<=len(evidence.groups))
+                    selected=evidence.groups[ordinal-1] if ranked else None
+                    ok=bool(ranked and selected.title==title and selected.url==url)
+                else:
+                    ok=(common and type(evidence) is VisibleLink and type(evidence.ordinal) is int and
+                        ordinal==evidence.ordinal and ordinal>0 and type(evidence.result_rank_verified) is bool and
+                        title==evidence.title and bool(title.strip()) and url==evidence.url and
+                        _word(heard,("open","kholo","khol","खोलो","खोल","click")) and _contains_literal(heard,title))
                 if ok:observed_revision=evidence.revision
             elif kind=="back":
                 expected_source=self._browser_url
@@ -949,10 +1195,11 @@ class ControlSession:
             elif kind=="draft":
                 summary=self._summary
                 summary_match=(summary is not None and value==summary[1] and _text_digest(value)==summary[2]
-                    and _word(heard,("summary","summarize","सारांश","iska","इसका")))
+                    and (command.summary_save or (not command.save_only and _word(heard,("summary","summarize","सारांश","iska","इसका")))))
                 # The native body is an exact user-supplied substring; do
                 # not infer or transform untrusted model-generated literal text.
-                literal_match=bool(value) and re.search(r"(?<!\w)"+re.escape(value)+r"(?!\w)",command.transcript) is not None
+                literal_match=(not command.summary_save and command.output_name is None and self.output_folder is None and bool(value) and
+                               re.search(r"(?<!\w)"+re.escape(value)+r"(?!\w)",command.transcript) is not None)
                 ok=(app=="notepad" and _text_digest(value) is not None and (summary_match or literal_match) and
                     (_word(heard,("write","type","draft","likh","likho","लिख","लिखो","टाइप")) or
                      summary_match and _word(heard,("save","सेव","सहेज","सहेजो"))) and
@@ -961,7 +1208,7 @@ class ControlSession:
                 # `value` is exact local verified draft body, `url` is exact
                 # new local path (legacy generic typed string field); no remote.
                 ok=(app=="notepad" and not self._save_used and self._draft is not None and
-                    value==self._draft[1] and _text_digest(value)==self._draft[2] and _same_output(url,self.output_path,self._root) and
+                    value==self._draft[1] and _text_digest(value)==self._draft[2] and _same_output(url,self.save_command_path(command),self._root) and
                     _word(heard,("save","सेव","सहेज","सहेजो")) and not title and ordinal==0 and evidence is None)
             elif kind=="structural":
                 # No unrestricted clicks, shortcuts or model text. Existing
@@ -970,8 +1217,9 @@ class ControlSession:
                 ok=(value in STRUCTURAL and value in selected_structural_kinds(command) and not url and not title and ordinal==0 and evidence is None)
             elif kind=="switch":
                 appwords=("chrome","क्रोम","browser","ब्राउज़र") if app=="chrome" else ("notepad","note pad","नोटपैड","नोट पैड")
-                ok=(not value and not url and not title and ordinal==0 and evidence is None and _word(heard,appwords) and
-                    _word(heard,("switch","open","show","kholo","खोलो","write","save","likh","लिख")))
+                ok=(not value and not url and not title and ordinal==0 and evidence is None and
+                    (command.direct_app==app or (_word(heard,appwords) and
+                    _word(heard,("switch","open","show","kholo","खोलो","write","save","likh","लिख")))))
             if not ok:
                 raise Rejected("Operation not independently within the current ordinary control scope; review separately.")
             permit=ActionPermit(command.epoch,self._actions+1,kind,app,value,url,title,ordinal,
@@ -1065,6 +1313,7 @@ class ControlSession:
                     candidate_hashes={digest,sha256(permit.value.replace("\r\n","\n").replace("\r","\n").replace("\n","\r\n").encode("utf-8")).hexdigest()}
                     valid=(digest is not None and _text_digest(evidence.text)==digest and evidence.sha256 in candidate_hashes and
                            _same_output(evidence.path,permit.url,self._root))
+                    if valid:self._saved_verified=True
                 elif kind in {"structural","switch"}:
                     # Native broker supplies actual verified semantic effect.
                     valid=not any((evidence.query,evidence.text,evidence.path,evidence.sha256))

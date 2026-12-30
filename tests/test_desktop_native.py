@@ -354,6 +354,34 @@ class NativeDesktopTests(unittest.TestCase):
                 proc.wait(timeout=5)
             _ISOLATED_CHROME.pop(proc.pid, None)
 
+    def test_real_scoped_public_organic_second_result(self):
+        """Actual independent organic grouping, not a generic visible link index."""
+        from skydive_assist.public_browser import PublicBrowserScope,launch_public_browser
+        from skydive_assist.manual_activity import ManualActivityGuard
+        from skydive_assist.desktop_native import _ISOLATED_CHROME,_Foreground
+        set_dpi_awareness()
+        cancel=threading.Event()
+        target=launch_public_browser(PublicBrowserScope(("www.google.com","docs.python.org"),max_actions=2,ttl_seconds=90),cancel)
+        proc,_,_=_ISOLATED_CHROME[target.identity.pid];guard=ManualActivityGuard(cancel.set)
+        try:
+            self.assertEqual(_Foreground(),target.identity.hwnd)
+            self.assertTrue(guard.start(),"Actual manual-activity guard unavailable")
+            first=target.observe(cancel)
+            results=target.search("site:docs.python.org python tutorial",first,cancel,guard_ok=lambda:guard.available)
+            second=target.rank_evidence(results,2)
+            self.assertIsNotNone(second,"Actual Chrome UIA did not prove the first two contiguous organic result groups; ordinal not accepted.")
+            self.assertEqual(second.ordinal,2)
+            self.assertNotEqual(results.ranked_results[0].group_id,second.group_id)
+            destination=target.open_ranked_link(2,second.group_id,second.link_id,results,cancel,guard_ok=lambda:guard.available)
+            self.assertTrue(destination.frame.settled)
+            self.assertEqual(destination.url,second.url)
+            self.assertFalse(cancel.is_set())
+        finally:
+            guard.close();target.close()
+            if proc.poll() is None:
+                proc.terminate();proc.wait(timeout=5)
+            _ISOLATED_CHROME.pop(proc.pid,None)
+
     def test_real_scoped_public_browser_result_and_corrected_search(self):
         """Actual isolated app navigation, never a mocked effect or known URL injection.
 

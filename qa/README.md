@@ -51,3 +51,5 @@ python qa/recorded_benchmark.py --dataset /local/Hindi-English_test.tar.gz --dat
 ```
 
 For the measured unlabeled human-speech prefix probe and its explicit limits, see [actual recorded speech evidence](RECORDED-SPEECH-EVIDENCE.md).
+
+For actual fixed generated English command positive/negative local recognition evidence (not real microphone or provider acceptance), see [generated command evidence](GENERATED-COMMAND-EVIDENCE.md).

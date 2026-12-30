@@ -7,6 +7,8 @@ Model steps are proposals; no native call is made until the independent grant
 has issued and consumed an operation-specific permit.
 """
 from dataclasses import dataclass, replace
+from hashlib import sha256
+import os
 import time
 import threading
 from pathlib import Path
@@ -15,7 +17,7 @@ from urllib.parse import urlsplit
 from .control_planner import ControlProposal, plan_control_step
 from .control_session import ControlSession, ActionEvidence, VisibleLink, _text_digest
 from .desktop_broker import _LinkedCancellation, DesktopAction, DesktopBroker, DesktopReceipt, TaskAuthorization, _same_path, _draft_hashes, _normalize_newlines
-from .document_workflow import _selected_path, _parent_snapshot
+from .document_workflow import _selected_path, _parent_snapshot, _verify_saved_bytes
 from .session import Rejected
 
 
@@ -51,13 +53,14 @@ def _observation_same(a, b):
 
 class ControlRunner:
     def __init__(self, scope: ControlSession, *, output_path=None, output_parents=None,
-                 planner=plan_control_step):
+                 planner=plan_control_step, switch_foreground=None):
         if type(scope) is not ControlSession:
             raise Rejected("CONTROL: Actual local session grant required.")
         self.scope = scope
         self.output_path = output_path
         self.output_parents = output_parents
         self.planner = planner
+        self.switch_foreground = switch_foreground
         self.browser = None
         self.notepad = None
         self._closed = False
@@ -163,10 +166,24 @@ class ControlRunner:
             actions.append(p.kind)
         def native_foreground(target):
             check()
-            foreground(target, native_cancel)
+            # The existing normal activation helper may activate only from
+            # the assistant itself. A cross-app return uses the separate
+            # scoped two-window switch primitive; never steal unrelated focus.
+            other=self.notepad if target.identity.app=="chrome" else self.browser if target.identity.app=="notepad" else None
+            from_scoped_other=False
+            if other is not None and callable(self.switch_foreground):
+                try:
+                    from_scoped_other=(other._require_foreground()==other.identity.hwnd)
+                except Rejected:
+                    pass
+            if from_scoped_other:
+                if self.switch_foreground(other,target,native_cancel,guard) is not True:
+                    raise Rejected("CONTROL: Windows refused the exact scoped app switch. No input sent.")
+            else:
+                foreground(target, native_cancel)
             check()
-            if target._window() != target.identity.hwnd:
-                raise Rejected("CONTROL: Exact native target identity changed.")
+            if target._window()!=target.identity.hwnd or target._require_foreground()!=target.identity.hwnd:
+                raise Rejected("CONTROL: Exact native target identity or verified foreground changed.")
         def launch(app):
             p = permit("launch", app)
             target = None
@@ -221,10 +238,11 @@ class ControlRunner:
         def save_summary():
             text = self.scope.summary_text
             digest = _text_digest(text)
-            if not digest or not self.output_path or self.output_parents is None:
+            destination=self.scope.save_command_path(command)
+            if not digest or not destination or self.output_parents is None:
                 raise Rejected("CONTROL: No verified source-bound local summary or exact new output path.")
-            selected = _selected_path(self.output_path)
-            if selected.exists() or _parent_snapshot(selected) != self.output_parents:
+            selected = _selected_path(destination)
+            if os.path.lexists(selected) or _parent_snapshot(selected) != self.output_parents:
                 raise Rejected("CONTROL: Output path already exists or its selected directory changed.")
             if self.notepad is None:
                 launch("notepad")
@@ -236,12 +254,13 @@ class ControlRunner:
             if initial.verified_text or initial.saved_path:
                 raise Rejected("CONTROL: New editor is no longer blank. No overwrite.")
             auth = TaskAuthorization(target.identity, "notepad_draft", draft_text=text,
-                                     save_path=self.output_path, max_actions=2, ttl_seconds=120)
+                                     save_path=destination, max_actions=2, ttl_seconds=120)
             broker = DesktopBroker(auth, target,outer_cancel=command.cancel,outer_deadline=self.scope.deadline)
             if bind_broker(broker) is not True:
                 broker.stop()
                 raise Rejected("CONTROL: Native editor lane was revoked.")
             pending = None
+            retain_verified_editor=False
             try:
                 frame = broker.observe()
                 check()
@@ -261,9 +280,9 @@ class ControlRunner:
                 finish(pending, ActionEvidence("draft", "notepad", _identity_key(target.identity),
                                               True, text=receipt.frame.verified_text, sha256=digest))
                 pending = None
-                if selected.exists() or _parent_snapshot(selected) != self.output_parents:
+                if os.path.lexists(selected) or _parent_snapshot(selected) != self.output_parents:
                     raise Rejected("CONTROL: Selected new output path changed; no Save As permitted.")
-                pending = permit("save", "notepad", value=text, url=self.output_path, target_verified=True)
+                pending = permit("save", "notepad", value=text, url=destination, target_verified=True)
                 report("acting", "Verified actual draft. Saving to the explicitly granted new path.")
                 check()
                 action = DesktopAction("save_as", "notepad_save")
@@ -273,22 +292,41 @@ class ControlRunner:
                 check()
                 if (type(result) is not DesktopReceipt or result.action != action or not result.completed
                         or not broker.completed or result.frame.identity != target.identity
-                        or not _same_path(result.frame.saved_path, self.output_path)
+                        or not _same_path(result.frame.saved_path, destination)
                         or result.frame.saved_sha256 not in _draft_hashes(text)
                         or _normalize_newlines(result.frame.verified_text) != _normalize_newlines(text)
                         or _parent_snapshot(selected) != self.output_parents):
                     raise Rejected("CONTROL: Actual new-file Save As verification failed; inspect without retry.")
+                # Separate final independent file readback, not a model
+                # answer or a reported GUI success. Exact UTF-8 draft with
+                # native LF/CRLF convention must match the actual bytes.
+                canonical=_normalize_newlines(text)
+                expected={sha256(raw).hexdigest():raw for raw in (
+                    canonical.encode("utf-8"),canonical.replace("\n","\r\n").encode("utf-8"))}
+                raw=expected.get(result.frame.saved_sha256)
+                if raw is None:
+                    raise Rejected("CONTROL: Unknown native file byte convention; no completion claim.")
+                actual_hash,_=_verify_saved_bytes(selected,raw,self.output_parents)
+                check()
+                if actual_hash!=result.frame.saved_sha256:
+                    raise Rejected("CONTROL: Independent new-file bytes differ; no completion claim.")
                 finish(pending, ActionEvidence("save", "notepad", _identity_key(target.identity),
-                    True, text=result.frame.verified_text, sha256=result.frame.saved_sha256, path=result.frame.saved_path))
+                    True, text=result.frame.verified_text, sha256=actual_hash, path=result.frame.saved_path))
                 pending = None
+                retain_verified_editor=True
                 return ControlResult(tuple(actions),
-                    "Actual new Notepad document saved; native readback and exact file hash verified.", saved=True)
+                    "Saved verified new Notepad document: "+selected.name+". Exact file bytes verified.", saved=True)
             finally:
                 if pending is not None:
                     self.scope.fail(pending)
                 broker.stop()
-                target.close()
-                self.notepad = None
+                # Retain only this independently verified saved editor's
+                # exact identity for a later locally authorized focus switch.
+                # The native broker is stopped and the scope save capability
+                # consumed; no further draft/save rights survive.
+                if not retain_verified_editor:
+                    target.close()
+                    self.notepad = None
 
         def read_only_turn():
             # No launch/focus/click/search/save authority in this lane. Local
@@ -366,14 +404,50 @@ class ControlRunner:
                 raise
 
         def ordinal_turn():
-            # A generic geometric link list cannot prove search-result rank.
-            # Never consult a model for an ordinal guess, and do not turn this
-            # local display list into any later grant or cached selection.
+            # Only independently observed native organic card grouping may
+            # authorize an exact addressed ordinal. Generic links, geometric
+            # order and model guesses never confer rank authority.
             check()
-            self.scope.reserve_disambiguation(command)
             actual=browser_observation(activate=False)
             if actual is None or actual.url=="about:blank":
+                self.scope.reserve_disambiguation(command)
                 return ControlResult((),"No current authorized public result to disambiguate. No link opened.")
+            rank=getattr(command,"requested_rank",None)
+            if rank is not None and not command.reference_only:
+                member=self.browser.rank_evidence(actual,rank)
+                if member is not None:
+                    from .control_session import OrganicRankEvidence, OrganicResult
+                    groups=tuple(OrganicResult(card.ordinal,card.group_id,card.link_id,card.title,card.url)
+                                 for card in actual.ranked_results)
+                    if not 1<=rank<=len(groups) or groups[rank-1] != OrganicResult(
+                            member.ordinal,member.group_id,member.link_id,member.title,member.url):
+                        raise Rejected("CONTROL: Exact current native organic group changed; no result opened.")
+                    host=urlsplit(member.url).hostname
+                    if host not in self.scope.approved_hosts:
+                        self.scope.reserve_disambiguation(command)
+                        return ControlResult((),"Organic result rank verified, but the exact destination host "+str(host)+
+                            " is outside this grant. End control and explicitly authorize that host; no link opened.",
+                            source=urlsplit(actual.url).hostname,choices=(member.title,))
+                    evidence=OrganicRankEvidence(_identity_key(self.browser.identity),actual.revision,
+                        actual.url,actual.frame.captured_at,groups)
+                    p=permit("open_link","chrome",url=member.url,title=member.title,ordinal=rank,
+                             evidence=evidence,target_verified=True)
+                    try:
+                        report("acting","Opening the exact independently identified organic result.")
+                        result=self.browser.open_ranked_link(rank,member.group_id,member.link_id,actual,native_cancel,
+                            guard_ok=lambda:guard() and self.scope.permit_current(p))
+                        check()
+                        if result.url!=member.url or result.frame.identity!=self.browser.identity:
+                            raise Rejected("CONTROL: Exact organic destination did not verify; no retry.")
+                        finish(p,ActionEvidence("open_link","chrome",_identity_key(self.browser.identity),True,
+                                              url=result.url,source_url=actual.url))
+                        return ControlResult(tuple(actions),"Opened organic result "+str(rank)+
+                            " after native group and exact destination verification.")
+                    except Exception:
+                        self.scope.fail(p)
+                        raise
+            # No native positive rank evidence; offer exact local titles only.
+            self.scope.reserve_disambiguation(command)
             from .public_browser import visible_title_choices
             choices=visible_title_choices(actual,self.scope.approved_hosts)
             check()
@@ -386,8 +460,65 @@ class ControlRunner:
             return ControlResult((),message,
                                  source=urlsplit(actual.url).hostname,choices=choices.titles)
 
+        def direct_app_turn():
+            # One exact simple addressed application intent, independent of
+            # provider planning. A switch never launches a missing app.
+            app=command.direct_app
+            mode=command.direct_app_mode
+            target=self.browser if app=="chrome" else self.notepad if app=="notepad" else None
+            if target is None:
+                if mode!="open":
+                    raise Rejected("CONTROL: No exact previously authorized app window to switch to.")
+                launch(app)
+                return ControlResult(tuple(actions),"Verified fresh "+app+" window opened.")
+            p=permit("switch",app,target_verified=True)
+            try:
+                report("acting","Returning to the exact already authorized "+app+" window.")
+                native_foreground(target)
+                if target._require_foreground()!=target.identity.hwnd:
+                    raise Rejected("CONTROL: Exact requested app did not become foreground.")
+                finish(p,ActionEvidence("switch",app,_identity_key(target.identity),True))
+                return ControlResult(tuple(actions),"Exact authorized "+app+" window is foreground and independently verified.")
+            except Exception:
+                self.scope.fail(p)
+                raise
+
+        def direct_search_turn():
+            # A complete directly spoken public query already has an exact
+            # local intent gate. Execute the reusable search primitive without
+            # a second model-planning roundtrip or sending selected app pixels.
+            query=command.search_query
+            if self.browser is None:
+                launch("chrome")
+            actual=browser_observation()
+            if actual is None:
+                raise Rejected("CONTROL: No exact authorized browser for public search.")
+            p=permit("search","chrome",value=query,target_verified=True)
+            try:
+                report("acting","Performing the exact directly spoken public search.")
+                result=self.browser.search(query,actual,native_cancel,
+                    guard_ok=lambda:guard() and self.scope.permit_current(p))
+                check()
+                if result.frame.identity!=self.browser.identity:
+                    raise Rejected("CONTROL: Native search target changed; no retry.")
+                finish(p,ActionEvidence("search","chrome",_identity_key(self.browser.identity),True,
+                                       url=result.url,query=query))
+                return ControlResult(tuple(actions),"Exact public search completed; native result URL independently verified.")
+            except Exception:
+                self.scope.fail(p)
+                raise
+
         seen = set()
         try:
+            if getattr(command,"direct_app",None) is not None:
+                return direct_app_turn()
+            if command.search_query is not None:
+                return direct_search_turn()
+            if getattr(command,"summary_save",False) or getattr(command,"output_name",None) is not None:
+                # Exact addressed summary save is local. The user-selected
+                # path and retained verified summary never require a second
+                # model interpretation or a model-chosen destination.
+                return save_summary()
             if getattr(command,"back_only",False):
                 return back_turn()
             if command.ordinal_only or command.reference_only:

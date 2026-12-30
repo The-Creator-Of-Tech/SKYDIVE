@@ -3,6 +3,7 @@ import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, PropertyMock, patch
 
@@ -99,7 +100,8 @@ class NativeBoundary(unittest.TestCase):
             self.assertEqual(closed.call_count,3)
 
     def test_scroll_uses_only_exact_increments(self):
-        p=Mock(CurrentVerticalScrollable=True, CurrentVerticalScrollPercent=30.0)
+        p=SimpleNamespace(CurrentVerticallyScrollable=True,CurrentVerticalScrollPercent=30.0,
+                          CurrentHorizontallyScrollable=True,CurrentHorizontalScrollPercent=40.0,Scroll=Mock())
         c=AgentControl(CID,"pane","",(1,1,100,100),("scroll",),scroll_vertical=30.0)
         adapter._perform(NextAction("scroll",CID,"down",1,"scroll_changed"),c,{"scroll":p},lambda:None)
         p.Scroll.assert_called_once_with(2,4)
@@ -109,6 +111,25 @@ class NativeBoundary(unittest.TestCase):
         with self.assertRaises(Rejected):
             adapter._perform(NextAction("scroll",CID,"down",1,"scroll_changed"),c,{"scroll":p},lambda:None)
         self.assertEqual(p.Scroll.call_count,1)
+        horizontal=AgentControl(CID,"pane","",(1,1,100,100),("scroll",),scroll_horizontal=40.0)
+        adapter._perform(NextAction("scroll",CID,"right",1,"scroll_changed"),horizontal,{"scroll":p},lambda:None)
+        p.Scroll.assert_called_with(4,2)
+        p.CurrentHorizontalScrollPercent=41.0
+        with self.assertRaises(Rejected):adapter._perform(NextAction("scroll",CID,"right",1,"scroll_changed"),horizontal,{"scroll":p},lambda:None)
+        self.assertEqual(p.Scroll.call_count,2)
+
+    def test_scroll_exact_com_properties_no_scroll_and_unsupported_fail_closed(self):
+        pattern=SimpleNamespace(CurrentVerticallyScrollable=True,CurrentVerticalScrollPercent=25.,
+                                CurrentHorizontallyScrollable=False)
+        self.assertEqual(adapter._percent(pattern,"Vertical"),25.)
+        self.assertIsNone(adapter._percent(pattern,"Horizontal"))
+        pattern.CurrentHorizontallyScrollable=True;pattern.CurrentHorizontalScrollPercent=75.
+        self.assertEqual(adapter._percent(pattern,"Horizontal"),75.)
+        for invalid in (None,float("nan"),float("inf"),True,-1.,101.,"50"):
+            pattern.CurrentHorizontalScrollPercent=invalid
+            with self.assertRaises(Rejected):adapter._percent(pattern,"Horizontal")
+        with self.assertRaises(Rejected):adapter._percent(SimpleNamespace(CurrentVerticalScrollable=True,CurrentVerticalScrollPercent=50.),"Vertical")
+        with self.assertRaises(Rejected):adapter._percent(pattern,"Diagonal")
 
     def test_stop_prevents_invocation(self):
         p=Mock(CurrentExpandCollapseState=0)
@@ -467,6 +488,92 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
         close()
         self.assertFalse(thread.is_alive(),"Owned fixture worker did not stop")
         self.assertFalse(win.IsWindow(hwnd),"Owned fixture HWND was not destroyed")
+
+
+@unittest.skipUnless(sys.platform=="win32" and os.environ.get("AERO_TEST_OWNED_SCROLL")=="1",
+                     "Opt-in actual test-owned Win32 LISTBOX UIA ScrollPattern and independent scroll readback.")
+class OwnedNativeScrollTests(unittest.TestCase):
+    def test_actual_owned_scroll_both_axes(self):
+        # A fresh standard Win32 listbox with synthetic entries and both
+        # scrollbars. No external app/document, copied private data, or
+        # relaxed product identity/token guard. Once opted in, no skip.
+        import ctypes as C
+        from ctypes import wintypes as W
+        import secrets
+        from skydive_assist import native_popup as popup,win32 as win
+        win.set_dpi_awareness()
+        ready=threading.Event();stop=threading.Event();data={}
+        name="AeroOwnedScrollPrimitive_"+secrets.token_hex(8)
+        @win.WNDPROC
+        def wndproc(hwnd,msg,wp,lp):
+            if msg==0x0010:stop.set();return 0
+            return popup._DefProc(hwnd,msg,wp,lp)
+        def worker():
+            instance=popup._GetModuleHandle(None);window=None;registered=False
+            try:
+                klass=popup._WNDCLASS(0,wndproc,0,0,instance,None,None,None,None,name)
+                if not instance or not popup._RegisterClass(C.byref(klass)):raise RuntimeError("register")
+                registered=True
+                window=popup._CreateWindow(0,name,"Aero owned scroll fixture",0x10CF0000,80,80,420,300,None,None,instance,None)
+                if not window:raise RuntimeError("window")
+                # WS_CHILD|VISIBLE|VSCROLL|HSCROLL|TABSTOP|LBS_NOTIFY.
+                box=popup._CreateWindow(0,"LISTBOX","",0x50310001,24,24,300,180,window,win.HANDLE(44),instance,None)
+                if not box:raise RuntimeError("listbox")
+                for i in range(80):
+                    label=C.create_unicode_buffer(f"Synthetic row {i:03d} "+"abcdefghij"*15)
+                    result=win.send(box,0x0180,0,C.cast(label,C.c_void_p).value)  # LB_ADDSTRING
+                    if result!=i:raise RuntimeError("add fixture row")
+                win.send(box,0x0194,1600,0)  # LB_SETHORIZONTALEXTENT
+                popup._ShowWindow(window,5)
+                win.bind(win.u,"SetForegroundWindow",W.BOOL,win.HWND)(window)
+                popup._UpdateWindow(window)
+                data.update(window=window,box=box);ready.set();msg=popup._MSG()
+                while not stop.is_set():
+                    for _ in range(64):
+                        if not popup._PeekMessage(C.byref(msg),None,0,0,1):break
+                        popup._DispatchMessage(C.byref(msg))
+                    stop.wait(.005)
+            except Exception as exc:data["error"]=type(exc).__name__
+            finally:
+                ready.set()
+                if window:popup._ShowWindow(window,0);popup._DestroyWindow(window)
+                if registered:popup._UnregisterClass(name,instance)
+        thread=threading.Thread(target=worker,daemon=True);thread.start()
+        def close():stop.set();thread.join(1.5)
+        self.addCleanup(close)
+        self.assertTrue(ready.wait(3));self.assertNotIn("error",data,data.get("error"))
+        hwnd,box=data["window"],data["box"]
+        self.assertEqual(win.GetForegroundWindow(),hwnd);self.assertEqual(win.owner(box),os.getpid())
+        getscroll=win.bind(win.u,"GetScrollPos",C.c_int,win.HWND,C.c_int)
+        def work(uia,module,cancelled):
+            elem=uia.ElementFromHandle(box);runtime=adapter.native._runtime(elem);geometry=adapter.native._geometry(hwnd)
+            bounds=adapter.native._bounds(elem,geometry)
+            def guard():
+                if (cancelled() or stop.is_set() or win.GetForegroundWindow()!=hwnd or not win.IsWindow(box)
+                        or win.owner(box)!=os.getpid() or win.GetAncestor(box,2)!=hwnd
+                        or elem.CurrentNativeWindowHandle!=box or elem.CurrentProcessId!=os.getpid()
+                        or adapter.native._runtime(elem)!=runtime or adapter.native._geometry(hwnd)!=geometry
+                        or adapter.native._bounds(elem,geometry)!=bounds or elem.CurrentIsPassword):
+                    raise Rejected("Exact owned scroll fixture scope changed.")
+            guard();self.assertEqual(elem.CurrentControlType,50008)
+            caps,_,_,vertical,horizontal,_,_,patterns=adapter._capabilities(elem,module,"list",True)
+            self.assertIn("scroll",caps);self.assertIsNotNone(vertical);self.assertIsNotNone(horizontal)
+            for direction,axis in (("down","Vertical"),("right","Horizontal")):
+                previous=adapter._percent(patterns["scroll"],axis)
+                independent=(lambda:win.send(box,0x018E)) if axis=="Vertical" else (lambda:getscroll(box,0))
+                before=independent()
+                control=AgentControl(CID,"list","",bounds,caps,scroll_vertical=previous if axis=="Vertical" else None,
+                                     scroll_horizontal=previous if axis=="Horizontal" else None)
+                adapter._perform(NextAction("scroll",CID,direction,1,"scroll_changed"),control,patterns,guard)
+                deadline=time.monotonic()+1
+                while True:
+                    guard()
+                    if independent()>before and adapter._percent(patterns["scroll"],axis)>previous:break
+                    if time.monotonic()>=deadline:raise Rejected("Actual owned scroll did not change both UIA and Win32 position.")
+                    time.sleep(.015)
+            return True
+        self.assertIs(adapter.native._run_uia(work),True)
+        close();self.assertFalse(thread.is_alive());self.assertFalse(win.IsWindow(hwnd))
 
 
 @unittest.skipUnless(sys.platform=="win32" and os.environ.get("AERO_TEST_AGENT_NATIVE")=="1",

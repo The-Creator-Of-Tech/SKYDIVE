@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import ntpath
 import os
 import re
+import stat
 import time
 import tkinter as tk
 from tkinter import filedialog, ttk
@@ -36,6 +37,7 @@ class ControlSessionChoices:
     hands_free_model_path: str | None = None
     allow_live_scoped_frames: bool = False
     allow_followup_reply: bool = False
+    output_folder: str | None = None
 
     @property
     def max_tasks(self):
@@ -43,7 +45,7 @@ class ControlSessionChoices:
 
     @property
     def output_directory(self):
-        return ntpath.dirname(self.output_path) if self.output_path else None
+        return self.output_folder if self.output_folder else (ntpath.dirname(self.output_path) if self.output_path else None)
 
 
 def _domains(raw):
@@ -80,12 +82,28 @@ def _model_dir(path):
         return False
 
 
+def _ordinary_output_folder(value):
+    """Local chooser eligibility only; execution must independently pin parents."""
+    if (type(value) is not str or len(value)<4 or value.endswith(("\\","/"))
+            or not _safe_save_path(ntpath.join(value,"_scope-check.txt"))):
+        return False
+    try:
+        info=os.lstat(value)
+        return (stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+                and bool(info.st_ino)
+                and not getattr(info,"st_file_attributes",0)
+                    & getattr(stat,"FILE_ATTRIBUTE_REPARSE_POINT",0x400))
+    except (OSError,ValueError):
+        return False
+
+
 def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   chrome, notepad, hosts, path_exists=os.path.lexists,
                   selected_structural=False, selected_structural_label=None,
                   allow_local_receipt_speech=False, allow_hands_free=False,
                   hands_free_model_path=None, model_check=_model_dir,
-                  allow_live_scoped_frames=False, allow_followup_reply=False):
+                  allow_live_scoped_frames=False, allow_followup_reply=False,
+                  output_folder=None, folder_check=_ordinary_output_folder):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
@@ -119,21 +137,31 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
     if chrome and "www.google.com" not in domains:
         raise Rejected("Chrome public search requires the exact www.google.com host in the scope.")
     if notepad:
-        if not _safe_save_path(output_path):
-            raise Rejected("Choose one exact new local Windows .txt file for Notepad.")
-        try:
-            if path_exists(output_path):
-                raise Rejected("The selected output already exists. Choose a new .txt file.")
-        except OSError:
-            raise Rejected("Could not verify the selected output's absence.") from None
+        if output_folder is not None:
+            if not (chrome and frames):
+                raise Rejected("A dedicated output folder requires approved public Chrome and Notepad scope.")
+            if output_path is not None:
+                raise Rejected("Select either one exact new .txt path or one dedicated output folder, not both.")
+            if not folder_check(output_folder):
+                raise Rejected("Choose one existing ordinary local dedicated output folder.")
+        else:
+            if not _safe_save_path(output_path):
+                raise Rejected("Choose one exact new local Windows .txt file for Notepad.")
+            try:
+                if path_exists(output_path):
+                    raise Rejected("The selected output already exists. Choose a new .txt file.")
+            except OSError:
+                raise Rejected("Could not verify the selected output's absence.") from None
     else:
         output_path = None
+        output_folder = None
     return ControlSessionChoices(output_path, _bounded_int(ttl, 1, 300),
                                  _bounded_int(commands, 1, 20),
                                  _bounded_int(actions, 1, 64),
                                  frames and (chrome or selected_structural), voice, selected, domains,
                                  selected_structural, allow_local_receipt_speech, allow_hands_free,
-                                 hands_free_model_path, allow_live_scoped_frames, allow_followup_reply)
+                                 hands_free_model_path, allow_live_scoped_frames, allow_followup_reply,
+                                 output_folder)
 
 
 def _eligible_label(label):
@@ -236,12 +264,13 @@ def review_control_session(parent, *, initial_directory=None,
     label("During this bounded session, deliberate spoken requests may run ordinary permitted actions without another transcript review. Hold-to-talk remains the default. Uncertain actions and anything beyond this scope stop or require fresh local approval. Stop, emergency shortcut or human input can revoke work. This is not unrestricted desktop control.")
     chrome = tk.BooleanVar(master=dialog, value=True)
     notepad = tk.BooleanVar(master=dialog, value=True)
+    frames = tk.BooleanVar(master=dialog, value=False)
     chrome_choice = ttk.Checkbutton(body,
         text="Isolated ordinary Chrome — public search and approved HTTPS result navigation",
         variable=chrome)
     chrome_choice.pack(anchor="w")
     notepad_choice = ttk.Checkbutton(body,
-        text="Fresh blank Notepad — draft and save only one new .txt at my exact path",
+        text="Fresh blank Notepad — draft and save only one new .txt in my approved output scope",
         variable=notepad)
     notepad_choice.pack(anchor="w")
     structural = tk.BooleanVar(master=dialog, value=False)
@@ -265,8 +294,17 @@ def review_control_session(parent, *, initial_directory=None,
     host_field = ttk.Entry(body, textvariable=hosts)
     host_field.pack(fill="x", pady=(0, 4))
     label("Opening a result on an unlisted host requires fresh local review.")
-    label("Exact new local .txt output", headline=True)
+    label("One new local .txt output", headline=True)
+    output_mode=tk.StringVar(master=dialog,value="exact")
+    exact_mode_choice=ttk.Radiobutton(body,text="Choose the exact new filename now (default)",
+                    variable=output_mode,value="exact")
+    exact_mode_choice.pack(anchor="w")
+    folder_mode_choice=ttk.Radiobutton(body,text="Choose a dedicated existing output folder; I will say the filename explicitly",
+                    variable=output_mode,value="folder")
+    folder_mode_choice.pack(anchor="w")
+    label("Folder mode requires approved public Chrome frame consent and Notepad and permits one new ordinary .txt only. Explicitly name a simple new file in a deliberate command, e.g. Save summary as learning notes.txt. No path separators, model-chosen filename, overwrite or other file access. The folder identity, name, absence and saved bytes must be checked independently.")
     result_path = tk.StringVar(master=dialog, value="")
+    result_folder = tk.StringVar(master=dialog,value="")
     path_label = ttk.Label(body, textvariable=result_path, wraplength=560)
     path_label.pack(anchor="w", fill="x")
 
@@ -287,7 +325,44 @@ def review_control_session(parent, *, initial_directory=None,
         except (OSError, tk.TclError):
             status.set("The output chooser could not validate a new local path.")
 
-    ttk.Button(body, text="Choose exact new .txt…", command=choose_path).pack(anchor="w", pady=(2, 4))
+    file_choice=ttk.Button(body,text="Choose exact new .txt…",command=choose_path)
+    file_choice.pack(anchor="w",pady=(2,4))
+    ttk.Label(body,textvariable=result_folder,wraplength=max(220,width-86)).pack(anchor="w",fill="x")
+    def choose_folder():
+        try:
+            value=filedialog.askdirectory(parent=dialog,title="Choose existing dedicated output folder for one new .txt",
+                                          initialdir=initial_directory or None,mustexist=True)
+            if value:
+                value=value.replace("/","\\") if os.name=="nt" else value
+                if _ordinary_output_folder(value):
+                    result_folder.set(value)
+                    status.set("Dedicated folder selected; no file or control authority started.")
+                else:
+                    result_folder.set("")
+                    status.set("Choose an ordinary local existing non-root folder, not a link or network path.")
+        except (OSError,tk.TclError):
+            status.set("Could not inspect the selected output folder.")
+    folder_choice=ttk.Button(body,text="Choose existing dedicated folder…",command=choose_folder)
+    folder_choice.pack(anchor="w",pady=(2,4))
+    def output_mode_changed(*_):
+        enabled=notepad.get()
+        folder_eligible=enabled and chrome.get() and frames.get()
+        if not folder_eligible and output_mode.get()=="folder":
+            output_mode.set("exact")
+        folder_mode=output_mode.get()=="folder"
+        exact_mode_choice.state(["!disabled"] if enabled else ["disabled"])
+        folder_mode_choice.state(["!disabled"] if folder_eligible else ["disabled"])
+        file_choice.state(["!disabled"] if enabled and not folder_mode else ["disabled"])
+        folder_choice.state(["!disabled"] if folder_eligible and folder_mode else ["disabled"])
+        if folder_mode or not enabled:
+            result_path.set("")
+        if not folder_mode or not enabled:
+            result_folder.set("")
+    output_mode.trace_add("write",output_mode_changed)
+    notepad.trace_add("write",output_mode_changed)
+    chrome.trace_add("write",output_mode_changed)
+    frames.trace_add("write",output_mode_changed)
+    output_mode_changed()
     label("Limits", headline=True)
     label("The current provider session can last at most 300 seconds. Expiry ends this grant; fresh local consent is required.")
     values = []
@@ -304,7 +379,6 @@ def review_control_session(parent, *, initial_directory=None,
 
     label("Separate provider sharing choices", headline=True)
     voice = tk.BooleanVar(master=dialog, value=False)
-    frames = tk.BooleanVar(master=dialog, value=False)
     ttk.Checkbutton(body, variable=voice,
         text="Allow my deliberate held-command microphone audio to Gemini").pack(anchor="w")
     label("Each deliberate held audio turn is sent to the Gemini Live conversation and separately to a one-shot Gemini speech-to-text request over the exact sealed audio. Idle/ambient audio is not sent in held-command mode. Actual execution status is shown locally; voice replies are not proof of completed work.")
@@ -419,6 +493,7 @@ def review_control_session(parent, *, initial_directory=None,
             return
         try:
             value = build_choices(output_path=result_path.get() or None,
+                                  output_folder=result_folder.get() or None,
                                   ttl=values[0].get(), commands=values[1].get(),
                                   actions=values[2].get(), voice=voice.get(),
                                   frames=frames.get(), chrome=chrome.get(),

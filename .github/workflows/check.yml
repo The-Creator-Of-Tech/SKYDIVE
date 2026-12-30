@@ -37,6 +37,10 @@ jobs:
           python-version: '3.12'
       - shell: pwsh
         run: ./install.ps1 -Voice
+      - name: Actual owned Win32 listbox UI Automation scroll with independent position readback
+        env:
+          AERO_TEST_OWNED_SCROLL: "1"
+        run: ./.venv/Scripts/python.exe -m unittest discover -s tests -p test_agent_native.py -v
       - name: Actual local Windows SAPI fixed receipt memory synthesis (not audible proof)
         env:
           AERO_TEST_LOCAL_RECEIPT_SAPI: "1"

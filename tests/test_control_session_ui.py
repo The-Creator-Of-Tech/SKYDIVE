@@ -1,12 +1,15 @@
 """Portable validation and actual Windows Tk consent dialog tests."""
 from pathlib import PureWindowsPath
 import sys
+import stat
+from types import SimpleNamespace
+from unittest.mock import patch
 import time
 import tkinter as tk
 from tkinter import ttk
 import unittest
 
-from skydive_assist.control_session_ui import build_choices, review_control_session, ControlSessionChoices, _default_wake_model_candidate
+from skydive_assist.control_session_ui import build_choices, review_control_session, ControlSessionChoices, _default_wake_model_candidate, _ordinary_output_folder
 from skydive_assist.session import Rejected
 
 
@@ -130,6 +133,42 @@ class LocalChoicesTests(unittest.TestCase):
                 self.choices(**dict(opts,**change),allow_followup_reply=True)
         with self.assertRaises(Rejected):
             self.choices(**opts,allow_followup_reply="yes")
+
+    def test_output_folder_is_explicit_mutually_exclusive_and_never_implies_filename(self):
+        folder=r"C:\Users\Test\Output"
+        with self.assertRaises(Rejected):
+            self.choices(output_folder=folder,folder_check=lambda _:True)
+        with self.assertRaises(Rejected):
+            self.choices(output_path=None,output_folder=folder,folder_check=lambda _:False)
+        value=self.choices(output_path=None,output_folder=folder,
+                           folder_check=lambda path:path==folder,
+                           path_exists=lambda _:self.fail("No future filename is known"))
+        self.assertIsNone(value.output_path)
+        self.assertEqual(value.output_folder,folder)
+        self.assertEqual(value.output_directory,folder)
+        no_editor=self.choices(notepad=False,output_folder=folder,
+                               folder_check=lambda _:self.fail("Unselected folder touched"))
+        self.assertIsNone(no_editor.output_folder)
+        self.assertIsNone(no_editor.output_path)
+        self.assertIsNone(self.choices().output_folder)
+        with self.assertRaises(Rejected):
+            self.choices(chrome=False,frames=False,output_path=None,output_folder=folder,
+                         folder_check=lambda _:True)
+        exact_only=self.choices(chrome=False,frames=False)
+        self.assertIsNotNone(exact_only.output_path)
+        self.assertIsNone(exact_only.output_folder)
+
+    def test_folder_ux_rejects_root_network_alias_and_nonordinary_directory(self):
+        with patch("skydive_assist.control_session_ui.os.lstat") as lookup:
+            lookup.return_value=SimpleNamespace(st_mode=stat.S_IFDIR,st_ino=7,st_file_attributes=0)
+            for bad in ("C:\\",r"\\host\output",r"C:\dir\..\output",r"C:\NUL",
+                        r"C:\dir\leaf:stream","",None):
+                with self.subTest(bad=bad):
+                    self.assertFalse(_ordinary_output_folder(bad))
+            lookup.assert_not_called()
+            self.assertTrue(_ordinary_output_folder(r"C:\Users\Test\Output"))
+            lookup.return_value.st_file_attributes=0x400
+            self.assertFalse(_ordinary_output_folder(r"C:\Users\Test\Output"))
 
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",

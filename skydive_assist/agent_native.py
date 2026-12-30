@@ -112,9 +112,20 @@ def _pattern(element, module, property_id, pattern_id, interface):
 
 
 def _percent(pattern, axis):
-    if not sem._uia_bool(getattr(pattern, f"Current{axis}Scrollable")):
-        return None
-    value = getattr(pattern, f"Current{axis}ScrollPercent")
+    # The COM IUIAutomationScrollPattern properties use adverbs for the
+    # scrollability flag, unlike VerticalScrollPercent/HorizontalScrollPercent.
+    # https://learn.microsoft.com/windows/win32/api/uiautomationclient/nn-uiautomationclient-iuiautomationscrollpattern
+    members={"Vertical":("CurrentVerticallyScrollable","CurrentVerticalScrollPercent"),
+             "Horizontal":("CurrentHorizontallyScrollable","CurrentHorizontalScrollPercent")}
+    if type(axis) is not str or axis not in members:
+        raise Rejected("Native scroll axis was unsupported.")
+    flag,percent=members[axis]
+    try:
+        if not sem._uia_bool(getattr(pattern,flag)):
+            return None
+        value=getattr(pattern,percent)
+    except Exception:
+        raise Rejected("Native scroll readback was unavailable.") from None
     if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 100:
         raise Rejected("Native scroll readback was ambiguous.")
     return float(value)
