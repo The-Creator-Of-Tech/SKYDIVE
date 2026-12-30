@@ -188,7 +188,7 @@ class ManualActivityTests(unittest.TestCase):
         cancelled=threading.Event()
         own_mouse,own_key,foreign=threading.Event(),threading.Event(),threading.Event()
         counters={kind+"_"+field:0 for kind in ("mouse","keyboard")
-                  for field in ("seen","injected","marker","lower","own")}
+                  for field in ("seen","injected","marker","low32","signextended","zero","other","lower","own")}
         counts_lock=threading.Lock()
         class ProbeGuard(ManualActivityGuard):
             def _physical(self,flags,injected_flag,extra=0):
@@ -196,10 +196,20 @@ class ManualActivityTests(unittest.TestCase):
                 # payload, pointer coordinates, keys, timestamps or raw tags.
                 kind="keyboard" if injected_flag==0x10 else "mouse"
                 owned=own_injected_event(flags,injected_flag,extra)
+                low=OUR_TAG & 0xFFFFFFFF
+                sign=(low|0xFFFFFFFF00000000 if C.sizeof(C.c_size_t)==8 and low&0x80000000 else low)
+                matched=extra==OUR_TAG
+                zero=extra==0
+                lowmatch=not matched and not zero and OUR_TAG!=low and extra==low
+                signmatch=not matched and not zero and not lowmatch and sign!=low and extra==sign
                 with counts_lock:
                     counters[kind+"_seen"]+=1
                     counters[kind+"_injected"]+=int(bool(flags&injected_flag))
-                    counters[kind+"_marker"]+=int(extra==OUR_TAG)
+                    counters[kind+"_marker"]+=int(matched)
+                    counters[kind+"_low32"]+=int(lowmatch)
+                    counters[kind+"_signextended"]+=int(signmatch)
+                    counters[kind+"_zero"]+=int(zero)
+                    counters[kind+"_other"]+=int(not (matched or zero or lowmatch or signmatch))
                     counters[kind+"_lower"]+=int(bool(flags&0x02))
                     counters[kind+"_own"]+=int(owned)
                 if owned:
@@ -216,7 +226,14 @@ class ManualActivityTests(unittest.TestCase):
             except Exception:
                 at_target="unavailable"
             return (summary+" cancelled="+str(cancelled.is_set())+
-                    " hook_available="+str(guard.available)+" cursor_at_target="+at_target)
+                    " hook_available="+str(guard.available)+" cursor_at_target="+at_target+
+                    " pointer_bits="+str(C.sizeof(C.c_size_t)*8)+
+                    " input_size="+str(C.sizeof(native._Input))+
+                    " mouse_size="+str(C.sizeof(native._Mouse))+
+                    " mouse_extra_offset="+str(native._Mouse.extra.offset)+
+                    " keyboard_size="+str(C.sizeof(native._Keyboard))+
+                    " keyboard_extra_offset="+str(native._Keyboard.extra.offset)+
+                    " marker_has_high32="+str(OUR_TAG>0xFFFFFFFF))
         try:
             # Do not assume initial cursor position on the hosted desktop:
             # choose two owned, distinct interior points before registration,

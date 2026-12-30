@@ -1,0 +1,49 @@
+name: Test-only native SDK input attribution probe
+on:
+  push:
+    branches:
+      - diagnostic/native-attribution-sdk
+permissions:
+  contents: read
+jobs:
+  native-marker-causal-probe:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile exact native Windows SDK x64 probe
+        id: compile
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Hosted native x64 compiler absent' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $command = 'call "{0}" && cl.exe /nologo /std:c++17 /EHsc /W4 /D_WIN32_WINNT=0x0A00 tests\native_attribution_probe.cpp /Fe:native-attribution-probe.exe user32.lib' -f $vcvars
+          cmd.exe /d /c $command
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: One real SDK wide marker on owned window
+        shell: pwsh
+        run: |
+          & .\native-attribution-probe.exe wide
+          exit $LASTEXITCODE
+      - name: One real SDK narrow marker on new owned window
+        if: always() && steps.compile.outcome == 'success'
+        shell: pwsh
+        run: |
+          & .\native-attribution-probe.exe narrow
+          exit $LASTEXITCODE
+      - uses: actions/setup-python@v5
+        if: always()
+        with:
+          python-version: '3.12'
+      - name: Existing Python prerequisites
+        if: always()
+        shell: pwsh
+        run: python -m pip install -r requirements.txt
+      - name: Existing strict Python owned marker acceptance with causal counters
+        if: always()
+        shell: pwsh
+        run: python -m unittest tests.test_manual_activity.ManualActivityTests.test_actual_owned_mouse_keyboard_and_unknown_injection -v
