@@ -547,8 +547,214 @@ class ControlRunner:
                 self.scope.fail(p)
                 raise
 
+        def compound_turn():
+            """Actual bounded observe/plan/validate/dispatch/verify public research.
+
+            Scope independently owns topic, source count, exact search and
+            result provenance, one output leaf, current turn and budgets.
+            """
+            from .control_session import OrganicRankEvidence, OrganicResult, BackEvidence
+            from .control_screen import prepare_control_screen
+            def fresh_after(previous):
+                # Actual later clock tick, never synthesized capture time.
+                for _ in range(21):
+                    check()
+                    if time.monotonic()>previous.frame.captured_at:break
+                    if native_cancel.wait(.005):raise Rejected("CONTROL: Research observation cancelled.")
+                else:raise Rejected("CONTROL: Could not establish a genuinely later research observation.")
+                current=browser_observation(activate=False)
+                if (current is None or current.revision==previous.revision
+                        or current.frame.captured_at<=previous.frame.captured_at
+                        or not _observation_same(previous,current)
+                        or current.ranked_results!=previous.ranked_results):
+                    raise Rejected("CONTROL: Exact public research source changed; no action or summary accepted.")
+                return current
+            def stage_observation():
+                # Native result/return proof must be actual new observation
+                # after the current independently verified stage receipt.
+                watermark=self.scope.compound_observation_not_before(command)
+                if type(watermark) not in (int,float):
+                    raise Rejected("CONTROL: Exact research stage observation watermark unavailable.")
+                for _ in range(21):
+                    check()
+                    if time.monotonic()>watermark:break
+                    if native_cancel.wait(.005):raise Rejected("CONTROL: Research stage observation cancelled.")
+                else:raise Rejected("CONTROL: Could not establish a genuine later research stage observation.")
+                actual=browser_observation(activate=False)
+                if actual is None or actual.frame.captured_at<=watermark:
+                    raise Rejected("CONTROL: Native research observation predates the current verified stage.")
+                return actual
+            def browser_guard():
+                try:return (guard() and self.browser is not None and
+                    self.browser._window()==self.browser.identity.hwnd and
+                    self.browser._require_foreground()==self.browser.identity.hwnd)
+                except (Rejected,AttributeError):return False
+            # Each accepted proposal consumes a native/local budget or
+            # terminates. No unbounded model recursion, retry or action queue.
+            step_limit=min(15,self.scope.remaining_actions+1)
+            for _ in range(step_limit):
+                check()
+                kinds=self.scope.compound_allowed_kinds(command)
+                if type(kinds) is not tuple or not kinds:
+                    raise Rejected("CONTROL: No next exact authorized research operation.")
+                local=self.scope.compound_context(command)
+                if type(local) is not dict:
+                    raise Rejected("CONTROL: Exact research ledger unavailable.")
+                visited=local.get("visited_urls",())
+                context={"compound_research":True,"research_topic":command.compound_topic,
+                         "required_sources":command.compound_source_count,
+                         "retained_sources":local.get("retained_sources",0),
+                         "remaining_actions":self.scope.remaining_actions,
+                         "approved_public_hosts":list(self.scope.approved_hosts),
+                         "verified_steps_this_turn":list(actions)}
+                actual=None;screen=None;screen_parts=();members={}
+                # Current public frame only when evidence is required to
+                # choose or summarize a source; never unrelated old frames.
+                if "open_link" in kinds or "summarize" in kinds:
+                    actual=stage_observation()
+                    if actual is None or not browser_guard():
+                        raise Rejected("CONTROL: No current exact approved research page.")
+                    def screen_guard():
+                        return browser_guard() and self.browser.identity==actual.frame.identity
+                    screen=prepare_control_screen(actual,identity=self.browser.identity,approved_hosts=self.scope.approved_hosts,
+                        allow_provider_frames=self.scope.allow_provider_frames,guard_ok=screen_guard)
+                    context["current_public_page"]=screen.context
+                    screen_parts=({"inlineData":{"mimeType":"image/png","data":screen.image_b64}},)
+                    if "open_link" in kinds:
+                        for card in actual.ranked_results:
+                            if urlsplit(card.url).hostname not in self.scope.approved_hosts or card.url in visited:continue
+                            member=self.browser.rank_evidence(actual,card.ordinal)
+                            if member==card and card.link_id not in members:members[card.link_id]=card
+                        if not members:
+                            raise Rejected("CONTROL: No independently verified distinct approved organic result is currently available. No guessed source or partial file.")
+                        context["eligible_results"]=[{"id":x.link_id,"title":x.title,"host":urlsplit(x.url).hostname}
+                                                     for x in members.values()]
+                    if "summarize" in kinds and not actual.visible_text:
+                        raise Rejected("CONTROL: Opened research source has no verified visible text to summarize.")
+                def plan_guard():
+                    # Re-evaluate exact positive public-topic grammar and
+                    # current local stage/ledger immediately before egress
+                    # and after the provider's proposal, not a cached permit.
+                    return (guard() and self.scope.compound_context(command)==local
+                            and self.scope.compound_allowed_kinds(command)==kinds)
+                def presend():
+                    return plan_guard() and (screen is None or screen.check_delivery(screen_guard))
+                report("thinking","Planning the next bounded research operation against the verified current state.")
+                if not plan_guard():raise Rejected("CONTROL: Research topic or stage is no longer current; no provider transfer.")
+                proposal=self.planner(command.transcript,context,allowed_kinds=kinds,screen_parts=screen_parts,
+                    guard_ok=plan_guard,remote_consent=True,pre_send=presend)
+                if not plan_guard():raise Rejected("CONTROL: Stale research proposal discarded before native authorization.")
+                if type(proposal) is not ControlProposal or proposal.kind not in kinds:
+                    raise Rejected("CONTROL: Research proposal outside the current independently offered operations.")
+                kind,value=proposal.kind,proposal.argument
+                if kind in ("reply","done","stop"):
+                    return ControlResult(tuple(actions),"Research stopped without a verified new file. "+
+                        ("Model clarification: "+value if kind=="reply" else "No broader completion claimed."))
+                if kind=="launch":
+                    if value!="chrome":raise Rejected("CONTROL: Research cannot launch another app.")
+                    launch("chrome")
+                    continue
+                if kind=="search":
+                    if value!=command.compound_topic:raise Rejected("CONTROL: Research query must equal the exact spoken public topic.")
+                    actual=stage_observation()
+                    if actual is None:raise Rejected("CONTROL: No exact isolated Chrome research target.")
+                    p=permit("search","chrome",value=value,target_verified=True)
+                    try:
+                        report("acting","Searching the exact user-spoken public research topic.")
+                        result=self.browser.search(value,actual,native_cancel,guard_ok=lambda:browser_guard() and self.scope.permit_current(p))
+                        check()
+                        if result.frame.identity!=self.browser.identity:raise Rejected("CONTROL: Research search target changed.")
+                        finish(p,ActionEvidence("search","chrome",_identity_key(self.browser.identity),True,url=result.url,query=value))
+                    except Exception:self.scope.fail(p);raise
+                    continue
+                if kind=="open_link":
+                    if value not in members or actual is None:
+                        raise Rejected("CONTROL: Proposed result is not a current independently verified eligible organic group.")
+                    earlier=members[value];current=fresh_after(actual)
+                    member=self.browser.rank_evidence(current,earlier.ordinal)
+                    if member!=earlier or member.link_id!=value:
+                        raise Rejected("CONTROL: Exact proposed research result changed after planning.")
+                    groups=tuple(OrganicResult(card.ordinal,card.group_id,card.link_id,card.title,card.url)
+                                 for card in current.ranked_results)
+                    evidence=OrganicRankEvidence(_identity_key(self.browser.identity),current.revision,
+                        current.url,current.frame.captured_at,groups)
+                    p=permit("open_link","chrome",url=member.url,title=member.title,ordinal=member.ordinal,
+                        evidence=evidence,target_verified=True)
+                    try:
+                        report("acting","Opening the exact current approved organic research result chosen by the planner.")
+                        result=self.browser.open_ranked_link(member.ordinal,member.group_id,member.link_id,current,native_cancel,
+                            guard_ok=lambda:browser_guard() and self.scope.permit_current(p))
+                        check()
+                        if result.url!=member.url or result.frame.identity!=self.browser.identity:
+                            raise Rejected("CONTROL: Exact research source destination did not verify.")
+                        finish(p,ActionEvidence("open_link","chrome",_identity_key(self.browser.identity),True,
+                            url=result.url,source_url=current.url))
+                    except Exception:self.scope.fail(p);raise
+                    continue
+                if kind=="summarize":
+                    if actual is None:raise Rejected("CONTROL: No verified visible research source.")
+                    current=fresh_after(actual)
+                    digest=_text_digest(value)
+                    if not digest:raise Rejected("CONTROL: Invalid bounded model-generated source summary.")
+                    p=permit("summarize","chrome",target_verified=True)
+                    try:
+                        finish(p,ActionEvidence("summarize","chrome",_identity_key(self.browser.identity),True,
+                            text=value,sha256=digest,source_url=current.url))
+                    except Exception:self.scope.fail(p);raise
+                    continue
+                if kind=="back":
+                    if value!="":raise Rejected("CONTROL: Research return cannot include a model-chosen URL.")
+                    destination=self.scope.back_destination(command)
+                    actual=stage_observation()
+                    if actual is None or not destination:
+                        raise Rejected("CONTROL: Exact original research search page unavailable.")
+                    evidence=BackEvidence(_identity_key(self.browser.identity),actual.revision,actual.url,actual.frame.captured_at)
+                    p=permit("back","chrome",url=destination,evidence=evidence,target_verified=True)
+                    try:
+                        report("acting","Returning to the exact verified research search page.")
+                        result=self.browser.return_to_previous(destination,actual,native_cancel,
+                            guard_ok=lambda:browser_guard() and self.scope.permit_current(p))
+                        check()
+                        if result.url!=destination or result.frame.identity!=self.browser.identity:
+                            raise Rejected("CONTROL: Exact research search-page return not verified.")
+                        finish(p,ActionEvidence("back","chrome",_identity_key(self.browser.identity),True,
+                            url=result.url,source_url=actual.url))
+                    except Exception:self.scope.fail(p);raise
+                    continue
+                if kind=="direct_save":
+                    if value!="":raise Rejected("CONTROL: Model cannot choose research filename or document body.")
+                    text=self.scope.compound_output_text(command)
+                    destination=self.scope.save_command_path(command);leaf=command.output_name
+                    if self.direct_output is None or not text or not destination or not leaf:
+                        raise Rejected("CONTROL: Required independently retained research sources or exact file grant incomplete.")
+                    self.direct_output.check()
+                    before=stage_observation()
+                    if before is None or not browser_guard():raise Rejected("CONTROL: Current verified research source unavailable before save.")
+                    p=permit("direct_save","workspace",value=text,url=destination,target_verified=True,
+                        workspace_identity=self.direct_output.identity_key)
+                    native_started=False
+                    try:
+                        report("acting","Creating one exact new source-labelled research file; no editor or additional provider call.")
+                        native_started=True
+                        evidence=self.direct_output.create(leaf,text,native_cancel,
+                            guard_ok=lambda:browser_guard() and self.scope.permit_current(p))
+                        check()
+                        fresh_after(before)
+                        finish(p,DirectSaveEvidence(self.direct_output.identity_key,evidence))
+                        return ControlResult(tuple(actions),"Verified new research file saved: "+leaf+
+                            ". "+str(command.compound_source_count)+" distinct approved public source snapshots, exact UTF-8 bytes verified. Model summaries are not independently verified facts.",saved=True)
+                    except Exception:
+                        self.scope.fail(p)
+                        if native_started:
+                            raise Rejected("CONTROL: Research file may have been created but a current exact receipt did not verify. Inspect the selected folder; no retry or cleanup.") from None
+                        raise
+                raise Rejected("CONTROL: Unsupported research proposal.")
+            raise Rejected("CONTROL: Bounded research proposal budget exhausted. No verified new file.")
+
         seen = set()
         try:
+            if getattr(command,"compound_research",False):
+                return compound_turn()
             if getattr(command,"direct_app",None) is not None:
                 return direct_app_turn()
             if command.search_query is not None:

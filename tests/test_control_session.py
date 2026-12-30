@@ -211,6 +211,128 @@ class ControlSessionTests(unittest.TestCase):
         self.assertEqual(authority.remaining_seconds,0)
         with self.assertRaises(Rejected):browser.begin_command("Open Chrome",1,1,voice_current=lambda:True)
 
+    def _compound_ready(self,consent=True,actions=12):
+        self.session=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com","www.youtube.com"),
+            allow_provider_frames=True,direct_file_save=True,output_folder=r"C:\Users\Owner\Desktop",workspace_identity="research-root",
+            allow_compound_research=consent,max_actions=actions,clock=self.clock)
+        self.rev=0
+
+    def test_compound_scope_independent_positive_rank_stage_and_no_partial_or_prior_summary_file(self):
+        self._compound_ready()
+        c=self.command("Find public information about lunar geology using two sources and save a summary directly as research.txt")
+        self.assertTrue(c.compound_research);self.assertEqual((c.compound_topic,c.compound_source_count),("lunar geology",2))
+        self.assertIsNone(self.session.save_command_path(c));self.assertIsNone(self.session.compound_output_text(c))
+        self.launch(c)
+        search=self.search(c,"lunar geology")
+        groups=(OrganicResult(1,"g1","l1","First safe title","https://example.com/page"),
+                OrganicResult(2,"g2","l2","Second safe title","https://www.youtube.com/watch?v=ABCDEFGHIJK"),
+                OrganicResult(3,"g3","l3","Third safe title","https://www.youtube.com/watch?v=LMNOPQRSTUV"))
+        self.assertEqual(self.session.compound_observation_not_before(c),self.clock.now)
+        same_tick=OrganicRankEvidence("native-chrome","equal-rev",search,self.clock.now,groups)
+        with self.assertRaises(Rejected):self.session.authorize(c,"open_link","chrome",url=groups[1].url,title=groups[1].title,ordinal=2,evidence=same_tick,target_verified=True)
+        self.clock.now+=.01
+        proof=OrganicRankEvidence("native-chrome","rev-1",search,self.clock.now,groups)
+        # Positive native prefix counts unapproved first group, but cannot open it.
+        with self.assertRaises(Rejected):self.session.authorize(c,"open_link","chrome",url=groups[0].url,title=groups[0].title,ordinal=1,evidence=proof,target_verified=True)
+        with self.assertRaises(Rejected):self.session.authorize(c,"open_link","chrome",url=groups[1].url,title=groups[1].title,ordinal=2,
+            evidence=VisibleLink("native-chrome","rev-1",search,self.clock.now,groups[1].title,groups[1].url,2,True),target_verified=True)
+        self.action(c,"open_link","chrome",ActionEvidence("open_link","chrome","native-chrome",True,url=groups[1].url,source_url=search),
+            url=groups[1].url,title=groups[1].title,ordinal=2,evidence=proof,target_verified=True)
+        text="First source summary"
+        self.action(c,"summarize","chrome",ActionEvidence("summarize","chrome","native-chrome",True,text=text,sha256=digest(text),source_url=groups[1].url),target_verified=True)
+        self.assertEqual(self.session.compound_context(c)["retained_sources"],1)
+        self.assertIsNone(self.session.compound_output_text(c));self.assertIsNone(self.session.save_command_path(c))
+        self.assertEqual(self.session.back_destination(c),search)
+        self.clock.now+=.01
+        self.action(c,"back","chrome",ActionEvidence("back","chrome","native-chrome",True,url=search,source_url=groups[1].url),
+            url=search,evidence=BackEvidence("native-chrome","rev-2",groups[1].url,self.clock.now),target_verified=True)
+        with self.assertRaises(Rejected):self.session.authorize(c,"open_link","chrome",url=groups[1].url,title=groups[1].title,ordinal=2,evidence=proof,target_verified=True)
+        with self.assertRaises(Rejected):self.session.authorize(c,"open_link","chrome",url=groups[2].url,title=groups[2].title,ordinal=3,evidence=proof,target_verified=True)
+        self.clock.now+=.01
+        with self.assertRaises(Rejected):self.session.authorize(c,"open_link","chrome",url=groups[2].url,title=groups[2].title,ordinal=3,
+            evidence=replace(proof,captured_at=self.clock.now),target_verified=True)
+        proof=OrganicRankEvidence("native-chrome","rev-3",search,self.clock.now,groups)
+        self.action(c,"open_link","chrome",ActionEvidence("open_link","chrome","native-chrome",True,url=groups[2].url,source_url=search),
+            url=groups[2].url,title=groups[2].title,ordinal=3,evidence=proof,target_verified=True)
+        text="Second source summary"
+        self.action(c,"summarize","chrome",ActionEvidence("summarize","chrome","native-chrome",True,text=text,sha256=digest(text),source_url=groups[2].url),target_verified=True)
+        body=self.session.compound_output_text(c);path=self.session.save_command_path(c)
+        self.assertIn(groups[1].url,body);self.assertIn(groups[2].url,body)
+        p=self.session.authorize(c,"direct_save","workspace",value=body,url=path,target_verified=True,workspace_identity="research-root")
+        self.session._compound["records"].pop()
+        with self.assertRaises(Rejected):self.session.claim(p)
+        self.assertIsNone(self.session.compound_output_text(c))
+
+    def test_compound_scope_exact_topic_privacy_count_and_full_budget(self):
+        for phrase in ("Research local files and save summary directly as report.txt","Research my downloads and save summary directly as report.txt",
+                       "Research my laptop and save summary directly as report.txt","Research on this device and save summary directly as report.txt",
+                       "Find public information about files in Downloads and save summary directly as report.txt",
+                       "Look up contents of local disk and save summary directly as report.txt",
+                       "Research my private medical records and save summary directly as report.txt",
+                       "Research my email inbox and save summary directly as report.txt",
+                       "Research my browser history and save summary directly as report.txt",
+                       "Research my saved passwords and save summary directly as report.txt",
+                       "Research my company confidential files and save summary directly as report.txt",
+                       "Research our health records and save summary directly as report.txt",
+                       "Research my Google Drive and save summary directly as report.txt",
+                       "Research my private records and save summary directly as report.txt",
+                       "Research my messages and save summary directly as report.txt",
+                       "Research network tutorials and execute command and save summary directly as report.txt",
+                       "Research network tutorials and compare them and save summary directly as report.txt",
+                       "Research networking then close Chrome and save summary directly as report.txt",
+                       "Research networking then summarize private files and save summary directly as report.txt",
+                       "Research networking then upload report and save summary directly as report.txt",
+                       "Research networking and log in to Gmail and save summary directly as report.txt",
+                       "Research networking and copy my clipboard and save summary directly as report.txt",
+                       "Research my UPI PIN 1234 and save summary directly as report.txt","Research Python using four sources and save summary directly as report.txt",
+                       "Research networking then open Chrome and save summary directly as report.txt","Research public gardening and save summary directly as ../report.txt"):
+            with self.subTest(phrase=phrase):
+                self._compound_ready()
+                with self.assertRaises(Rejected):self.command(phrase)
+        self._compound_ready(consent=False)
+        with self.assertRaises(Rejected):self.command("Research lunar geology and save summary directly as report.txt")
+        self._compound_ready(actions=7)
+        with self.assertRaises(Rejected):self.command("Research lunar geology and save summary directly as report.txt")
+        self._compound_ready(actions=11)
+        c=self.command("Look up urban gardening using three sources and save summary directly as report.txt")
+        self.assertEqual(c.compound_source_count,3)
+        self._compound_ready()
+        c=self.command("Research how to send email and save summary directly as report.txt")
+        self.assertEqual(c.compound_topic,"how to send email")
+        self._compound_ready()
+        c=self.command("Research Python and open source networking libraries and save summary directly as report.txt")
+        self.assertEqual(c.compound_topic,"Python and open source networking libraries")
+        self._compound_ready()
+        c=self.command("Research network protocols and security and save summary directly as report.txt")
+        self.assertEqual(c.compound_topic,"network protocols and security")
+        self._compound_ready()
+        c=self.command("Research MySQL and open-source libraries and save summary directly as report.txt")
+        self.assertEqual(c.compound_topic,"MySQL and open-source libraries")
+        self._compound_ready()
+        c=self.command("Find public information about how to save energy")
+        self.assertEqual(c.search_query,"public information about how to save energy")
+
+    def test_compound_unified_route_one_sealed_turn_with_complete_preflight(self):
+        for actions,accepted in ((8,False),(9,True)):
+            with self.subTest(actions=actions):
+                authority=UnifiedSessionAuthority(authorized=True,max_commands=1,max_actions=actions,clock=self.clock)
+                browser=ControlSession(authorized=True,approved_apps=("chrome",),allow_provider_frames=True,direct_file_save=True,
+                    output_folder=r"C:\Users\Owner\Desktop",workspace_identity="research-root",allow_compound_research=True,authority=authority,lane="browser")
+                selected=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,selected_structural=True,authority=authority,lane="selected")
+                authority.arm();self.session=authority;self.rev=0
+                transcript="Find public information about lunar geology and save summary directly as notes.txt"
+                if not accepted:
+                    with self.assertRaises(Rejected):self.command(transcript)
+                    self.assertEqual(authority.remaining_actions,actions);self.assertEqual(authority.active_lane,"selected")
+                else:
+                    route=self.command(transcript)
+                    self.assertIsInstance(route,UnifiedRoutedCommand)
+                    c=authority.finish_routed_switch(route,source_verified=True,target_verified=True)
+                    self.assertTrue(c.compound_research)
+                    self.assertEqual((c.transcript,c.voice_revision,c.command_revision),(transcript,1,1))
+                    self.assertIs(c.cancel,route.cancel)
+                    self.assertEqual((authority.remaining_actions,authority.remaining_commands),(8,0))
+
     def _unified_live(self,browser_live=True,selected_live=False):
         authority=UnifiedSessionAuthority(authorized=True,ttl_seconds=120,allow_live_frames=True,clock=self.clock)
         browser=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com",),allow_provider_frames=True,

@@ -49,6 +49,7 @@ class ControlSessionChoices:
     unified_live_browser_frames: bool = False
     unified_live_selected_frames: bool = False
     allow_retained_comparison: bool = False
+    allow_compound_research: bool = False
 
     @property
     def max_tasks(self):
@@ -121,14 +122,14 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   unified_selected_frames=False, unified_browser_frames=False,
                   selected_structural_export_aliases=(),
                   unified_live_browser_frames=False, unified_live_selected_frames=False,
-                  allow_retained_comparison=False):
+                  allow_retained_comparison=False, allow_compound_research=False):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
     public network eligibility, provider authorization or native scope.
     """
     if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply, direct_file_save, selected_structural_pair, selected_structural_set, selected_structural_direct_save, unified_control,
-                unified_selected_frames, unified_browser_frames, unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison)):
+                unified_selected_frames, unified_browser_frames, unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison, allow_compound_research)):
         raise Rejected("Invalid authorization choices.")
     if unified_control:
         if not (chrome and selected_structural and frames and unified_selected_frames and unified_browser_frames
@@ -147,6 +148,10 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
         if unified_live_selected_frames and (selected_structural_pair or selected_structural_set
                 or selected_structural_direct_save):
             raise Rejected("Unified selected live frames require one reviewed ordinary nonexport window only.")
+    if allow_compound_research and (not direct_file_save or not chrome or not frames
+            or notepad or selected_structural_direct_save or output_folder is None
+            or output_path is not None):
+        raise Rejected("Compound research requires explicit approved public Chrome direct-file output scope.")
     if selected_structural_direct_save:
         if (not selected_structural or not frames or (chrome and not unified_control) or notepad
                 or direct_file_save or allow_live_scoped_frames or allow_followup_reply):
@@ -241,7 +246,8 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  output_folder, direct_file_save, selected_structural_pair,
                                  selected_structural_set, selected_structural_direct_save, unified_control,
                                  unified_selected_frames, unified_browser_frames, selected_structural_export_aliases,
-                                 unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison)
+                                 unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison,
+                                 allow_compound_research)
 
 
 def _eligible_label(label):
@@ -433,7 +439,13 @@ def review_control_session(parent, *, initial_directory=None,
     direct_choice=ttk.Checkbutton(body,variable=direct_file,
         text="Optional direct summary file (without opening Notepad)")
     direct_choice.pack(anchor="w")
+    compound_research=tk.BooleanVar(master=dialog,value=False)
     label("Off by default. Direct mode requires approved public Chrome frame consent and an explicitly chosen dedicated local folder, with Notepad excluded. Say Save summary directly as learning notes.txt. Creates one new named text file directly from the verified retained summary; no editor fallback, model-chosen filename, overwrite or other file access.")
+    compound_choice=ttk.Checkbutton(body,variable=compound_research,
+        text="Allow bounded compound public research and one direct summary file")
+    compound_choice.pack(anchor="w")
+    compound_choice.state(["disabled"])
+    label("Off by default; requires approved isolated public Chrome frames, direct output and an exact local dedicated folder. Say Research networking basics using three sources and save summary directly as learning notes.txt; short form uses two sources, or explicitly request two or three distinct eligible approved public organic results. Only your exact topic and safe new .txt filename are accepted. Native result grouping and approved hosts are checked independently; no ads, unrelated navigation, arbitrary URL/action, model-chosen filename, login, form, external send, overwrite or other file. Model-generated source summaries are not independent factual verification; the output combines them locally in deterministic order, one file only. No automatic selected-app content transfer or additional provider disclosure beyond the approved current public frames and goal.")
     structural_direct_choice=None
     export_alias_controls={}
     retained_comparison=tk.BooleanVar(master=dialog,value=False)
@@ -511,6 +523,14 @@ def review_control_session(parent, *, initial_directory=None,
             status.set("Could not inspect the selected output folder.")
     folder_choice=ttk.Button(body,text="Choose existing dedicated folder…",command=choose_folder)
     folder_choice.pack(anchor="w",pady=(2,4))
+    def update_compound_choice(*_,reset=False):
+        eligible=(direct_file.get() and chrome.get() and frames.get()
+                  and not notepad.get() and not structural_direct.get()
+                  and bool(result_folder.get()))
+        compound_choice.state(["!disabled"] if eligible else ["disabled"])
+        if reset or not eligible:
+            compound_research.set(False)
+
     changing_output=[False]
     export_shape=[(False,False)]
     def clear_export_aliases():
@@ -579,6 +599,7 @@ def review_control_session(parent, *, initial_directory=None,
                 result_folder.set("")
         finally:
             changing_output[0]=False
+            update_compound_choice()
     def direct_changed():
         # No authority carries from an editor-mode folder choice into direct mode.
         result_folder.set("")
@@ -598,6 +619,8 @@ def review_control_session(parent, *, initial_directory=None,
     for variable in (output_mode,notepad,chrome,frames,structural,structural_pair,structural_set,unified):
         variable.trace_add("write",output_mode_changed)
     output_mode_changed()
+    result_folder.trace_add("write",lambda *_:update_compound_choice(reset=True))
+    hosts.trace_add("write",lambda *_:update_compound_choice(reset=True))
     label("Limits", headline=True)
     label("The current provider session can last at most 300 seconds. Expiry ends this grant; fresh local consent is required.")
     values = []
@@ -757,7 +780,7 @@ def review_control_session(parent, *, initial_directory=None,
         # Neither a standalone consent nor a previous output scope is reused.
         for flag in (chrome,notepad,structural,structural_pair,structural_set,
                      frames,unified_selected,unified_browser,direct_file,structural_direct,
-                     live_frames,unified_live_browser,unified_live_selected,followup_reply,voice,hands_free,local_speech):
+                     live_frames,unified_live_browser,unified_live_selected,followup_reply,voice,hands_free,local_speech,compound_research):
             flag.set(False)
         result_path.set("")
         result_folder.set("")
@@ -802,6 +825,7 @@ def review_control_session(parent, *, initial_directory=None,
             value = build_choices(output_path=result_path.get() or None,
                                   output_folder=result_folder.get() or None,
                                   direct_file_save=direct_file.get(),
+                                  allow_compound_research=compound_research.get(),
                                   selected_structural_direct_save=structural_direct.get(),
                                   selected_structural_export_aliases=tuple(alias for alias,(approved,_widget) in export_alias_controls.items() if approved.get()),
                                   allow_retained_comparison=retained_comparison.get(),

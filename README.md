@@ -206,6 +206,21 @@ read-only labelled comparison with uncertainty, not current inactive pixels,
 verified facts, native action or a new file; the local combined export remains
 separate.
 
+For a separately unchecked **bounded public research** grant with isolated
+approved Chrome and a dedicated direct-output folder, deliberately address
+“Research rainwater collection using three sources and save summary directly
+as rain notes.txt”. The default is two sources; explicit two or three are
+supported. The literal public topic and safe new filename come from the
+sealed utterance, never the planner. The dynamic proposal loop chooses only
+current independently grouped approved organic results, validates exact
+native destinations, retains model-generated visible-page summaries with
+source title/URL, and creates one deterministic new file only after all
+required distinct sources verify. It may stop if no safe sources are
+available; no arbitrary query expansion, login, external send, unrelated
+window actions, model filename, overwrite, or partial file. This research
+slice is not unrestricted autonomous work or a semantic recommendation
+engine. The separate retained selected-source comparison remains read-only.
+
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See
 [development evidence and limitations](docs/DELIBERATE-CONTROL.md) and

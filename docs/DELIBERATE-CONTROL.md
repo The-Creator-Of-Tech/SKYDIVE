@@ -382,6 +382,57 @@ boundaries. Real owned activation is separately tested across four approved
 HWNDs and a fifth unrelated HWND through actual Windows foreground helper,
 not proof of external selected-app parity or actual voice-driven execution.
 
+### Optional bounded autonomous public research compound objective
+
+A separate default-off grant is available only with isolated explicitly
+approved Chrome, task-specific current public-frame consent, and the
+existing pinned dedicated direct new-file output folder. The supported
+positive command class is `Research <public topic> [using two/three
+sources] and save summary directly as <safe new name>.txt` (default two).
+The same exact literal positive forms for finding public information about
+or looking up the topic may be used; private/local-file topics, ambiguous
+counts, mixed additional objectives and missing/unsafe filenames refuse.
+No implicit filename, arbitrary search expansion or local file search.
+
+The model proposes one bounded typed next operation at a time. An independent
+local state machine offers only the current legal action plus stop/clarify;
+the original sealed topic, required distinct source count, approved hosts,
+one exact output leaf, elapsed time, action and turn budgets remain local.
+If the browser has not been opened, it must be the exact isolated approved
+Chrome; the search query is the exact user topic. The planner dynamically
+chooses from current independently verified native organic result-group IDs
+only, with no assumed semantic relevance rank, arbitrary navigation,
+sponsor/ads or generic visible link fallback. Model proposals do not create
+new action authority. A fresh actual native re-observation after the proposal
+must match the exact reviewed current public context and result grouping;
+native exact group and committed destination are independently verified.
+The source summary is retained only from the matched visible page before
+and after the provider response; the return revisits only the exact
+previously verified original research search URL. Distinct approved public
+page URLs, exact title and model summary digest are bound to the compound
+ledger. This is distinct pages, not proof of independent domains or factual
+correctness.
+
+Only after all two/three required source receipts may the planner propose
+the empty-argument direct-save action. The local policy constructs the
+deterministic source-labelled document (literal topic, independently
+verified exact source titles/URLs, untrusted retained model text with
+UTF-8 boundaries), independently verifies the current source and the
+exclusive new-file actual native readback. No model-chosen path or body,
+editor fallback, overwrite, partial file, automatic retry or cross-source
+comparison request. The provider receives the exact user objective and
+appropriate current approved public context, not an inactive-window
+recapture or automatically transferred prior summary text. A stop,
+correction, manual takeover, stale proposal or uncertain native outcome
+revokes pending authority; an in-flight native file operation cannot be
+recalled and is never falsely reported as verified. A unified grant
+using the browser direct-output child may route the same exact sealed
+objective locally after an independently verified lane transition and
+shared budget preflight. This is a bounded class of real multi-step
+public research objectives, not unrestricted general desktop autonomy,
+semantic comparison or recommendations. Actual ordinary-user Windows
+Chrome and live Gemini end-to-end acceptance still remains unverified.
+
 ### Selected ordinary app and reviewed-set summary export
 
 The single-app flow below also supports an exact 2–4 member reviewed window

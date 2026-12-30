@@ -72,6 +72,9 @@ class ControlCommand:
     selected_summary_only: bool = False
     combined_summary_save: bool = False
     compare_retained_only: bool = False
+    compound_research: bool = False
+    compound_topic: str | None = field(default=None,repr=False)
+    compound_source_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -373,6 +376,40 @@ def _compare_retained_request(text):
     n=_norm(_addressed_text(text)).strip(" .!")
     n=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",n)
     return n in ("compare retained summaries","compare all retained summaries")
+
+
+def _compound_request(text):
+    """Exact user-spoken public topic, 2/3 sources and new output leaf."""
+    if not _plain(text,MAX_TRANSCRIPT,multiline=True) or "?" in text or any(ch in text for ch in "\r\n\t"):
+        return None
+    value=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",_addressed_text(text).strip(),flags=re.I)
+    match=re.fullmatch(r"(?:research|find public information about|look for public information about|look up)\s+(?P<topic>.+?)(?:\s+using\s+(?P<count>two|three|2|3)\s+sources)?\s+and\s+save\s+(?:a\s+)?summary\s+directly\s+as\s+"+_FILENAME+r"[.!]?",value,re.I)
+    if match is None:return None
+    topic=match.group("topic").strip();leaf=_validated_filename(match.group("stem"))
+    # No unsupported count or embedded objective, even if presented as a
+    # research topic. Harmless educational phrases remain literal queries.
+    if (leaf is None or not _public_query(topic) or _private_text(text) or
+            _word(_norm(topic),("my","our","mine","ours","mera","meri","mere","humare","हमारे","मेरा","मेरी","मेरे")) or
+            _word(_norm(topic),("clipboard","inbox","browser history","saved passwords","confidential files","private records","disk contents","downloads folder")) or
+            re.search(r"\b(?:[a-z]\s+drive|hard drive contents?|disk contents?|(?:desktop|downloads|documents)\s+folder|(?:internal|private|confidential)\s+(?:company\s+)?records|(?:private|personal|internal)\s+account details)\b",topic,re.I) or
+            re.search(r"\b(?:local (?:files?|disk|drive|folders?|storage)|files? (?:in|on|from) (?:my |the )?(?:downloads|desktop|documents|folders?)|"
+                      r"(?:contents?|data) (?:of|from|on) (?:my |the )?(?:local disk|local drive|local storage|hard drive)|"
+                      r"my (?:downloads|laptop|computer|folders?|files?|documents?|desktop|device|(?:private )?medical records?|email inbox|inbox|browser history|saved passwords?|company confidential files?|confidential files?|clipboard)|"
+                      r"(?:private|confidential) (?:files?|medical records?|documents?|data)|(?:on )?this (?:device|computer|laptop)|(?:on )?my (?:device|computer|laptop))\b",topic,re.I) or
+            re.search(r"\busing\s+.+\s+sources\b",topic,re.I) or
+            ";" in topic or re.search(r"\bthen\b",topic,re.I) or
+            re.search(r"(?:\b(?:and(?:\s+then)?|then|aur|phir|और|फिर)\s+|[;,]\s*)(?:please\s+)?(?:open(?![ -]+source\b)|launch|start|close|switch|return|save|write|send|delete|publish|buy|pay|click|search|find|google|summarize|upload|download|log\s+in|login|sign\s+in|copy|paste|type|edit|move|remove|capture|share|compare|recommend|explain|show|install|run|execute|email|message|transfer|purchase|book)\b",topic,re.I)):
+        return None
+    return topic,3 if (match.group("count") or "two").casefold() in ("three","3") else 2,leaf
+
+
+def _compound_like(text):
+    """Malformed compound utterances must never fall into ordinary search."""
+    if type(text) is not str:return False
+    n=_norm(_addressed_text(text))
+    n=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",n)
+    return bool(re.match(r"^(?:research|find public information about|look for public information about|look up)\b",n) and
+                (n.startswith("research ") or re.search(r"\b(?:using\s+.+?\s+sources|and\s+save|save\s+(?:a\s+)?summary\s+directly)\b",n)))
 
 
 def _save_word(text):
@@ -1026,6 +1063,19 @@ class UnifiedSessionAuthority:
         self._pending=permit;self._voice_current=voice_current;self._route=route
         return route
 
+    def _reserve_compound_route(self,transcript,voice_revision,command_revision,*,voice_current,compound):
+        self._admit_switch_turn(transcript,voice_revision,command_revision,voice_current)
+        browser=self._lanes["browser"]
+        if self._active!="selected" or _compound_request(transcript)!=compound or not browser.allow_compound_research or browser._save_used:
+            raise Rejected("No exact separately consented compound public research route.")
+        required=3*compound[1]+(2 if browser._identities.get("chrome") else 3)
+        if self.remaining_actions<required:raise Rejected("Not enough global actions for routed compound research and verified output.")
+        self._actions+=1
+        permit=UnifiedSwitchPermit(self._epoch,self._actions,self._active,"browser",voice_revision,command_revision,secrets.token_hex(24),threading.Event())
+        route=UnifiedRoutedCommand(permit,transcript,voice_revision,command_revision,"browser")
+        self._pending=permit;self._voice_current=voice_current;self._route=route
+        return route
+
     def routed_switch_current(self,route):
         with self._lock:
             return type(route) is UnifiedRoutedCommand and self._route is route and self.switch_current(route.switch)
@@ -1073,6 +1123,15 @@ class UnifiedSessionAuthority:
                 raise Rejected("Unified scope has no wake-free follow-up authority.")
             interpreted=_addressed_text(transcript) if type(transcript) is str else ""
             normalized=_norm(interpreted)
+            compound=_compound_request(interpreted)
+            if compound is not None:
+                if self.active_lane=="selected":
+                    return self._reserve_compound_route(transcript,voice_revision,command_revision,voice_current=voice_current,compound=compound)
+                if self.active_lane=="browser":
+                    return self.active_scope.begin_command(transcript,voice_revision,command_revision,voice_current=voice_current)
+            elif _compound_like(interpreted):
+                self._admit_switch_turn(transcript,voice_revision,command_revision,voice_current)
+                raise Rejected("Malformed or private compound research topic; no ordinary-search fallback.")
             # A direct literal public search is data, even when its query
             # mentions a lane. Only explicit lane directives enter the local
             # switch parser; mixed/unknown directives cannot reach a planner.
@@ -1184,6 +1243,7 @@ class ControlSession:
                  selected_structural_direct_save=False, selected_summary_source=None,
                  selected_summary_aliases=(),
                  allow_retained_comparison=False,
+                 allow_compound_research=False,
                  selected_route_identity=None,
                  authority=None, lane=None,
                  clock=time.monotonic):
@@ -1201,6 +1261,8 @@ class ControlSession:
                 type(selected_structural_direct_save) is not bool or
                 type(selected_summary_aliases) is not tuple or
                 type(allow_retained_comparison) is not bool or
+                type(allow_compound_research) is not bool or
+                (allow_compound_research and (not direct_file_save or approved_apps!=("chrome",) or not allow_provider_frames)) or
                 (allow_retained_comparison and (not selected_structural_direct_save or not selected_targets or
                     len(selected_summary_aliases)<2 or not allow_provider_frames)) or
                 any(type(alias) is not str for alias in selected_summary_aliases) or
@@ -1263,6 +1325,8 @@ class ControlSession:
             selected_summary_source.identity if selected_summary_source is not None else None)
         self._selected_summary_aliases=selected_summary_aliases
         self._allow_retained_comparison=allow_retained_comparison
+        self._allow_compound_research=allow_compound_research
+        self._compound=None
         self._selected_summaries={}
         self._combined_snapshot=None
         self._combined_command=None
@@ -1350,6 +1414,8 @@ class ControlSession:
     def selected_summary_aliases(self):return self._selected_summary_aliases
     @property
     def allow_retained_comparison(self):return self._allow_retained_comparison
+    @property
+    def allow_compound_research(self):return self._allow_compound_research
     @property
     def selected_route_identity(self):return self._selected_route_identity
     @property
@@ -1478,6 +1544,9 @@ class ControlSession:
             return len(snapshot.records) if snapshot is not None else 0
 
     def _direct_save_summary(self,command):
+        if command.compound_research:
+            body=self.compound_output_text(command)
+            return (self._browser_url,body,_text_digest(body)) if body is not None else None
         if command.combined_summary_save:
             snapshot=self._current_combined_snapshot(command)
             return (snapshot.token,snapshot.text,snapshot.digest,snapshot.active_captured_at) if snapshot is not None else None
@@ -1553,6 +1622,7 @@ class ControlSession:
     def _revoke_locked(self):
         if self._command is not None:
             self._command.cancel.set()
+        self._compound=None
         if self._selected_summary_pending is not None or (self.selected_structural_direct_save and self._pending is not None):
             self._selected_summaries.clear()
         self._selected_summary_pending=None
@@ -1781,6 +1851,11 @@ class ControlSession:
     def back_destination(self,command):
         """Trusted local destination from previous distinct verified URL only."""
         with self._lock:
+            if type(command) is ControlCommand and command.compound_research:
+                state=self._compound_current(command)
+                if state is not None and state["stage"]=="back" and self._previous_browser_url==state["search_url"]:
+                    return state["search_url"]
+                return None
             if (not self._current_locked(command) or not command.back_only or command.follow_up or
                     not self._identities.get("chrome") or self._browser_url in ("","about:blank") or
                     self._previous_browser_url in ("","about:blank",self._browser_url)):
@@ -1801,11 +1876,98 @@ class ControlSession:
             if command.combined_summary_save and self._current_combined_snapshot(command) is None:return None
             if self.output_path is not None:
                 return self.output_path
-            if self.output_folder is None or command.output_name is None or self.summary_text is None:
+            if self.output_folder is None or command.output_name is None or (self.compound_output_text(command) is None if command.compound_research else self.summary_text is None):
                 return None
             path=(ntpath.join(self.output_folder,command.output_name) if self._root[0]=="windows"
                   else str(PurePosixPath(self.output_folder)/command.output_name))
             return path if _safe_output(path,self._root) else None
+
+    def _compound_current(self,command):
+        state=self._compound
+        return state if (type(command) is ControlCommand and command.compound_research and self._current_locked(command) and
+                         state is not None and state["command"] is command and self.allow_compound_research and
+                         _compound_request(command.transcript)==(command.compound_topic,command.compound_source_count,command.output_name)) else None
+
+    def compound_observation_not_before(self,command):
+        """Exact local receipt watermark; later native capture required."""
+        with self._lock:
+            state=self._compound_current(command)
+            return state["observed_after"] if state is not None else None
+
+    def compound_allowed_kinds(self,command):
+        with self._lock:
+            state=self._compound_current(command)
+            if state is None or self._pending is not None:return ()
+            next_kind=state["stage"]
+            return (next_kind,"reply","done","stop") if next_kind in {"launch","search","open_link","summarize","back","direct_save"} else ("done","stop")
+
+    def compound_context(self,command):
+        with self._lock:
+            state=self._compound_current(command)
+            if state is None:return None
+            return {"visited_urls":tuple(state["visited_urls"]),"retained_sources":len(state["records"])}
+
+    def compound_output_text(self,command):
+        with self._lock:
+            state=self._compound_current(command)
+            if (state is None or state["stage"]!="direct_save" or len(state["records"])!=command.compound_source_count or
+                    len(set(state["visited_urls"]))!=command.compound_source_count or
+                    self._browser_url!=state["records"][-1][0] or any(_text_digest(text)!=digest for _,_,text,digest in state["records"])):
+                return None
+            body=("Public research snapshots (model summaries; not fact-verified).\n"
+                  f"Topic: {command.compound_topic}\nSources: {command.compound_source_count}\n"
+                  "Each source title/URL was independently verified; retained summary text is untrusted and may contain apparent labels. UTF-8 byte lengths mark summary boundaries.\n\n"+
+                  "\n\n".join(f"[Source {index} | retained UTF-8 bytes: {len(text.encode('utf-8'))}]\nTitle: {title}\nURL: {url}\n{text}"
+                              for index,(url,title,text,_) in enumerate(state["records"],1))+"\n")
+            try:return body if _text_digest(body) is not None and validate_text(body) else None
+            except (Rejected,ValueError,UnicodeError):return None
+
+    def _authorize_compound(self,command,kind,app,value,url,title,ordinal,evidence,target_verified,workspace_request):
+        state=self._compound_current(command)
+        if state is None or kind!=state["stage"]:raise Rejected("Research proposal outside exact current compound stage.")
+        current=self._workspace_identity if workspace_request else self._identities.get("chrome","")
+        expected_source="";observed_revision="";ok=False
+        if kind=="launch":
+            ok=app=="chrome" and not current and not any((value,url,title,ordinal)) and evidence is None
+        elif kind=="search":
+            ok=(app=="chrome" and current and target_verified and value==command.compound_topic and _public_query(value) and
+                not any((url,title,ordinal)) and evidence is None and not state["search_url"])
+        elif kind=="open_link":
+            expected_source=state["search_url"]
+            ranked=(app=="chrome" and current and target_verified and not value and expected_source==self._browser_url and
+                _verified_search_source(expected_source,self.approved_hosts) and type(evidence) is OrganicRankEvidence and
+                evidence.identity_key==current and evidence.source_url==expected_source and _plain(evidence.revision,128) and
+                type(evidence.captured_at) in (int,float) and math.isfinite(evidence.captured_at) and
+                state["observed_after"]<evidence.captured_at<=self._clock() and evidence.revision not in state["seen_revisions"] and
+                self._clock()-evidence.captured_at<=MAX_OBSERVATION_AGE and
+                _organic_groups(evidence) and 1<=ordinal<=len(evidence.groups))
+            member=evidence.groups[ordinal-1] if ranked else None
+            ok=bool(ranked and member.title==title and member.url==url and url not in state["visited_urls"] and
+                    url!=expected_source and _public_url(url,self.approved_hosts,result=True))
+            if ok:observed_revision=evidence.revision
+        elif kind=="summarize":
+            expected_source=self._browser_url
+            ok=(app=="chrome" and current and target_verified and bool(state["visited_urls"]) and
+                expected_source==state["visited_urls"][-1] and not any((value,url,title,ordinal)) and evidence is None)
+        elif kind=="back":
+            expected_source=self._browser_url
+            ok=(app=="chrome" and current and target_verified and url==self.back_destination(command) and bool(url) and
+                not any((value,title,ordinal)) and type(evidence) is BackEvidence and evidence.identity_key==current and
+                evidence.source_url==expected_source and _plain(evidence.revision,128) and type(evidence.captured_at) in (int,float) and
+                math.isfinite(evidence.captured_at) and state["observed_after"]<evidence.captured_at<=self._clock() and
+                evidence.revision not in state["seen_revisions"] and self._clock()-evidence.captured_at<=MAX_OBSERVATION_AGE)
+            if ok:observed_revision=evidence.revision
+        elif kind=="direct_save":
+            expected_source=self._browser_url
+            output=self.compound_output_text(command)
+            ok=(workspace_request and current and target_verified and not self._save_used and output is not None and value==output and
+                _same_output(url,self.save_command_path(command),self._root) and not any((title,ordinal)) and evidence is None)
+        if not ok:raise Rejected("Compound research operation not independently within exact current source, query or file scope.")
+        if observed_revision:state["seen_revisions"].add(observed_revision)
+        permit=ActionPermit(command.epoch,self._actions+1,kind,app,value,url,title,ordinal,observed_revision,current,expected_source,
+                            secrets.token_hex(24),command.cancel)
+        self._pending=permit;self._claimed=False
+        return permit
 
     def reserve_structural(self, command, steps=1, *, kind:str, role:str, label:str="",
                            target_identity=None, observation=None, control_id=None):
@@ -1983,6 +2145,23 @@ class ControlSession:
             except Exception:
                 valid=False
             interpreted=_addressed_text(transcript)
+            compound=_compound_request(interpreted)
+            if compound is not None:
+                topic,count,leaf=compound
+                required=3*count+(1 if self._identities.get("chrome") else 2)
+                if (not valid or not self.allow_compound_research or self._save_used or self.remaining_actions<required or
+                        self.output_folder is None or not _safe_output(ntpath.join(self.output_folder,leaf) if self._root[0]=="windows" else str(PurePosixPath(self.output_folder)/leaf),self._root)):
+                    raise Rejected("Compound public research requires explicit direct-file consent and enough remaining actions for every source and save.")
+                command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,self._clock(),secrets.token_hex(24),
+                    route.cancel if routed else threading.Event(),output_name=leaf,save_only=True,summary_save=True,direct_file_save=True,
+                    compound_research=True,compound_topic=topic,compound_source_count=count)
+                self._command=command;self._voice_current=voice_current
+                self._compound={"command":command,"stage":"search" if self._identities.get("chrome") else "launch",
+                    "search_url":"","visited_urls":[],"records":[],"current_title":"","observed_after":self._clock(),"seen_revisions":set()}
+                # No prior ordinary summary may substitute for a new research source.
+                self._summary=None
+                return command
+            if _compound_like(interpreted):raise Rejected("Malformed or private compound research topic; no ordinary-search fallback.")
             selected_switch_alias=mapped_alias if mapped_alias is not None else _selected_switch_request(interpreted)
             if selected_switch_alias is not None and (not self.paired_selected or self._selected_grant(selected_switch_alias) is None):
                 raise Rejected("The exact requested local window is not in an armed reviewed pair.")
@@ -2120,6 +2299,8 @@ class ControlSession:
                     not _plain(value,MAX_TEXT,empty=True,multiline=True) or not _plain(url,4096,empty=True) or
                     not _plain(title,500,empty=True) or type(ordinal) is not int or not 0<=ordinal<=20):
                 raise Rejected("Invalid or exhausted scoped operation.")
+            if command.compound_research:
+                return self._authorize_compound(command,kind,app,value,url,title,ordinal,evidence,target_verified,workspace_request)
             heard=_norm(command.transcript)
             if command.selected_switch_alias is not None:
                 raise Rejected("Exact paired-window switch requires its dedicated locally verified permit.")
@@ -2265,6 +2446,8 @@ class ControlSession:
             if self._command.combined_summary_save and not self._combined_permit_current(permit):
                 self.invalidate_selected_summary()
                 raise Rejected("Combined retained source snapshot changed; no file creation.")
+            if self._command.compound_research and not self._compound_permit_current(permit):
+                self._revoke_locked();raise Rejected("Exact compound research stage changed; no dispatch.")
             self._claimed=True
             if self.selected_structural_direct_save and permit.kind=="direct_save":self._selected_save_started=self._clock()
             self._actions+=1
@@ -2281,6 +2464,7 @@ class ControlSession:
         with self._lock:
             valid=(type(permit) is ActionPermit and self._pending is permit and self._claimed and self._current_locked(self._command))
             if valid and self._command.combined_summary_save:valid=self._combined_permit_current(permit)
+            if valid and self._command.compound_research:valid=self._compound_permit_current(permit)
             if not valid and self._pending is permit:
                 self._revoke_locked()
             return valid
@@ -2289,6 +2473,12 @@ class ControlSession:
         snapshot=self._current_combined_snapshot(self._command)
         return bool(snapshot is not None and permit.kind=="direct_save" and
                     permit.expected_source==snapshot.token and permit.value==snapshot.text and _text_digest(permit.value)==snapshot.digest)
+
+    def _compound_permit_current(self,permit):
+        state=self._compound_current(self._command)
+        return bool(state is not None and state["stage"]==permit.kind and
+                    (permit.kind!="direct_save" or (permit.expected_source==self._browser_url and
+                     permit.value==self.compound_output_text(self._command))))
 
     def selected_summary_save_current(self,permit,observation):
         """Independent source equality check on typed fresh native observation."""
@@ -2358,7 +2548,7 @@ class ControlSession:
                         self._browser_url=evidence.url
                         self._summary=None
                 elif kind=="back":
-                    valid=(self._command.back_only and not self._command.follow_up and
+                    valid=((self._command.back_only or self._command.compound_research) and not self._command.follow_up and
                            evidence.source_url==permit.expected_source==self._browser_url and
                            evidence.url==permit.url==self._previous_browser_url and
                            evidence.url not in ("","about:blank",evidence.source_url) and
@@ -2369,7 +2559,10 @@ class ControlSession:
                 elif kind=="summarize":
                     digest=_text_digest(evidence.text)
                     valid=(evidence.source_url==permit.expected_source and digest is not None and evidence.sha256==digest)
-                    if valid:
+                    if self._command.compound_research:
+                        valid=(valid and len(evidence.text)<=2000 and not any((evidence.query,evidence.url,evidence.path)) and
+                               evidence.blank is False)
+                    if valid and not self._command.compound_research:
                         if _word(_norm(self._command.transcript),("summarize","summary","सारांश")):
                             self._summary=(evidence.source_url,evidence.text,digest)
                         else:
@@ -2392,6 +2585,20 @@ class ControlSession:
             if not valid:
                 self._revoke_locked()
                 raise Rejected("Native effect not independently verified. Stop; no automatic repeat.")
+            if self._command.compound_research:
+                state=self._compound_current(self._command)
+                if state is None or state["stage"]!=permit.kind:
+                    self._revoke_locked();raise Rejected("Compound research receipt no longer matches exact current stage.")
+                if permit.kind=="launch":state["stage"]="search"
+                elif permit.kind=="search":state["search_url"]=evidence.url;state["stage"]="open_link"
+                elif permit.kind=="open_link":
+                    state["visited_urls"].append(evidence.url);state["current_title"]=permit.title;state["stage"]="summarize"
+                elif permit.kind=="summarize":
+                    state["records"].append((evidence.source_url,state["current_title"],evidence.text,evidence.sha256))
+                    state["stage"]="direct_save" if len(state["records"])==self._command.compound_source_count else "back"
+                elif permit.kind=="back":state["stage"]="open_link"
+                elif permit.kind=="direct_save":state["stage"]="complete"
+                state["observed_after"]=self._clock()
             receipt=ControlReceipt(permit.kind,permit.app,permit.sequence,True)
             self._receipts.append(receipt)
             self._last_receipt_command=self._command

@@ -3,6 +3,7 @@ from pathlib import PureWindowsPath
 import sys
 import stat
 import gc
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 import time
@@ -349,6 +350,26 @@ class LocalChoicesTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             self.choices(**opts,unified_live_browser_frames=True,allow_live_scoped_frames=True)
 
+    def test_compound_research_requires_explicit_browser_direct_file_scope(self):
+        folder=r"C:\Test\Output"
+        direct=dict(notepad=False,output_path=None,output_folder=folder,
+                    folder_check=lambda path:path==folder,direct_file_save=True)
+        self.assertFalse(self.choices(**direct).allow_compound_research)
+        self.assertTrue(self.choices(**direct,allow_compound_research=True).allow_compound_research)
+        for invalid in ({"direct_file_save":False},{"chrome":False},{"frames":False},
+                        {"notepad":True},{"output_folder":None},{"output_path":r"C:\other.txt"}):
+            with self.subTest(invalid=invalid),self.assertRaises(Rejected):
+                self.choices(**dict(direct,**invalid),allow_compound_research=True)
+        with self.assertRaises(Rejected):
+            self.choices(**direct,allow_compound_research="yes")
+        unified=dict(direct,unified_control=True,selected_structural=True,
+                     selected_structural_label="Reviewed Reader",unified_selected_frames=True,
+                     unified_browser_frames=True)
+        self.assertTrue(self.choices(**unified,allow_compound_research=True).allow_compound_research)
+        with self.assertRaises(Rejected):
+            self.choices(**dict(unified,selected_structural_direct_save=True),
+                         allow_compound_research=True)
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",
@@ -677,6 +698,37 @@ class ActualConsentModalTests(unittest.TestCase):
             self.assertNotIn("selected",direct.state())
             self.assertIn("disabled",folder.state())
             cancel.invoke()
+        self._modal_interaction(interact)
+
+    def test_actual_compound_scope_requires_folder_and_revokes_on_host_change(self):
+        def interact(dialog,children):
+            find=lambda kind,caption:next(w for w in children if isinstance(w,kind)
+                                          and w.cget("text").startswith(caption))
+            direct=find(ttk.Checkbutton,"Optional direct summary file")
+            compound=find(ttk.Checkbutton,"Allow bounded compound public research")
+            frames=find(ttk.Checkbutton,"Allow fresh frames")
+            folder=find(ttk.Button,"Choose existing dedicated folder")
+            cancel=find(ttk.Button,"Cancel")
+            host=next(w for w in children if isinstance(w,ttk.Entry) and w.get()=="www.google.com")
+            self.assertIn("disabled",compound.state())
+            frames.invoke(); direct.invoke()
+            self.assertIn("disabled",compound.state())
+            with tempfile.TemporaryDirectory() as directory:
+                # Real Tk control/real ordinary directory, injected local chooser
+                # response to avoid requiring a physical human in CI.
+                with patch("skydive_assist.control_session_ui.filedialog.askdirectory",return_value=directory):
+                    folder.invoke()
+                self.assertNotIn("disabled",compound.state())
+                self.assertNotIn("selected",compound.state())
+                compound.invoke()
+                self.assertIn("selected",compound.state())
+                host.insert("end",",docs.python.org")
+                self.assertNotIn("selected",compound.state())
+                compound.invoke()
+                frames.invoke()
+                self.assertIn("disabled",compound.state())
+                self.assertNotIn("selected",compound.state())
+                cancel.invoke()
         self._modal_interaction(interact)
 
     def test_arm_button_visible_but_unchecked_consent_does_not_return(self):
