@@ -71,6 +71,23 @@ class LocalChoicesTests(unittest.TestCase):
             with self.subTest(malformed=malformed), self.assertRaises(Rejected):
                 self.choices(allow_local_receipt_speech=malformed)
 
+    def test_hands_free_requires_independent_opt_in_and_offline_model(self):
+        model=r"C:\Users\Test\vosk-model"
+        self.assertFalse(self.choices().allow_hands_free)
+        self.assertIsNone(self.choices(hands_free_model_path=model,
+            model_check=lambda _:self.fail("No default local model access")).hands_free_model_path)
+        with self.assertRaises(Rejected):
+            self.choices(allow_hands_free=True)
+        with self.assertRaises(Rejected):
+            self.choices(allow_hands_free="yes")
+        with self.assertRaises(Rejected):
+            self.choices(allow_hands_free=True,hands_free_model_path=model,
+                        model_check=lambda _:False)
+        choice=self.choices(allow_hands_free=True,hands_free_model_path=model,
+                            model_check=lambda path:path==model)
+        self.assertTrue(choice.allow_hands_free)
+        self.assertEqual(choice.hands_free_model_path,model)
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",

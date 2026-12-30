@@ -74,6 +74,14 @@ class ControlRunnerTests(unittest.TestCase):
         self.assertEqual(self.browser.calls,[('search','Python')])
         result=self.turn('Open Learn Python',ControlProposal('open_link',self.browser.link.id),ControlProposal('done'))
         self.assertEqual(result.verified_actions,('open_link',))
+    def test_deictic_reference_never_guesses_or_calls_provider(self):
+        self.turn('Search Python',ControlProposal('launch','chrome'),ControlProposal('search','Python'),ControlProposal('done'))
+        count=len(self.contexts)
+        result=self.turn('Open that result')
+        self.assertEqual(result.choices,('Learn Python',));self.assertEqual(result.verified_actions,())
+        self.assertIn('Visual reference is not independently grounded',result.message)
+        self.assertEqual(len(self.contexts),count);self.assertEqual(self.browser.calls,[('search','Python')])
+
     def test_read_only_question_rejects_mutation_and_does_not_retain_general_answer(self):
         self.turn('Search Python',ControlProposal('launch','chrome'),ControlProposal('search','Python'),ControlProposal('done'))
         with self.assertRaises(Rejected):self.turn('Bro, meri screen dekho',ControlProposal('search','Java'))

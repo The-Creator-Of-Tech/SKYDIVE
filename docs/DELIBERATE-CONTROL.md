@@ -91,3 +91,39 @@ Portable tests explicitly use synthetic provider/native fixtures, not evidence
 of actual voice-controlled external tasks. Hosted Windows package lifecycle is
 separate from true interactive voice acceptance. No stable release or main
 merge follows merely from source or portable tests being green.
+
+## Optional local wake-address hands-free mode
+
+Default off, explicit finite session consent and extracted local Vosk model
+required. Source `install.ps1 -Voice` installs optional runtime; packaged
+Windows includes Vosk. Official model list: https://alphacephei.com/vosk/models.
+Example reviewed model archive `vosk-model-small-en-us-0.15.zip` (Apache-2.0),
+SHA256 `30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498`
+(Fedora upstream package review: https://bugzilla.redhat.com/show_bug.cgi?id=2446523).
+Only the explicit extracted model folder is loaded locally; no automatic
+model download or cloud wake fallback. The optional hosted Windows offline
+acoustic smoke downloads this exact hashed public model ephemerally and uses
+fixed generated English speech to exercise real native Vosk. This is not
+proof of microphone access, real human/Hinglish recognition, speaker identity,
+or Gemini voice-to-action completion.
+
+Local finite VAD + offline high-confidence first-word Cloudy/Aero match
+precedes candidate egress. Independent sealed terminal Gemini recognition
+must agree on exact address; only the remaining deliberate command can enter
+the preapproved ordinary scope. No ambient/model-output authority. This is
+not biometric speaker authentication and background clips with a false wake
+match may activate; use a private environment or Hold. Background speech may
+conservatively cancel old work. Pause/Stop/new utterance invalidates pending
+command/result/receipt; already sent provider audio or handed device PCM
+cannot be recalled. No continuously shared whole desktop; current scoped
+frame is captured for addressed tasks. Separate reviewed selected-window Live
+screen mode remains available under its original explicit consent.
+
+Structural select now supports exact uniquely named safe visible static
+navigation tabs only when the native known-app adapter actually exposes
+that bounded label (currently classic canonical Paint Home/View). Generic
+PolicyBroker select uses one pinned observed tab ID and verifies selected
+state; document tab names remain private. Actual external Paint unavailable
+on hosted environment; no real selection claim. Deictic "open that result"
+without an independent selected reference displays current safe exact titles
+for clarification; never infers rank or model-selected target authority.

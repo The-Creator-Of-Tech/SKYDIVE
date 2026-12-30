@@ -25,6 +25,7 @@ MAX_PENDING_PCM = 32
 MAX_HOLD_SECONDS = 20
 PLAYBACK_QUIET_SECONDS = .35
 MAX_TEXT = 1000
+MAX_WAKE_PCM = PCM_RATE * 2 * 12
 MIN_FINAL_PCM = PCM_RATE * 2 // 2  # at least 500 ms, not speaker authentication
 
 
@@ -41,6 +42,7 @@ class SealedCommandAudio:
     revision: int
     token: object
     pcm: bytes
+    wake: str | None = None
 
 
 def _samples(value):
@@ -64,18 +66,23 @@ class CommandTurn:
     ``next_wire``/``sent`` are exclusively transport-side; a queued message is
     not considered delivered until ``sent`` confirms the identical event.
     """
-    def __init__(self, clock=time.monotonic, *, final_capture=False):
+    def __init__(self, clock=time.monotonic, *, final_capture=False, hands_free=False):
         self._clock = clock
         self._lock = threading.RLock()
-        if type(final_capture) is not bool:
+        if type(final_capture) is not bool or type(hands_free) is not bool or (hands_free and not final_capture):
             raise ValueError("Invalid deliberate capture mode.")
         self._final_capture = final_capture
+        self._hands_free = hands_free
+        self._hands_free_paused = False
+        self._wake = None
         self._final_pcm = bytearray()
         self._sealed = None
+        self._active_sealed = None
         self._final_token = None
         self._final_text = None
         self._state = "idle"
         self._last_playback = float("-inf")
+        self._playback_epoch = 0
         self._revision = 0
         self._queue = deque()
         self._inflight = None
@@ -102,9 +109,109 @@ class CommandTurn:
     def final_capture(self):
         return self._final_capture
 
+    @property
+    def hands_free(self):
+        return self._hands_free
+
+    @property
+    def hands_free_paused(self):
+        with self._lock:
+            return self._hands_free_paused or self._state in {"closed","failed"}
+
+    def handsfree_capture_ready(self):
+        with self._lock:
+            return (self._hands_free and not self._hands_free_paused
+                    and self._state in {"idle","review","candidate"}
+                    and self._clock()-self._last_playback>=PLAYBACK_QUIET_SECONDS)
+
+    @property
+    def handsfree_generation(self):
+        with self._lock:
+            return self._revision
+
+    @property
+    def handsfree_capture_marker(self):
+        """Atomic local interruption marker, not speech or action authority.
+
+        State and monotonically changed playback epoch detect even complete
+        blocked intervals between microphone callbacks.
+        """
+        with self._lock:
+            return (self._revision,self._state,self._playback_epoch)
+
+    def begin_handsfree_candidate(self, observed_marker):
+        """Local VAD onset revokes old authority but does not upload audio."""
+        with self._lock:
+            if (type(observed_marker) is not tuple or observed_marker!=self.handsfree_capture_marker
+                    or not self.handsfree_capture_ready()):
+                return None
+            self._revision += 1
+            self._clear_final()
+            self._state = "candidate"
+            self._last_fragment = None
+            self._claimed = True
+            return self._revision
+
+    def pending_handsfree_candidate(self, revision):
+        with self._lock:
+            return (self._hands_free and not self._hands_free_paused
+                    and type(revision) is int and revision == self._revision
+                    and self._state == "candidate")
+
+    def reject_handsfree_candidate(self, revision):
+        with self._lock:
+            if not self.pending_handsfree_candidate(revision):
+                return False
+            self._clear_final()
+            self._state = "idle"
+            return True
+
+    def confirm_handsfree_candidate(self, revision, pcm, wake):
+        """Only trusted local offline wake recognizer may release this clip."""
+        with self._lock:
+            if (not self.pending_handsfree_candidate(revision) or type(pcm) is not bytes
+                    or not MIN_FINAL_PCM<=len(pcm)<MAX_WAKE_PCM or len(pcm)%PCM_BYTES
+                    or type(wake) is not str or wake not in {"cloudy","aero"}):
+                return False
+            self._wake = wake
+            self._final_pcm.extend(pcm)
+            self._captured_samples = len(pcm)//2
+            self._start = self._end = self._last_text_end = None
+            self._queue.append(CommandWireEvent(revision,"start"))
+            # Bounded exact pre-captured PCM; no idle audio or partial speech
+            # uploaded. Blocks are batched to 100ms for finite transmission.
+            for i in range(0,len(pcm),PCM_BYTES*5):
+                self._queue.append(CommandWireEvent(revision,"audio",pcm[i:i+PCM_BYTES*5]))
+            self._queue.append(CommandWireEvent(revision,"end"))
+            self._state = "draining"
+            return True
+
+    def set_hands_free_paused(self, paused):
+        with self._lock:
+            if not self._hands_free or type(paused) is not bool or self._state in {"failed","closed"}:
+                return False
+            if paused:
+                self._hands_free_paused = True
+                # No stale local/remote receipt may survive pause. If a
+                # transfer is already in flight, close rather than reuse a
+                # partially transmitted Bidi turn.
+                if self._state == "draining":
+                    self.close()
+                    return True
+                self._revision += 1
+                self._clear_final()
+                self._state = "idle"
+            else:
+                self._hands_free_paused = False
+                self._last_playback = self._clock()
+                self._playback_epoch += 1
+            return True
+
     def _clear_final(self):
+        self._wake = None
         self._final_pcm.clear()
         self._sealed = None
+        self._active_sealed = None
         self._final_token = None
         self._final_text = None
 
@@ -119,7 +226,7 @@ class CommandTurn:
     def press(self):
         """Called only on explicit local user press; stale/busy/echo fail closed."""
         with self._lock:
-            if self._state not in {"idle", "review"}:
+            if self._hands_free or self._state not in {"idle", "review"}:
                 return None
             # Even a refused press abandons an old, not-yet-reviewed objective.
             self._revision += 1
@@ -152,7 +259,7 @@ class CommandTurn:
 
     def blocks_playback(self):
         with self._lock:
-            return self._state in {"held", "draining", "failed", "closed"}
+            return self._hands_free_paused or self._state in {"held", "candidate", "draining", "failed", "closed"}
 
     def provider_playback_revision(self):
         """Final mode provider PCM belongs only to a released local turn."""
@@ -168,7 +275,7 @@ class CommandTurn:
         recalled. Local receipts require a currently recognized final turn.
         """
         with self._lock:
-            if self._state in {"held","draining","failed","closed"}:
+            if self._hands_free_paused or self._state in {"held","candidate","draining","failed","closed"}:
                 return False
             if self._final_capture:
                 if type(revision) is not int or self._state != "review" or revision != self._revision:
@@ -178,13 +285,15 @@ class CommandTurn:
             elif local:
                 return False
             self._last_playback = self._clock()
+            self._playback_epoch += 1
             return True
 
     def note_playback(self):
         """Called only when the audio callback actually emits model PCM."""
         with self._lock:
             self._last_playback = self._clock()
-            if self._state in {"held", "draining"}:
+            self._playback_epoch += 1
+            if self._state in {"held", "candidate", "draining"}:
                 # A press and audio device callback raced; don't use that turn.
                 self._fail()
 
@@ -238,7 +347,7 @@ class CommandTurn:
                             and MIN_FINAL_PCM <= len(self._final_pcm) <= PCM_RATE * 2 * MAX_HOLD_SECONDS):
                         self._final_token = object()
                         self._sealed = SealedCommandAudio(
-                            self._revision, self._final_token, bytes(self._final_pcm))
+                            self._revision, self._final_token, bytes(self._final_pcm), self._wake)
                     self._final_pcm.clear()
             else:
                 self._fail()
@@ -252,6 +361,8 @@ class CommandTurn:
                 return None
             sealed = self._sealed
             self._sealed = None
+            if sealed is not None:
+                self._active_sealed = sealed
             return sealed
 
     def pending_final(self, sealed):
@@ -259,7 +370,7 @@ class CommandTurn:
         with self._lock:
             return (type(sealed) is SealedCommandAudio and self._final_capture
                     and self._state == "review" and sealed.revision == self._revision
-                    and self._final_token is sealed.token and self._final_text is None
+                    and self._active_sealed is sealed and self._final_token is sealed.token and self._final_text is None
                     and self._sealed is None)
 
     def complete_final(self, sealed, transcript):
@@ -269,6 +380,7 @@ class CommandTurn:
                     or not transcript or transcript != transcript.strip()
                     or len(transcript) > MAX_TEXT or not transcript.isprintable()):
                 return False
+            self._active_sealed = None
             self._final_token = None
             self._final_text = transcript
             return True

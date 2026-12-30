@@ -223,14 +223,14 @@ class FloatingBar:
                  on_capture, on_live, *, on_approve=None, on_reject=None,
                  on_select=None, on_guide=None, on_use_heard=None, on_control=None,
                  on_control_press=None, on_control_release=None, on_control_abort=None,
-                 on_local_mute=None):
+                 on_local_mute=None, on_hands_free_pause=None):
         self.root = root
         self._callbacks = {
             "submit": on_submit, "mic": on_mic, "stop": on_stop,
             "settings": on_settings, "restore": on_restore, "capture": on_capture,
             "live": on_live, "approve": on_approve, "reject": on_reject,
             "select": on_select, "guide": on_guide, "heard": on_use_heard,
-            "control": on_control, "local_mute": on_local_mute,
+            "control": on_control, "local_mute": on_local_mute, "hands_free_pause": on_hands_free_pause,
         }
         hold_callbacks = (on_control_press, on_control_release, on_control_abort)
         self._hold_callbacks = hold_callbacks if all(callable(fn) for fn in hold_callbacks) else None
@@ -238,6 +238,8 @@ class FloatingBar:
         self._hold_available = False
         self._receipt_voice_authorized = False
         self._receipt_voice_muted = True
+        self._hands_free_active = False
+        self._hands_free_paused = True
         self._state = _BarState()
         self._history = ()
         self._control_result = None
@@ -368,6 +370,9 @@ class FloatingBar:
         stop_button.bind("<Enter>", lambda _: stop_button.configure(bg="#834951"))
         stop_button.pack(side="right", fill="y", padx=(3,0))
         self._button(row, "Live", key="live").pack(side="right", fill="y", padx=(3,0))
+        if self._callbacks["hands_free_pause"] is not None:
+            self.hands_free_button = self._button(row, "Pause mic", command=self._toggle_hands_free_pause)
+            self.hands_free_button.configure(state="disabled")
         self._mic_button = self._button(row, "Dictate", key="mic")
         self._mic_button.pack(side="right", fill="y", padx=(3,0))
         if self._hold_callbacks is not None:
@@ -739,6 +744,9 @@ class FloatingBar:
             self.clear_control_result()
             self._receipt_voice_authorized = False
             self._receipt_voice_muted = True
+            self._hands_free_active = False
+            self._hands_free_paused = True
+        self._sync_hands_free_control()
         self._sync_hold_control()
         self._sync_local_voice_control()
         caption = _single_line(status, 180)
@@ -757,6 +765,46 @@ class FloatingBar:
                 if active else "No pending action. Nothing executes without approval.")
         self._render_state()
         self._finish_pending_if_inactive()
+
+    def _toggle_hands_free_pause(self):
+        if (self._closed or not self._state.control_active
+                or not self._hands_free_active):
+            return False
+        self._abort_hold()
+        try:
+            return self._callbacks["hands_free_pause"](not self._hands_free_paused)
+        except Exception:
+            self._invoke("stop")
+            return False
+
+    def _sync_hands_free_control(self):
+        if not hasattr(self, "hands_free_button"):
+            return
+        button = self.hands_free_button
+        live = self._buttons["live"]
+        if self._state.control_active and self._hands_free_active:
+            if live.winfo_manager():
+                live.pack_forget()
+            if not button.winfo_manager():
+                button.pack(side="right", fill="y", padx=(3,0),
+                            after=self._buttons["stop"])
+            button.configure(text="Resume mic" if self._hands_free_paused else "Pause mic",
+                             state="normal")
+        else:
+            if button.winfo_manager():
+                button.pack_forget()
+                live.pack(side="right", fill="y", padx=(3,0),
+                          after=self._buttons["stop"])
+
+    def set_hands_free(self, active, paused):
+        """Actual controller-reported session/mic permission, not audio activity."""
+        if self._closed:
+            return
+        if type(active) is not bool or type(paused) is not bool:
+            raise ValueError("Hands-free mode requires exact boolean states.")
+        self._hands_free_active = active and self._state.control_active
+        self._hands_free_paused = paused or not self._hands_free_active
+        self._sync_hands_free_control()
 
     def _toggle_local_mute(self):
         if (self._closed or not self._state.control_active

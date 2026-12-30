@@ -398,3 +398,45 @@ class LiveModeTests(unittest.TestCase):
             self.assertIsNone(run.call_args.kwargs["task_request"])
             self.assertIsNone(run.call_args.kwargs["task_cancel"])
             self.assertIsNone(run.call_args.kwargs["task_outcome"])
+
+    def test_actual_control_entry_enables_hands_free_only_with_explicit_model(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from skydive_assist.control_session import ControlSession
+        c=self.controller('unused')
+        c.control_session=ControlSession(authorized=True,approved_apps=('chrome',),allow_provider_frames=True)
+        c.control_choices=SimpleNamespace(ttl_seconds=30,allow_hands_free=True,
+            hands_free_model_path=r'C:\LocalModel',allow_local_receipt_speech=False)
+        with patch.dict('os.environ',{'GEMINI_API_KEY':'synthetic-not-real-key'}),patch('skydive_assist.concurrent_controller.run_live') as run:
+            self.assertTrue(c.live(control=True));c.media_worker.join(2)
+            self.assertFalse(c.media_worker.is_alive());run.assert_called_once()
+            self.assertIs(run.call_args.kwargs['hands_free_consent'],True)
+            self.assertEqual(run.call_args.kwargs['hands_free_model'],r'C:\LocalModel')
+            self.assertTrue(run.call_args.kwargs['command_turn'].hands_free)
+            self.assertTrue(callable(run.call_args.kwargs['user_event']))
+            self.assertTrue(callable(run.call_args.kwargs['final_command']))
+            self.assertIsNone(run.call_args.kwargs['task_request'])
+        c=self.controller('unused');c.control_session=ControlSession(authorized=True,approved_apps=('chrome',),allow_provider_frames=True)
+        c.control_choices=SimpleNamespace(ttl_seconds=30,allow_hands_free=True,hands_free_model_path=None,allow_local_receipt_speech=False)
+        c._show_error=Mock()
+        with patch.dict('os.environ',{'GEMINI_API_KEY':'synthetic-not-real-key'}),patch('skydive_assist.concurrent_controller.run_live') as run:
+            self.assertFalse(c.live(control=True));run.assert_not_called();c._show_error.assert_called_once()
+
+    def test_hands_free_pause_revokes_exact_pending_native_and_voice_authority(self):
+        from skydive_assist.control_session import ControlSession
+        from skydive_assist.command_turn import CommandTurn
+        from tests.test_hands_free import candidate
+        c=self.controller('unused');c.control_session=ControlSession(authorized=True,approved_apps=('chrome',),allow_provider_frames=True)
+        c.control_final_pending=None;c.bar=Mock();c.voice_revision=0;c.cancel=threading.Event();c.latest=None;c.correction=False
+        c.media_lease=c.coordinator.start('media');c.command_turn=CommandTurn(final_capture=True,hands_free=True)
+        cap=candidate(c.command_turn);item=cap.take_candidate();self.assertTrue(c.command_turn.confirm_handsfree_candidate(item.revision,item.pcm,'cloudy'))
+        while (evt:=c.command_turn.next_wire()) is not None:c.command_turn.sent(evt)
+        sealed=c.command_turn.take_sealed();self.assertTrue(c.command_turn.complete_final(sealed,'Chrome kholo'))
+        cmd=c.control_session.begin_command('Chrome kholo',1,item.revision,voice_current=lambda:c.command_turn.valid_final(item.revision,'Chrome kholo'))
+        action=c.coordinator.start('action')
+        self.assertTrue(c.control_hands_free_pause(True))
+        self.assertTrue(action.cancel.is_set());self.assertFalse(c.control_session.current(cmd))
+        self.assertFalse(c.command_turn.valid_final(item.revision));self.assertTrue(c.command_turn.hands_free_paused)
+        c.bar.clear_control_result.assert_called()
+        self.assertTrue(c.control_hands_free_pause(False));self.assertFalse(c.command_turn.hands_free_paused)
+        self.assertEqual(c._command_press(),'break') # Hold unavailable in this explicit hands-free session

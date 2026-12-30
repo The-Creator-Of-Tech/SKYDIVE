@@ -36,11 +36,25 @@ jobs:
         with:
           python-version: '3.12'
       - shell: pwsh
-        run: ./install.ps1
+        run: ./install.ps1 -Voice
       - name: Actual local Windows SAPI fixed receipt memory synthesis (not audible proof)
         env:
           AERO_TEST_LOCAL_RECEIPT_SAPI: "1"
         run: ./.venv/Scripts/python.exe -m unittest discover -s tests -p test_local_receipt_speech.py -v
+      - name: Actual offline Vosk wake recognition with fixed generated audio (not microphone or provider proof)
+        shell: pwsh
+        run: |
+          # Public Alpha Cephei Apache-2.0 model; exact archive checksum
+          # cross-checked against Fedora's upstream model package review.
+          $root=Join-Path $env:RUNNER_TEMP 'aero-wake-model'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $archive=Join-Path $root 'vosk-model-small-en-us-0.15.zip'
+          Invoke-WebRequest -Uri 'https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498') { throw 'Reviewed offline Vosk model checksum mismatch.' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $env:AERO_TEST_HANDS_FREE_VOSK_MODEL=Join-Path $root 'vosk-model-small-en-us-0.15'
+          ./.venv/Scripts/python.exe -m unittest discover -s tests -p test_hands_free.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Actual offline wake test failed; do not claim acoustic acceptance.' }
 
   windows-legacy-regression:
     # Historical practice fixtures are retained and their real failures are

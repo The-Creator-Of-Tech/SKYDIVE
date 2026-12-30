@@ -66,6 +66,35 @@ an old receipt. Installed voice/audio availability and actual audible output
 are not guaranteed; the local Result panel remains authoritative.
 The separate legacy Live review workflow is still available.
 
+Optional **hands-free wake-address control** is a separate default-off consent.
+Install the optional local Vosk runtime (`install.ps1 -Voice` for source installs;
+the Windows package already contains Vosk). Download an offline model from the
+[official Vosk model list](https://alphacephei.com/vosk/models) and extract it.
+For example, `vosk-model-small-en-us-0.15` is a 40 MB Apache-2.0 model; the
+reviewed official archive SHA256 is
+`30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498`
+([upstream archive checksum review](https://bugzilla.redhat.com/show_bug.cgi?id=2446523)).
+Choose the extracted local folder containing `am` in the Control consent dialog.
+No model is automatically downloaded by the running app, and the local model
+path is never transmitted. Missing/unsupported models block hands-free mode;
+End control and arm the separate Hold mode. The selected model's acoustic
+accuracy, accent/language compatibility and wake recognition are not guaranteed.
+
+In a private setting, deliberately begin each finite request with **Cloudy**
+or **Aero**, e.g. “Cloudy, open Chrome.” Microphone samples are processed by
+local bounded VAD and the offline recognizer. Only completed clips where that
+recognizer detects a high-confidence leading wake word are sent to Gemini Live
+and the separate independent terminal ASR. Both recognizers must agree on
+that exact prefix; the scope receives the remaining exact finalized command.
+Unaddressed speech is not uploaded by this route and cannot authorize actions.
+This is not speaker authentication or guaranteed TV/replay/false-wake immunity.
+A new detected local utterance can conservatively cancel old work even if it
+later fails wake recognition. Pause mic discards pending local capture and
+revokes outstanding authority; pause during a pending upload may end the
+session. Stop closes audio. The single speaker/microphone quiet gate rejects
+known overlapping/echo playback. Already submitted audio cannot be recalled.
+Use Hold mode when acoustic recognition or background privacy is uncertain.
+
 The held audio is sent to Gemini Live and a separate one-shot recognition
 request over the exact locally sealed turn. Final recognition must complete
 before planning; partial/ambient/model-output speech never acts. The selected

@@ -27,6 +27,9 @@ from .workspace_output import validate_parts
 APPS = frozenset({"chrome", "notepad"})
 KINDS = frozenset({"launch", "search", "open_link", "summarize", "draft", "save", "structural", "switch"})
 STRUCTURAL = frozenset({"scroll", "expand", "collapse", "focus", "wait"})
+# This extra operation is available only through the separate selected-app
+# semantic broker, never through the generic browser/document permit lane.
+SELECTED_STRUCTURAL = STRUCTURAL | {"select"}
 MAX_COMMANDS = 20
 MAX_ACTIONS = 64
 MAX_TTL = 1800
@@ -50,6 +53,7 @@ class ControlCommand:
     search_query: str | None = field(default=None, repr=False)
     read_only: bool = False
     ordinal_only: bool = False
+    reference_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,8 +127,28 @@ def _norm(text):
     return " ".join(text.casefold().split())
 
 
+def _addressed_text(text):
+    """Remove only bounded direct address/politeness, never mutate provenance."""
+    return re.sub(r"^\s*(?:(?:hey\s+)?(?:cloudy|skydive|sky dive|aero|bro)\b[ ,:]+)+", "",text,flags=re.I)
+
+
 def _word(text, words):
     return any(re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", text) for word in words)
+
+
+def selected_structural_kinds(command):
+    """Explicit operation vocabulary; local broker chooses actual controls."""
+    if (type(command) is not ControlCommand or command.read_only or command.ordinal_only or
+            command.reference_only or command.search_query is not None):
+        return ()
+    heard=_norm(command.transcript)
+    words={"scroll":("scroll","स्क्रॉल"),"expand":("expand","विस्तार"),
+           "collapse":("collapse","सिकोड़ो"),"focus":("focus","फोकस"),
+           "wait":("wait","इंतजार")}
+    allowed=[kind for kind,aliases in words.items() if _word(heard,aliases)]
+    if _word(heard,("tab","टैब")) and _word(heard,("select","choose","switch","open","kholo","chuno","खोलो","चुनो")):
+        allowed.append("select")
+    return tuple(allowed)
 
 
 def _contains_literal(text, literal):
@@ -172,9 +196,9 @@ def _imperative(text):
     n=re.sub(r"^(?:i want you to|can you please)\s+","",n)
     if re.match(r"^(?:i|we|you|he|she|they|someone|suppose|maybe|perhaps|if|when|agar|maan lo|मान लो|मैंने|maine)\b",n):
         return False
-    if re.match(r"^(?:open|launch|start|search|find|google|click|select|scroll|expand|collapse|focus|wait|switch|show|summarize|explain|write|type|draft|save|change)\b",n):
+    if re.match(r"^(?:open|launch|start|search|find|google|click|select|choose|scroll|expand|collapse|focus|wait|switch|show|summarize|explain|write|type|draft|save|change)\b",n):
         return True
-    if re.search(r"(?:\b(?:kholo|khol|khol do|karo|kar do|kariye|likho|likh do|samjhao|dhundo|dhundho|dekhao|dikhao|खोलो|खोल दो|करो|कर दो|लिखो|लिख दो|समझाओ|ढूंढो|खोजो|दिखाओ|सेव करो))$",n):
+    if re.search(r"(?:\b(?:kholo|khol|khol do|karo|kar do|kariye|likho|likh do|samjhao|dhundo|dhundho|dekhao|dikhao|chuno|खोलो|खोल दो|करो|कर दो|लिखो|लिख दो|समझाओ|ढूंढो|खोजो|दिखाओ|चुनो|सेव करो))$",n):
         return True
     return correction and bool(re.match(r"^(?:mujhe|मुझे)\s+.+\s+(?:chahiye|चाहिए)$",n))
 
@@ -200,8 +224,26 @@ def _read_only_request(text):
 def _mixed_read_only(text):
     # A description request must not smuggle an additional action through the
     # ordinary imperative branch. Mixed objectives can use separate turns.
-    for match in re.finditer(r"\s+(?:and(?:\s+then)?|then|aur|और|phir|फिर)\s+|;",text,re.I):
-        if _read_only_request(text[:match.start()]):
+    for match in re.finditer(r"\s+(?:and(?:\s+then)?|then|aur|और|phir|फिर)\s+|[;,.!?]",text,re.I):
+        if text[match.end():].strip() and _read_only_request(text[:match.start()]):
+            return True
+    return False
+
+
+def _reference_request(text):
+    """Explicit deictic visible-link reference, without target authority."""
+    n=_norm(_addressed_text(text)).strip(" .!")
+    n=re.sub(r"^(?:(?:please|kindly|ab|now|कृपया|अब)\b[ ,:]+)+","",n)
+    return bool(re.fullmatch(r"(?:open|click) (?:this|that)(?: (?:one|result|link))?|"
+        r"(?:is|ye|yeh|us|wo|woh)(?: (?:wala|waala|result|link|one))? (?:kholo|khol do|open karo|click karo)|"
+        r"(?:isko|usko|ise|use) (?:kholo|khol do|open karo)|"
+        r"(?:इस|उस|ये|वो|यह|वह)(?: (?:वाला|लिंक|रिजल्ट|नतीजा))? (?:खोलो|खोल दो)|"
+        r"(?:इसे|उसे|इसको|उसको) (?:खोलो|खोल दो)",n))
+
+
+def _mixed_reference(text):
+    for match in re.finditer(r"\s+(?:and(?:\s+then)?|then|aur|और|phir|फिर)\s+|[;,.!?]",text,re.I):
+        if text[match.end():].strip() and _reference_request(text[:match.start()]):
             return True
     return False
 
@@ -266,7 +308,7 @@ def _positive(text):
     # Deliberate hold-to-command is not a guarantee that a conversational
     # hello, arbitrary quotation, or ambient phrase was a desktop objective.
     return _word(normalized,("open","launch","start","kholo","khol","खोलो","खोल","search","find","google","सर्च","खोज","ढूंढ","dhundo","dhundho",
-        "click","select","scroll","expand","collapse","focus","wait","switch","show","summarize","summary","explain","samjhao","सारांश","समझाओ",
+        "click","select","choose","chuno","चुनो","scroll","expand","collapse","focus","wait","switch","show","summarize","summary","explain","samjhao","सारांश","समझाओ",
         "write","type","draft","likh","likho","लिख","लिखो","टाइप","save","सेव","सहेज","सहेजो","chahiye","चाहिए","instead","actually","change"))
 
 
@@ -549,13 +591,18 @@ class ControlSession:
                 self._revoke_locked()
             return False
 
-    def reserve_structural(self, command, steps=1):
+    def reserve_structural(self, command, steps=1, *, kind:str, role:str, label:str=""):
         """Trusted selected-target broker reserves independently bounded steps."""
+        from .agent_session import SCROLL_ROLES, EXPAND_ROLES, FOCUS_ROLES, ROLES
+        role_sets={"scroll":SCROLL_ROLES,"expand":EXPAND_ROLES,"collapse":EXPAND_ROLES,
+                   "focus":FOCUS_ROLES,"wait":ROLES,"select":frozenset({"tab-item"})}
         with self._lock:
             if (not self._selected_structural or not self.allow_provider_frames or
-                    not self._current_locked(command) or command.search_query is not None or command.read_only or command.ordinal_only or
+                    not self._current_locked(command) or command.search_query is not None or command.read_only or command.ordinal_only or command.reference_only or
                     self._pending is not None or type(steps) is not int or steps != 1 or
-                    self._actions >= self.max_actions):
+                    self._actions >= self.max_actions or type(kind) is not str or kind not in selected_structural_kinds(command) or
+                    not _plain(role,32) or role not in role_sets.get(kind,()) or not _plain(label,500,empty=True) or
+                    (kind=="select" and (role!="tab-item" or not label or not _contains_literal(command.transcript,label)))):
                 raise Rejected("No current selected structural operation budget.")
             self._actions += 1
             return command.cancel
@@ -564,7 +611,7 @@ class ControlSession:
         """Consume one selected-app description step; never native authority."""
         with self._lock:
             if (not self.selected_structural or not self.allow_provider_frames or
-                    not self._current_locked(command) or not command.read_only or command.ordinal_only or self._observation_reserved or
+                    not self._current_locked(command) or not command.read_only or command.ordinal_only or command.reference_only or self._observation_reserved or
                     command.search_query is not None or self._pending is not None or
                     self._actions >= self.max_actions):
                 raise Rejected("No current selected read-only observation budget.")
@@ -575,7 +622,7 @@ class ControlSession:
     def reserve_disambiguation(self, command):
         """One local visible-link clarification, never rank or navigation."""
         with self._lock:
-            if (not self._current_locked(command) or not command.ordinal_only or command.read_only or
+            if (not self._current_locked(command) or not (command.ordinal_only or command.reference_only) or command.read_only or
                     command.search_query is not None or self._observation_reserved or
                     "chrome" not in self.approved_apps or not self._browser_url or
                     not self._identities.get("chrome") or self._pending is not None or
@@ -608,26 +655,28 @@ class ControlSession:
                 valid=voice_current() is True
             except Exception:
                 valid=False
-            read_only=_read_only_request(transcript)
-            direct_query=_direct_search_query(transcript)
-            correction_query=_correction_query(transcript)
+            interpreted=_addressed_text(transcript)
+            read_only=_read_only_request(interpreted)
+            direct_query=_direct_search_query(interpreted)
+            correction_query=_correction_query(interpreted)
             verified_correction=(correction_query is not None and self._last_search and bool(self._browser_url))
             if verified_correction:
                 direct_query=correction_query
             ordinal_only=(not read_only and direct_query is None and
                           _word(_norm(transcript),("open","kholo","khol","खोलो","खोल","click")) and
                           _word(_norm(transcript),("first","second","third","fourth","fifth","1st","2nd","3rd","4th","5th","1","2","3","4","5","pehla","pehli","dusra","doosra","teesra","पहला","पहली","दूसरा","दूसरी","तीसरा","चौथा","पाँचवाँ")))
-            candidate=_search_candidate(transcript)
-            if (not valid or _private_text(transcript) or _mixed_read_only(transcript) or (read_only and not self.allow_provider_frames) or
-                    (not read_only and not verified_correction and not _imperative(transcript)) or
-                    (not read_only and _indirect(transcript)) or
+            reference_only=(not read_only and direct_query is None and not ordinal_only and _reference_request(interpreted))
+            candidate=_search_candidate(interpreted)
+            if (not valid or _private_text(transcript) or _mixed_read_only(interpreted) or _mixed_reference(interpreted) or (read_only and not self.allow_provider_frames) or
+                    (not read_only and not reference_only and not verified_correction and not _imperative(interpreted)) or
+                    (not read_only and _indirect(interpreted)) or
                     (not read_only and "?" in transcript) or
                     (correction_query is not None and direct_query!=correction_query) or
                     (candidate is not None and not _public_query(candidate[0])) or
-                    (not read_only and direct_query is None and not _positive(transcript))):
+                    (not read_only and not reference_only and direct_query is None and not _positive(interpreted))):
                 raise Rejected("Command is not an exact deliberate authorized ordinary task.")
             command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,
-                self._clock(),secrets.token_hex(24),threading.Event(),direct_query,read_only,ordinal_only)
+                self._clock(),secrets.token_hex(24),threading.Event(),direct_query,read_only,ordinal_only,reference_only)
             self._command=command
             self._voice_current=voice_current
             return command
@@ -663,8 +712,8 @@ class ControlSession:
                     not _plain(title,500,empty=True) or type(ordinal) is not int or not 0<=ordinal<=20):
                 raise Rejected("Invalid or exhausted scoped operation.")
             heard=_norm(command.transcript)
-            if command.ordinal_only:
-                raise Rejected("Ordinal-only request needs local title clarification; rank is not verified.")
+            if command.ordinal_only or command.reference_only:
+                raise Rejected("Ambiguous visible result request needs local title clarification; exact target is not verified.")
             if command.read_only and (app!="chrome" or kind!="summarize"):
                 raise Rejected("Read-only explanation grants no native action authority.")
             if command.search_query is not None and (app!="chrome" or kind not in {"launch","search"}):
@@ -727,7 +776,7 @@ class ControlSession:
                 # No unrestricted clicks, shortcuts or model text. Existing
                 # broker remains responsible for exact control/foreground and
                 # structural effect review. Chrome navigation must use links.
-                ok=(value in STRUCTURAL and not url and not title and ordinal==0 and evidence is None)
+                ok=(value in STRUCTURAL and value in selected_structural_kinds(command) and not url and not title and ordinal==0 and evidence is None)
             elif kind=="switch":
                 appwords=("chrome","क्रोम","browser","ब्राउज़र") if app=="chrome" else ("notepad","note pad","नोटपैड","नोट पैड")
                 ok=(not value and not url and not title and ordinal==0 and evidence is None and _word(heard,appwords) and

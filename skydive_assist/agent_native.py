@@ -71,6 +71,35 @@ def _navigation_app(identity):
     return False
 
 
+def _navigation_label(element, kind, identity, walker, known):
+    """Preserve metadata redaction, except fixed classic Paint navigation labels.
+
+    TabItem can denote a document title. Read no tab names on another app,
+    unknown package, hidden or foreign control, or non-Tab parent. Only the
+    exact English classic ribbon names Home/View may leave this function;
+    unfamiliar/modern Paint layouts remain unlabeled until actually verified.
+    """
+    if kind != 50019:
+        return sem._label(element,kind)
+    if (known is not True or ntpath.basename(identity.executable).casefold() != "mspaint.exe"
+            or not _navigation_app(identity)):
+        return ""
+    try:
+        if (element.CurrentControlType != 50019 or element.CurrentProcessId != identity.pid
+                or sem._uia_bool(element.CurrentIsPassword) or sem._uia_bool(element.CurrentIsOffscreen)
+                or not sem._uia_bool(element.CurrentIsEnabled)):
+            return ""
+        parent=walker.GetParentElement(element)
+        if (not parent or parent.CurrentControlType != 50018 or parent.CurrentProcessId != identity.pid
+                or sem._uia_bool(parent.CurrentIsPassword) or sem._uia_bool(parent.CurrentIsOffscreen)
+                or not sem._uia_bool(parent.CurrentIsEnabled)):
+            return ""
+        label=element.CurrentName
+        return label if type(label) is str and label in {"Home","View"} else ""
+    except Exception:
+        return ""
+
+
 def list_agent_windows():
     """Only existing eligible metadata; no capture, activation, or launch."""
     return sem.list_semantic_windows()
@@ -415,7 +444,7 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
                     raise Rejected("Native navigation controls exceeded their verified bound.")
                 role = _ROLES[kind]
                 bounds = native._bounds(element, geometry)
-                name = sem._label(element, kind)
+                name = _navigation_label(element,kind,self.identity,walker,known)
                 uid = "ui-" + sha256(repr(runtime).encode("ascii")).hexdigest()[:24]
                 caps, expanded, selected, vertical, horizontal, focused, toggled, patterns = _capabilities(element, module, role, allow, structural_only=structural_only)
                 pointer = None
@@ -474,7 +503,7 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
                     or sem._uia_bool(element.CurrentIsPassword) or sem._uia_bool(element.CurrentIsOffscreen)
                     or not sem._uia_bool(element.CurrentIsEnabled) or native._bounds(element, geometry) != control.bounds
                     or _ROLES.get(element.CurrentControlType) != control.role
-                    or sem._label(element, element.CurrentControlType) != control.name):
+                    or _navigation_label(element,element.CurrentControlType,self.identity,walker,known) != control.name):
                     raise Rejected("Native navigation control changed.")
                 native_handle = element.CurrentNativeWindowHandle
                 if type(native_handle) is not int or native_handle < 0 or (native_handle and (

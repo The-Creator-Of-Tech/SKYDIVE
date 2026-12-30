@@ -182,6 +182,29 @@ class FloatingStateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bar.set_local_receipt_voice(1,False)
 
+    def test_hands_free_pause_request_never_creates_mic_permission(self):
+        seen=[]
+        bar=f.FloatingBar.__new__(f.FloatingBar)
+        bar._closed=False
+        bar._state=f._BarState()
+        bar._held_input=None
+        bar._callbacks={"hands_free_pause":lambda val:seen.append(val)}
+        bar.set_hands_free(True,False)
+        self.assertFalse(bar._hands_free_active)
+        self.assertFalse(bar._toggle_hands_free_pause())
+        bar._state.control_active=True
+        bar.set_hands_free(True,False)
+        bar._toggle_hands_free_pause()
+        self.assertEqual(seen,[True])
+        self.assertFalse(bar._hands_free_paused)
+        bar.set_hands_free(True,True)
+        bar._toggle_hands_free_pause()
+        self.assertEqual(seen,[True,False])
+        bar.set_hands_free(False,False)
+        self.assertFalse(bar._toggle_hands_free_pause())
+        with self.assertRaises(ValueError):
+            bar.set_hands_free(1,False)
+
     def test_waveform_display_is_monotonic_scaling_of_real_samples(self):
         levels = [0, .002, .02, .1, .5, 1]
         heights = [f._meter_half_height(level) for level in levels]
@@ -330,6 +353,45 @@ class NativeFloatingTests(unittest.TestCase):
         other.set_control_session(False)
         self.root.update()
         self.assertFalse(other.local_mute_button.winfo_viewable())
+
+    def test_actual_hands_free_pause_is_visible_even_during_work_and_no_auto_start(self):
+        def record(name):
+            return lambda *args:self.events.append((name,args))
+        other=f.FloatingBar(self.root,record("submit"),record("mic"),record("stop"),
+                            record("settings"),record("restore"),record("capture"),record("live"),
+                            on_control=record("control"),on_hands_free_pause=record("pause"))
+        def close():
+            if not other._closed:
+                other.set_control_session(False)
+                other.set_status("Stopped","stopped")
+                other.close()
+        self.addCleanup(close)
+        other.show()
+        other.set_control_session(True)
+        self.root.update()
+        self.assertFalse(other.hands_free_button.winfo_viewable())
+        self.assertTrue(other._buttons["live"].winfo_viewable())
+        self.assertEqual(self.events,[])
+        other.set_hands_free(True,False)
+        other.set_status("Working","acting")
+        self.root.update()
+        self.assertTrue(other.hands_free_button.winfo_viewable())
+        self.assertFalse(other._buttons["live"].winfo_viewable())
+        self.assertEqual(other.hands_free_button.cget("text"),"Pause mic")
+        self.assertTrue(other._buttons["stop"].winfo_viewable())
+        self.assertTrue(other.control_button.winfo_viewable())
+        self.assertTrue(other.privacy_label.winfo_viewable())
+        other.hands_free_button.invoke()
+        self.assertEqual(self.events,[("pause",(True,))])
+        self.assertEqual(other.hands_free_button.cget("text"),"Pause mic")
+        other.set_hands_free(True,True)
+        other.hands_free_button.invoke()
+        self.assertEqual(self.events[-1],("pause",(False,)))
+        self.assertEqual(other.hands_free_button.cget("text"),"Resume mic")
+        other.set_control_session(False)
+        self.root.update()
+        self.assertFalse(other.hands_free_button.winfo_viewable())
+        self.assertTrue(other._buttons["live"].winfo_viewable())
 
     def test_native_held_control_only_visible_while_grant_active(self):
         def record(name):

@@ -26,6 +26,7 @@ from .session import Rejected
 from .command_turn import CommandTurn
 from .remote_dictation import COMMAND_TRANSCRIPT_MODEL, transcribe_command_pcm
 from .local_receipt_speech import ReceiptSpeechStatus, SpeechReceipt, synthesize_receipt
+from .hands_free import LocalWakeCapture, load_wake_model, recognize_wake, strip_wake
 from .conversation_receipt import ConversationReceipt, receipt_fields
 from .voice_activity import LocalVoiceActivity, append_review_fragment, has_review_words, is_stop_only
 
@@ -43,6 +44,8 @@ _FRAME_SLOT = threading.Lock()
 # No queued/flooded ASR requests or overlapping worker after Stop.
 _COMMAND_ASR_SLOT = threading.Lock()
 _LOCAL_RECEIPT_WORKER_SLOT = threading.Lock()
+_WAKE_WORKER_SLOT = threading.Lock()
+_WAKE_LOAD_SLOT = threading.Lock()
 COMMAND_ASR_TIMEOUT = 28.
 MAX_MESSAGE_BYTES = 1_048_576
 MAX_TRANSCRIPT_CHARS = 1024
@@ -349,12 +352,13 @@ def _audio_module():
 class _Audio:
     """Bounded callback buffers; no blocking device reads in the async loop."""
 
-    def __init__(self, sd, stop, meter=None, command_turn=None, local_activity=None):
+    def __init__(self, sd, stop, meter=None, command_turn=None, local_activity=None, wake_capture=None):
         self.sd = sd
         self.stop = stop
         self.meter = meter
         self.command_turn = command_turn
         self.local_activity = local_activity
+        self.wake_capture = wake_capture
         self.closed = threading.Event()
         self.failed = threading.Event()
         self.failure = "microphone_overflow"
@@ -380,7 +384,9 @@ class _Audio:
             data=bytes(indata)
             if self.local_activity is not None:
                 self.local_activity.feed(data)
-            if self.command_turn is None:
+            if self.wake_capture is not None:
+                self.wake_capture.feed(data)  # entirely local until offline wake matched
+            elif self.command_turn is None:
                 self.mic.put_nowait(data)
             else:
                 self.command_turn.capture(data)  # idle samples discarded locally
@@ -547,6 +553,8 @@ class _Audio:
 
     def close(self):
         self.closed.set()
+        if self.wake_capture is not None:
+            self.wake_capture.close()
         if self.local_activity is not None:
             self.local_activity.close()
         # Abort, rather than waiting to play buffered audio, on every exit.
@@ -826,6 +834,10 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
                     return
                 try:
                     text = recognizer(model, turn.pcm, cancel, consent=True, expected_key=key)
+                    if turn.wake is not None:
+                        # Independent provider final transcription must agree
+                        # with the already verified offline leading wake word.
+                        text = strip_wake(text,turn.wake)
                     value = (True, text)
                 except Exception:
                     # Neither provider exceptions nor audio/text escape
@@ -872,6 +884,86 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
         else:
             if not cancelled.is_set() and gate.reject_final(sealed):
                 _emit(emit, "Held command recognition timed out; no task authorized.")
+
+
+def _load_local_wake(directory,stop):
+    """Bound startup wait and do not accumulate hung decoder workers."""
+    if not _WAKE_LOAD_SLOT.acquire(blocking=False):
+        raise Rejected("A previous offline wake model is still loading. Use Hold mode.")
+    output=queue.Queue(maxsize=1)
+    def run():
+        try:
+            try: value=load_wake_model(directory)
+            except Exception: value=None
+            if not stop.is_set():output.put_nowait(value)
+        finally:
+            _WAKE_LOAD_SLOT.release()
+    try:
+        threading.Thread(target=run,name="aero-offline-wake-load",daemon=True).start()
+    except BaseException:
+        _WAKE_LOAD_SLOT.release();raise
+    deadline=time.monotonic()+20.
+    while not stop.is_set() and time.monotonic()<deadline:
+        try:value=output.get(timeout=.05)
+        except queue.Empty:continue
+        if value is not None:return value
+        break
+    raise Rejected("Offline wake model unavailable or cancelled. Use Hold mode.")
+
+
+async def _local_wake_turns(capture,gate,stop,model,user_event,emit,recognizer=None):
+    """Local VAD is revoke-only; offline wake verification precedes any upload."""
+    if recognizer is None:recognizer=recognize_wake
+    current=None
+    result=None
+    deadline=0.
+    class CandidateStop:
+        def __init__(self,revision):self.revision=revision
+        def is_set(self):return stop.is_set() or not gate.pending_handsfree_candidate(self.revision)
+    while not stop.is_set() and not gate.closed:
+        onset=capture.take_onset()
+        if onset is not None and not gate.hands_free_paused:
+            # Probable local onset only revokes old work. It cannot create a
+            # new action (including ambient or background conversations).
+            user_event(LiveUserEvent("onset"))
+        if current is not None:
+            if not gate.pending_handsfree_candidate(current.revision):
+                current=result=None
+            elif time.monotonic()>=deadline:
+                gate.reject_handsfree_candidate(current.revision)
+                current=result=None
+            else:
+                try:wake=result.get_nowait()
+                except queue.Empty:wake=False
+                if wake is not False:
+                    if not gate.confirm_handsfree_candidate(current.revision,current.pcm,wake):
+                        gate.reject_handsfree_candidate(current.revision)
+                    else:
+                        _emit(emit,"Hands-free microphone active: addressed command locally matched.")
+                    current=result=None
+        candidate=capture.take_candidate()
+        if candidate is not None and gate.pending_handsfree_candidate(candidate.revision):
+            if not _WAKE_WORKER_SLOT.acquire(blocking=False):
+                gate.reject_handsfree_candidate(candidate.revision)
+            else:
+                result=queue.Queue(maxsize=1)
+                current=candidate
+                deadline=time.monotonic()+8.
+                cancel=CandidateStop(candidate.revision)
+                def run(clip=candidate,sink=result,cancellation=cancel):
+                    try:
+                        try:wake=recognizer(model,clip.pcm,cancellation)
+                        except Exception:wake=None
+                        if not cancellation.is_set():sink.put_nowait(wake)
+                    finally:
+                        _WAKE_WORKER_SLOT.release()
+                try:
+                    threading.Thread(target=run,name="aero-offline-wake",daemon=True).start()
+                except BaseException:
+                    _WAKE_WORKER_SLOT.release()
+                    gate.reject_handsfree_candidate(candidate.revision)
+                    raise
+        await asyncio.sleep(.02)
 
 
 async def _local_receipts(audio, gate, stop, source, emit, synthesizer=None):
@@ -1293,7 +1385,7 @@ def _setup_profile(frame, user_event, task_lane=None, command_turn=None):
         "+transcription" if user_event is not None else "") + ("+task-review" if task_lane is not None else "") + ("+sealed-command" if command_turn is not None and command_turn.final_capture else "+hold-command" if command_turn is not None else "")
 
 
-async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None, final_command=None, command_model=None, local_receipt=None):
+async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None, final_command=None, command_model=None, local_receipt=None, wake_model=None):
     if stop.is_set():
         return
     stage = "connect"
@@ -1347,7 +1439,8 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
             # Only the explicitly opted-in reviewed-voice profile gets this
             # local revoke-only detector. Hold mode already cancels at press.
             detector = LocalVoiceActivity() if user_event is not None and command_turn is None else None
-            audio = _Audio(sd, stop, meter, command_turn, detector)
+            wake_capture=LocalWakeCapture(command_turn) if wake_model is not None else None
+            audio = _Audio(sd, stop, meter, command_turn, detector,wake_capture)
             workers = []
             try:
                 audio.open()
@@ -1370,8 +1463,13 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                     _emit(emit, "Live guidance active: microphone opened; one approved app image sent.")
                 if stop.is_set():
                     return
+                if wake_capture is not None:
+                    _emit(emit,"Hands-free microphone active: local wake matching; only addressed clips may be uploaded.")
                 workers = [asyncio.create_task(_microphone(ws, audio, stop, progress, emit, user_event, command_turn)),
                            asyncio.create_task(_speaker(ws, audio, stop, emit, progress, user_event, task_lane, command_turn))]
+                if wake_capture is not None:
+                    workers.append(asyncio.create_task(_local_wake_turns(
+                        wake_capture,command_turn,stop,wake_model,user_event,emit)))
                 if detector is not None:
                     workers.append(asyncio.create_task(_local_voice_activity(detector, stop, progress, user_event)))
                 if final_command is not None:
@@ -1411,9 +1509,9 @@ async def _stopper(stop, seconds):
         await asyncio.sleep(0.02)
 
 
-async def _run(model, frame, key, stop, emit, seconds, sd, frame_source, meter=None, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None, final_command=None, command_model=None, local_receipt=None):
+async def _run(model, frame, key, stop, emit, seconds, sd, frame_source, meter=None, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None, final_command=None, command_model=None, local_receipt=None, wake_model=None):
     progress = _Progress()
-    session = asyncio.create_task(_session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model, local_receipt))
+    session = asyncio.create_task(_session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model, local_receipt, wake_model))
     watcher = asyncio.create_task(_stopper(stop, seconds))
     try:
         done, _ = await asyncio.wait((session, watcher),
@@ -1457,7 +1555,9 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
              final_command: Callable[[FinalVoiceCommand], bool] | None = None,
              command_model: str | None = None,
              final_consent: bool = False,
-             local_receipt: Callable[[], LocalReceiptRequest | None] | None = None) -> None:
+             local_receipt: Callable[[], LocalReceiptRequest | None] | None = None,
+             hands_free_model: str | None = None,
+             hands_free_consent: bool = False) -> None:
     """Run on a worker thread, after explicit one-session remote/media consent.
 
     Optional user_event additionally requires explicit transcription consent.
@@ -1490,6 +1590,15 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
     current session lease and separately authorized low-risk scope on dispatch.
     A new local hold, Stop or session cancellation invalidates old results.
     No ambient, playback, screen or conversation history goes to the ASR request.
+    An explicit alternative hands-free profile requires an installed offline
+    Vosk model, local wake consent and a local onset revocation callback.
+    It continuously processes bounded mic snippets locally; only a finite
+    clip whose first word locally matches Cloudy/Aero is sent to Gemini twice.
+    Independent final ASR must recognize the same leading wake; only its
+    exact remaining transcript is submitted. False wake activations, replay,
+    bystanders and pronunciation errors remain possible: not speaker auth.
+    Playback and quiet recovery suppress local capture; no acoustic echo
+    cancellation or hands-free conversational overlap is claimed.
     Optional local_receipt is a nonblocking fixed-status-only source enabled
     by explicit local UI consent. It uses an installed supported English
     Windows voice and the same audio output callback, not Gemini or another
@@ -1549,6 +1658,13 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
         elif command_turn is not None and (type(command_turn) is not CommandTurn or command_turn.closed
                 or not callable(task_request) or not callable(task_cancel) or not callable(user_event)):
             raise _failure("command_capture", "local", "Hold-to-command requires the actual scoped local review callbacks.")
+        handsfree = (hands_free_model is not None or hands_free_consent is not False
+                      or (type(command_turn) is CommandTurn and command_turn.hands_free))
+        if handsfree and (not final_mode or not command_turn.hands_free
+                or hands_free_consent is not True or type(hands_free_model) is not str
+                or not callable(user_event)):
+            raise _failure("command_capture","local","Hands-free requires explicit local wake consent, offline Vosk model and revocation callback.")
+        wake_model = None
         task_lane = _TaskLane(task_request, task_cancel, task_outcome, command_turn=command_turn) if task_request is not None else None
         if screen_guard is not None and (frame is None or not callable(screen_guard)):
             raise _failure("screen_scope", "local", "Screen authorization guard requires an approved image.")
@@ -1584,9 +1700,11 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
         except (ImportError, OSError):
             raise _failure("audio_dependency", "local",
                            "Live audio support is unavailable. Reinstall Aero and check Windows audio support.") from None
+        if handsfree:
+            wake_model=_load_local_wake(hands_free_model,stop)
         _emit(emit, "Connecting to Gemini Live. Stop cancels this session.")
         try:
-            asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source, meter, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model, local_receipt))
+            asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source, meter, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model, local_receipt, wake_model))
         except Rejected:
             raise
         except Exception:

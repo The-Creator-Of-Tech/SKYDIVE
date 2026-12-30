@@ -441,7 +441,7 @@ class ConcurrentDesktopController(DesktopController):
             if presented is not True:
                 return False
             status=ReceiptSpeechStatus.EXPLANATION_READY
-        elif result.verified_actions and all(x in {"launch","search","open_link","draft","save","scroll","expand","collapse","focus","wait","switch"} for x in result.verified_actions):
+        elif result.verified_actions and all(x in {"launch","search","open_link","draft","save","scroll","expand","collapse","focus","wait","switch","select"} for x in result.verified_actions):
             status=ReceiptSpeechStatus.VERIFIED_STEPS
         else:
             return False
@@ -587,6 +587,34 @@ class ConcurrentDesktopController(DesktopController):
             self.pending_voice_task=None
         self._revoke_screen()
 
+    def control_hands_free_pause(self,paused):
+        """Visible local mic processing pause/resume; never a model gesture."""
+        from .live_guidance import LiveUserEvent
+        gate=getattr(self,"command_turn",None)
+        scope=getattr(self,"control_session",None)
+        lease=getattr(self,"media_lease",None)
+        if (type(paused) is not bool or scope is None or scope.remaining_seconds<=0
+                or gate is None or gate.closed or not getattr(gate,"hands_free",False)
+                or not self.coordinator.current(lease) or self.stop_requested):
+            return False
+        if paused:
+            self._cancel_local_receipt()
+        accepted=gate.set_hands_free_paused(paused)
+        if paused:
+            # Revoke even if an already in-flight provider upload means the
+            # gate had to close the entire session; no audio is recalled.
+            scope.revoke_command()
+            self.control_final_pending=None
+            self._on_user_event(lease,LiveUserEvent("onset"))
+            if hasattr(self.bar,"clear_control_result"):
+                self.bar.clear_control_result()
+        if gate.closed:
+            scope.close()
+            self.coordinator.cancel_media()
+            self._display("paused","Hands-free session ended after pause. Arm a new session to resume.")
+        self._compose()
+        return accepted is True
+
     def _command_press(self):
         """Trusted local button interaction, never reachable from model tools.
 
@@ -597,7 +625,7 @@ class ConcurrentDesktopController(DesktopController):
         self._cancel_local_receipt()  # even a press refused due to recent playback revokes queued local PCM
         gate=getattr(self,"command_turn",None)
         lease=getattr(self,"media_lease",None)
-        if (gate is None or gate.closed or not self.coordinator.current(lease)
+        if (gate is None or gate.closed or getattr(gate,"hands_free",False) or not self.coordinator.current(lease)
                 or getattr(self,"command_revision",None) is not None):
             return "break"
         scope=getattr(self,"control_session",None)
@@ -650,6 +678,16 @@ class ConcurrentDesktopController(DesktopController):
     def _on_user_event(self,lease,event):
         from .live_guidance import LiveUserEvent
         if type(event) is LiveUserEvent and self.coordinator.current(lease) and event.kind in {"onset","reset_review"}:
+            gate=getattr(self,"command_turn",None)
+            scope=getattr(self,"control_session",None)
+            if lease is self.media_lease and scope is not None and gate is not None and getattr(gate,"hands_free",False):
+                # Local VAD onset may conservatively cancel an old task even
+                # when the later candidate is not addressed. It never grants
+                # a new action or sends unaddressed PCM. Clear UI on UI thread.
+                self._cancel_local_receipt()
+                scope.revoke_command()
+                self.control_final_pending=None
+                self.media_events.put((lease,"control_reset",None))
             with self.proposal_lock:
                 stale_proposal=self.proposal
                 had_proposal=bool(self.proposal or self.displayed_proposal or self.pending_voice_task)
@@ -954,7 +992,13 @@ class ConcurrentDesktopController(DesktopController):
                 return False
             lease=self.coordinator.start("media")
         from .command_turn import CommandTurn
-        command_gate=CommandTurn(final_capture=control) if deliberate else None
+        hands_free=bool(control and getattr(self.control_choices,"allow_hands_free",False) is True)
+        hands_free_model=getattr(self.control_choices,"hands_free_model_path",None) if hands_free else None
+        if hands_free and (type(hands_free_model) is not str or not hands_free_model):
+            self.coordinator.finish(lease)
+            self._show_error("Hands-free requires a locally selected extracted offline Vosk model; no microphone opened.")
+            return False
+        command_gate=CommandTurn(final_capture=control,hands_free=hands_free) if deliberate else None
         control_scope=getattr(self,"control_session",None) if control else None
         self.command_turn=command_gate
         self.command_revision=None
@@ -983,12 +1027,12 @@ class ConcurrentDesktopController(DesktopController):
             except queue.Empty:
                 break
         self.live_session_number+=1
-        self.live_current=f"#{self.live_session_number} Connecting: "+("scoped control" if control else "task review" if task_mode else "transcript only" if transcript else "compatibility voice")
+        self.live_current=f"#{self.live_session_number} Connecting: "+("scoped hands-free control" if hands_free else "scoped control" if control else "task review" if task_mode else "transcript only" if transcript else "compatibility voice")
         self._remember(f"[Live #{self.live_session_number}] New session started; previous entries are historical.")
         meter=AudioMeter()
         self.media_meter=meter
         self.media_phase="connecting"
-        self.media_message=("Connecting: deliberate scoped control." if control else "Connecting: speech review enabled." if transcript
+        self.media_message=("Connecting: local wake and scoped hands-free control." if hands_free else "Connecting: deliberate scoped control." if control else "Connecting: speech review enabled." if transcript
                             else "Connecting: compatibility voice only.")
         def run():
             try:
@@ -1014,11 +1058,13 @@ class ConcurrentDesktopController(DesktopController):
                 from .remote_dictation import COMMAND_TRANSCRIPT_MODEL
                 final_args=({"final_command":lambda dto:self._on_final_command(lease,dto),
                              "command_model":COMMAND_TRANSCRIPT_MODEL,"final_consent":True} if control else {})
+                if hands_free:
+                    final_args.update(hands_free_model=hands_free_model,hands_free_consent=True)
                 if control and getattr(self.control_choices,"allow_local_receipt_speech",False) is True:
                     final_args["local_receipt"]=lambda:self._take_local_receipt(lease,control_scope,command_gate)
                 run_live(LIVE_MODEL,initial,lease.cancel,status,seconds=seconds,
                          frame_source=(lambda:self._frame_source(lease)) if attached else None,
-                         meter=meter,user_event=(lambda event:self._on_user_event(lease,event)) if transcript else None,
+                         meter=meter,user_event=(lambda event:self._on_user_event(lease,event)) if transcript or hands_free else None,
                          allow_paused_frames=attached,
                          screen_guard=(lambda png:self._screen_delivery(lease,png)) if attached else None,
                          task_request=(lambda req:self._on_task_request(lease,req)) if task_mode else None,
@@ -1054,8 +1100,9 @@ class ConcurrentDesktopController(DesktopController):
         self._current_labels()
         busy=self._media_busy()
         gate=getattr(self,"command_turn",None)
+        hands_free=bool(gate is not None and getattr(gate,"hands_free",False))
         if hasattr(self,"panel_command_button"):
-            self.panel_command_button.configure(state="normal" if busy and gate is not None and not gate.closed
+            self.panel_command_button.configure(state="normal" if busy and gate is not None and not gate.closed and not hands_free
                                                and self.media_phase!="connecting" else "disabled")
         active=getattr(self,"control_session",None) is not None
         if hasattr(self.bar,"set_control_session"):
@@ -1063,8 +1110,11 @@ class ConcurrentDesktopController(DesktopController):
         if hasattr(self.bar,"set_local_receipt_voice"):
             authorized=active and self._local_receipt_authorized()
             self.bar.set_local_receipt_voice(authorized=authorized,muted=getattr(self,"local_receipt_muted",True))
+        if hasattr(self.bar,"set_hands_free"):
+            self.bar.set_hands_free(active=active and busy and hands_free and not gate.closed,
+                                    paused=bool(getattr(gate,"hands_free_paused",True)))
         if hasattr(self.bar,"set_control_hold_available"):
-            self.bar.set_control_hold_available(active and busy and gate is not None and not gate.closed and self.media_phase!="connecting")
+            self.bar.set_control_hold_available(active and busy and gate is not None and not gate.closed and not hands_free and self.media_phase!="connecting")
         if not busy:
             if self.kind!="dictation":
                 self.bar.set_media_activity(None,0.)
@@ -1082,6 +1132,9 @@ class ConcurrentDesktopController(DesktopController):
             media_phase=self.media_phase if self.media_phase in {"listening","speaking","connecting"} else "stopping"
             self.bar.set_status(self.media_message,media_phase)
         self.bar.set_privacy("Live cleanup • no new input" if canceled else
+                             ("Local wake paused • no new audio candidate" if getattr(gate,"hands_free_paused",False) else
+                              "Local wake • matched clips + scoped app → Gemini" if self.control_session.allow_provider_frames else
+                              "Local wake • matched clips only → Gemini") if active and hands_free else
                              ("Held speech + scoped app → Gemini" if self.control_session.allow_provider_frames else "Held speech only → Gemini") if active else
                              "Explicit hold only → Gemini" if gate is not None else
                              ("Mic + app → Gemini"+(" • "+getattr(self,"screen_observation_status","") if getattr(self,"screen_observation_status","") and not self.media_task else "")) if not self.screen_revoked else
@@ -1115,6 +1168,9 @@ class ConcurrentDesktopController(DesktopController):
                 self.control_final_pending=(lease,dto,revision)
             elif kind=="control_result":
                 self._accept_control_result(lease,value)
+            elif kind=="control_reset":
+                if hasattr(self.bar,"clear_control_result"):
+                    self.bar.clear_control_result()
             elif kind=="heard":
                 self.heard=value
                 self.displayed_proposal=None

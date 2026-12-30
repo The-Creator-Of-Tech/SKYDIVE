@@ -31,6 +31,8 @@ class ControlSessionChoices:
     domains: tuple[str, ...]
     selected_structural: bool = False
     allow_local_receipt_speech: bool = False
+    allow_hands_free: bool = False
+    hands_free_model_path: str | None = None
 
     @property
     def max_tasks(self):
@@ -60,17 +62,38 @@ def _bounded_int(value, lo, hi):
     return int(value)
 
 
+def _model_dir(path):
+    """UX eligibility only; native speech engine must validate/load independently."""
+    if (type(path) is not str or not 4 <= len(path) <= 500
+            or not all(c.isprintable() for c in path)
+            or not re.match(r"^[A-Za-z]:[\\/]", path)
+            or ":" in path[2:] or ".." in re.split(r"[\\/]",path)):
+        return False
+    try:
+        model_am=os.path.join(path,"am")
+        return (os.path.isdir(path) and os.path.isdir(model_am)
+                and not os.path.islink(path) and not os.path.islink(model_am))
+    except OSError:
+        return False
+
+
 def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   chrome, notepad, hosts, path_exists=os.path.lexists,
                   selected_structural=False, selected_structural_label=None,
-                  allow_local_receipt_speech=False):
+                  allow_local_receipt_speech=False, allow_hands_free=False,
+                  hands_free_model_path=None, model_check=_model_dir):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
     public network eligibility, provider authorization or native scope.
     """
-    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech)):
+    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free)):
         raise Rejected("Invalid authorization choices.")
+    if allow_hands_free:
+        if not model_check(hands_free_model_path):
+            raise Rejected("Choose an existing local extracted Vosk model folder with an am subfolder for hands-free.")
+    else:
+        hands_free_model_path = None
     if not voice:
         raise Rejected("Explicitly allow deliberate held-command speech before arming.")
     if selected_structural and not _eligible_label(selected_structural_label):
@@ -99,7 +122,8 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  _bounded_int(commands, 1, 20),
                                  _bounded_int(actions, 1, 64),
                                  frames and (chrome or selected_structural), voice, selected, domains,
-                                 selected_structural, allow_local_receipt_speech)
+                                 selected_structural, allow_local_receipt_speech, allow_hands_free,
+                                 hands_free_model_path)
 
 
 def _eligible_label(label):
@@ -144,7 +168,7 @@ def review_control_session(parent, *, initial_directory=None,
         return value
 
     label("Control only the scope you approve", headline=True)
-    label("During this bounded session, deliberate held-to-command requests may run ordinary permitted actions without another transcript review. Uncertain actions and anything beyond this scope stop or require fresh local approval. Stop, emergency shortcut or human input can revoke work. This is not unrestricted desktop control.")
+    label("During this bounded session, deliberate spoken requests may run ordinary permitted actions without another transcript review. Hold-to-talk remains the default. Uncertain actions and anything beyond this scope stop or require fresh local approval. Stop, emergency shortcut or human input can revoke work. This is not unrestricted desktop control.")
     chrome = tk.BooleanVar(master=dialog, value=True)
     notepad = tk.BooleanVar(master=dialog, value=True)
     chrome_choice = ttk.Checkbutton(body,
@@ -218,10 +242,35 @@ def review_control_session(parent, *, initial_directory=None,
     frames = tk.BooleanVar(master=dialog, value=False)
     ttk.Checkbutton(body, variable=voice,
         text="Allow my deliberate held-command microphone audio to Gemini").pack(anchor="w")
-    label("Each deliberate held audio turn is sent to the Gemini Live conversation and separately to a one-shot Gemini speech-to-text request over the exact sealed audio. Idle/ambient audio is not sent by this mode or command authority. Actual execution status is shown locally; voice replies are not proof of completed work.")
+    label("Each deliberate held audio turn is sent to the Gemini Live conversation and separately to a one-shot Gemini speech-to-text request over the exact sealed audio. Idle/ambient audio is not sent in held-command mode. Actual execution status is shown locally; voice replies are not proof of completed work.")
     ttk.Checkbutton(body, variable=frames,
         text="Allow fresh frames and visible text from the approved selected targets to Gemini").pack(anchor="w")
     label("Only the current approved public Chrome or exact reviewed structural target can be observed and shared; this may expose its visible content. No whole desktop, saved files, unrelated windows or private login screens are authorized.")
+
+    label("Optional hands-free command mode", headline=True)
+    hands_free = tk.BooleanVar(master=dialog, value=False)
+    ttk.Checkbutton(body, variable=hands_free,
+        text="Allow hands-free microphone commands during this exact session").pack(anchor="w")
+    label("Off by default. After explicit start, this bounded mode locally processes microphone audio using voice activity detection and an installed extracted Vosk model. Begin every deliberate command with Aero or Cloudy. Only locally wake-matched candidate clips go to Gemini Live and a separate Gemini speech-to-text request; the provider transcript must also match the wake prefix before command processing. Unaddressed candidates are not uploaded. False activation is possible, nearby voices may be captured, and the prefix is not speaker authentication. Use in a private setting. The offline model is selected locally; no automatic download or model path upload. Playback and a quiet period block wake capture; this is not a guarantee of echo cancellation. Pause mic or Stop at any time; no background permission beyond this session.")
+    model_path = tk.StringVar(master=dialog, value="")
+    ttk.Label(body, textvariable=model_path, wraplength=560).pack(anchor="w", fill="x")
+
+    def choose_model():
+        try:
+            value = filedialog.askdirectory(parent=dialog,
+                title="Choose existing extracted offline Vosk speech model", mustexist=True)
+            if value:
+                value = value.replace("/", "\\") if os.name == "nt" else value
+                if not _model_dir(value):
+                    model_path.set("")
+                    status.set("Choose a local existing extracted Vosk model directory containing am.")
+                else:
+                    model_path.set(value)
+                    status.set("Local model folder selected; hands-free remains off until explicitly armed and started.")
+        except (OSError, tk.TclError):
+            status.set("Could not inspect the local model folder.")
+
+    ttk.Button(body, text="Choose offline Vosk model…", command=choose_model).pack(anchor="w",pady=(2,4))
 
     label("Optional local spoken status", headline=True)
     local_speech = tk.BooleanVar(master=dialog, value=False)
@@ -244,7 +293,9 @@ def review_control_session(parent, *, initial_directory=None,
                                   notepad=notepad.get(), hosts=hosts.get(),
                                   selected_structural=structural.get(),
                                   selected_structural_label=selected_structural_label,
-                                  allow_local_receipt_speech=local_speech.get())
+                                  allow_local_receipt_speech=local_speech.get(),
+                                  allow_hands_free=hands_free.get(),
+                                  hands_free_model_path=model_path.get() or None)
         except Rejected as exc:
             status.set(str(exc))
             return

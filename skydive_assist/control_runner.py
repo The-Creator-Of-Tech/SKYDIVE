@@ -298,12 +298,13 @@ class ControlRunner:
                 raise Rejected("CONTROL: Visible title evidence changed. No link opened.")
             if not choices.titles:
                 return ControlResult((),"No safe unique visible approved titles. No link opened.")
-            return ControlResult((),"Search result rank is unverified. Open Result and deliberately speak an exact visible title; no link opened.",
+            message=("Visual reference is not independently grounded. Open Result and deliberately speak an exact current visible title; no link opened." if command.reference_only else "Search result rank is unverified. Open Result and deliberately speak an exact visible title; no link opened.")
+            return ControlResult((),message,
                                  source=urlsplit(actual.url).hostname,choices=choices.titles)
 
         seen = set()
         try:
-            if command.ordinal_only:
+            if command.ordinal_only or command.reference_only:
                 return ordinal_turn()
             if command.read_only:
                 return read_only_turn()

@@ -10,22 +10,14 @@ import time
 from .agent_native import AgentNativeTarget
 from .agent_planner import plan_step
 from .agent_runner import run_agent
-from .agent_session import (AgentSession, NextAction, PolicyBroker,
+from .agent_session import (AgentSession, GoalCheck, NextAction, PolicyBroker,
                             same_observation, validate_observation,
                             MAX_APPROVAL_AGE)
-from .control_session import ControlSession, _norm, _word
+from .control_session import ControlSession, _norm, _contains_literal, selected_structural_kinds
 from .control_runner import ControlResult
 from .session import Rejected
 from .semantic_guidance import explain_semantic, SemanticExplanation
 
-
-_WORDS = {
-    "scroll": ("scroll", "स्क्रॉल"),
-    "expand": ("expand", "विस्तार"),
-    "collapse": ("collapse", "सिकोड़ो"),
-    "focus": ("focus", "फोकस"),
-    "wait": ("wait", "इंतजार"),
-}
 
 
 class StructuralControlRunner:
@@ -100,17 +92,27 @@ class StructuralControlRunner:
     def run(self, command, cancel, *, foreground, guard_ok, bind_broker, emit):
         if self._closed or self._used or not self.scope.current(command) or command.search_query is not None:
             raise Rejected("Selected app preview consumed or command stale; re-arm a fresh exact preview.")
-        if command.ordinal_only:
-            raise Rejected("Ordinal browser result selection is not authorized in the selected app scope.")
+        if command.ordinal_only or command.reference_only:
+            raise Rejected("Visual reference is not independently grounded in this selected app. Speak the exact safe visible control name and operation; no input.")
         if command.read_only:
             return self._explain_current(command,cancel,guard_ok=guard_ok,emit=emit)
         self._used = True
-        heard = _norm(command.transcript)
-        allowed = tuple(kind for kind, words in _WORDS.items() if _word(heard, words))
+        allowed = selected_structural_kinds(command)
         if not allowed:
             raise Rejected("Command does not explicitly authorize a supported structural operation.")
+        selected_tab=None
+        if "select" in allowed:
+            # Selection is a different local capability from a model guess.
+            # Exact safe labels originate only from the known reviewed native
+            # adapter; private/unlabeled document tabs are not eligible.
+            if allowed!=("select",):
+                raise Rejected("Select one exact named visible tab in a separate deliberate command.")
+            tabs=[c for c in self.reviewed.controls if c.role=="tab-item" and c.name and _contains_literal(command.transcript,c.name)]
+            if len(tabs)!=1 or tabs[0].selected is not False or "select" not in tabs[0].capabilities:
+                raise Rejected("No unique unselected exact safe visible named tab in the reviewed app. No operation.")
+            selected_tab=tabs[0]
         seconds = int(self.scope.remaining_seconds)
-        steps = min(8, self.scope.remaining_actions)
+        steps = min(1 if selected_tab is not None else 8, self.scope.remaining_actions)
         if seconds < 1 or steps < 1:
             raise Rejected("Selected structural scope expired or exhausted.")
         def guard():
@@ -132,7 +134,9 @@ class StructuralControlRunner:
             if not guard():
                 raise Rejected("Selected app lost the independent native foreground guard.")
             session = AgentSession(self.target.identity, command.transcript, command.epoch,
-                                   time.monotonic(), seconds, steps, allowed_ops=allowed)
+                                   time.monotonic(), seconds, steps, allowed_ops=allowed,
+                                   goal=GoalCheck(selected_tab.id,"selected",True) if selected_tab is not None else None,
+                                   allowed_control_ids=(selected_tab.id,) if selected_tab is not None else None)
             broker = PolicyBroker(session, self.target, guard_ok=guard, cancel=command.cancel)
             if bind_broker(broker) is not True:
                 broker.stop()
@@ -154,7 +158,13 @@ class StructuralControlRunner:
                 if proposal.kind not in ("done", "guide"):
                     if proposal.kind not in allowed:
                         raise Rejected("Proposed structural operation was not expressly authorized by this voice command.")
-                    self.scope.reserve_structural(command)
+                    controls=[c for c in frame.controls if c.id==proposal.control_id]
+                    if len(controls)!=1:
+                        raise Rejected("Proposed structural target not uniquely observed.")
+                    control=controls[0]
+                    if selected_tab is not None and (control.id!=selected_tab.id or control.name!=selected_tab.name or control.role!="tab-item"):
+                        raise Rejected("Exact reviewed named tab changed. No select.")
+                    self.scope.reserve_structural(command,kind=proposal.kind,role=control.role,label=control.name)
                 return proposal
             def report(phase, message, observation):
                 # These prefixes are emitted by the existing trusted runner
@@ -176,6 +186,8 @@ class StructuralControlRunner:
                 validate_observation(verified_frames[-1], self.target.identity)
                 self.reviewed = verified_frames[-1]
                 self._used = False
+            if selected_tab is not None and receipt[-1].independently_verified_goal and verified==["select"]:
+                return ControlResult(tuple(verified), "Exact requested safe visible tab selection independently verified.")
             return ControlResult(tuple(verified), "Selected app operations recorded; final objective needs review.")
         finally:
             timer.cancel()

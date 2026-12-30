@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from tests.test_agent_session import TestNative, SID
+from tests.test_agent_session import TestNative, SID, TID
+from dataclasses import replace
 from skydive_assist.agent_session import NextAction
 from skydive_assist.control_session import ControlSession
 from skydive_assist.control_structural import StructuralControlRunner
@@ -97,4 +98,19 @@ class StructuralTests(unittest.TestCase):
         runner=StructuralControlRunner(self.scope,self.target,self.reviewed,explainer=lambda *a,**kw:self.fail("Unapproved frame transfer"))
         image=BytesIO();Image.new("RGB",(200,100),"black").save(image,format="PNG");self.target.png=image.getvalue()
         with self.assertRaises(Rejected):self.run_command(runner,"What is visible?")
+        self.assertEqual(self.target.executed,[])
+
+    def test_exact_named_visible_tab_uses_broker_single_id_and_verified_goal(self):
+        self.target.controls=tuple(replace(c,name="Home") if c.id==TID else c for c in self.target.controls)
+        reviewed=self.target.observe()
+        def planner(session,frame,**kwargs):
+            self.assertEqual(session.allowed_ops,("select",));self.assertEqual(session.allowed_control_ids,(TID,))
+            return NextAction("select",TID,expected="selected")
+        runner=StructuralControlRunner(self.scope,self.target,reviewed,planner=planner)
+        result=self.run_command(runner,"Select Home tab")
+        self.assertEqual(result.verified_actions,("select",));self.assertIn("independently verified",result.message)
+        self.assertEqual(len(self.target.executed),1);self.assertTrue(next(c for c in self.target.controls if c.id==TID).selected)
+    def test_unlabeled_or_wrong_named_tab_never_dispatches(self):
+        runner=StructuralControlRunner(self.scope,self.target,self.reviewed,planner=lambda *a,**kw:self.fail("No verified named tab"))
+        with self.assertRaises(Rejected):self.run_command(runner,"Select Home tab")
         self.assertEqual(self.target.executed,[])

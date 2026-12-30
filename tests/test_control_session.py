@@ -178,7 +178,7 @@ class ControlSessionTests(unittest.TestCase):
         s=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,allow_provider_frames=True,clock=self.clock)
         c=s.begin_command("What is visible?",1,1,voice_current=lambda:True)
         self.assertTrue(c.read_only)
-        with self.assertRaises(Rejected):s.reserve_structural(c)
+        with self.assertRaises(Rejected):s.reserve_structural(c,kind="scroll",role="document")
         with self.assertRaises(Rejected):s.reserve_disambiguation(c)
         self.assertFalse(s.reserve_read_only(c).is_set())
         with self.assertRaises(Rejected):s.reserve_read_only(c)
@@ -187,6 +187,42 @@ class ControlSessionTests(unittest.TestCase):
     def test_mixed_description_and_mutation_requires_separate_commands(self):
         for t in ("Explain this page and open Chrome","Summarize this page then save it", "Bro meri screen dekho aur Chrome kholo"):
             with self.subTest(t=t),self.assertRaises(Rejected):self.command(t)
+
+    def test_addressed_literal_query_preserves_original_transcript(self):
+        spoken="Cloudy, search lunar observation guides"
+        cmd=self.command(spoken)
+        self.assertEqual(cmd.transcript,spoken)
+        self.assertEqual(cmd.search_query,"lunar observation guides")
+        with self.assertRaises(Rejected):self.session.authorize(cmd,"launch","notepad")
+
+    def test_visual_reference_is_local_title_clarification_not_native_authority(self):
+        cmd=self.command("Chrome kholo");self.launch(cmd)
+        cmd=self.command("Search lunar observation");source=self.search(cmd,"lunar observation")
+        for speech in ("Cloudy, open that result","Ye wala kholo","Isko kholo"):
+            with self.subTest(speech=speech):
+                cmd=self.command(speech)
+                self.assertTrue(cmd.reference_only)
+                link=VisibleLink("native-chrome","current",source,self.clock.now,1,"That result","https://www.youtube.com/watch?v=J9aZ3_0LxQ1")
+                with self.assertRaises(Rejected):self.session.authorize(cmd,"open_link","chrome",title=link.title,url=link.url,ordinal=1,evidence=link,target_verified=True)
+                with self.assertRaises(Rejected):self.session.authorize(cmd,"launch","notepad")
+                self.session.reserve_disambiguation(cmd)
+                with self.assertRaises(Rejected):self.session.reserve_disambiguation(cmd)
+        cmd=self.command("Open lunar course")
+        self.assertFalse(cmd.reference_only)
+        with self.assertRaises(Rejected):self.command("Open that result and open Notepad")
+
+    def test_selected_tab_operation_requires_literal_label_and_tab_role(self):
+        s=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,allow_provider_frames=True,clock=self.clock)
+        c=s.begin_command("Select the Home tab",1,1,voice_current=lambda:True)
+        for role,label in (("checkbox","Home"),("list-item","Home"),("tab-item","Other"),("tab-item","")):
+            with self.subTest(role=role,label=label),self.assertRaises(Rejected):s.reserve_structural(c,kind="select",role=role,label=label)
+        self.assertFalse(s.reserve_structural(c,kind="select",role="tab-item",label="Home").is_set())
+        with self.assertRaises(Rejected):s.reserve_structural(c,kind="click",role="tab-item",label="Home")
+        c=s.begin_command("Click Home",2,2,voice_current=lambda:True)
+        with self.assertRaises(Rejected):s.reserve_structural(c,kind="select",role="tab-item",label="Home")
+        c=s.begin_command("Scroll down",3,3,voice_current=lambda:True)
+        with self.assertRaises(Rejected):s.reserve_structural(c,kind="select",role="tab-item",label="Home")
+        self.assertFalse(s.reserve_structural(c,kind="scroll",role="document").is_set())
 
     def test_explicit_search_only_query_not_action_authority(self):
         cmd=self.command("Search how to send email")

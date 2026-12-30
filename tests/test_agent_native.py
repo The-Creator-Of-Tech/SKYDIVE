@@ -4,7 +4,7 @@ import sys
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 from skydive_assist import agent_native as adapter
 from skydive_assist.agent_session import AgentControl, NextAction
@@ -15,6 +15,37 @@ CID = "ui-" + "a" * 24
 
 
 class NativeBoundary(unittest.TestCase):
+    def test_known_classic_paint_navigation_labels_only(self):
+        paint=SemanticWindow(1,2,3,r"C:\Windows\System32\mspaint.exe","X")
+        notepad=SemanticWindow(1,2,3,r"C:\Windows\System32\notepad.exe","X")
+        impostor=SemanticWindow(1,2,3,r"C:\Temp\mspaint.exe","X")
+        parent=Mock(CurrentControlType=50018,CurrentProcessId=2,CurrentIsPassword=False,CurrentIsOffscreen=False,CurrentIsEnabled=True)
+        item=Mock(CurrentControlType=50019,CurrentProcessId=2,CurrentIsPassword=False,CurrentIsOffscreen=False,CurrentIsEnabled=True)
+        getter=PropertyMock(return_value="Home")
+        type(item).CurrentName=getter
+        walker=Mock();walker.GetParentElement.return_value=parent
+        with patch.object(adapter.sem.checks,"_system_directory",return_value=r"C:\Windows\System32"):
+            self.assertEqual(adapter._navigation_label(item,50019,paint,walker,True),"Home")
+            getter.return_value="View"
+            self.assertEqual(adapter._navigation_label(item,50019,paint,walker,True),"View")
+            getter.return_value="private-document.txt"
+            self.assertEqual(adapter._navigation_label(item,50019,paint,walker,True),"")
+            for value in ("view","View\n"," Home","https://private.example","Home\u200b"):
+                getter.return_value=value
+                self.assertEqual(adapter._navigation_label(item,50019,paint,walker,True),"")
+            getter.reset_mock();getter.return_value="Home"
+            for identity,known in ((notepad,True),(impostor,True),(paint,False)):
+                self.assertEqual(adapter._navigation_label(item,50019,identity,walker,known),"")
+            item.CurrentIsOffscreen=True
+            self.assertEqual(adapter._navigation_label(item,50019,paint,walker,True),"")
+            item.CurrentIsOffscreen=False;item.CurrentProcessId=999
+            self.assertEqual(adapter._navigation_label(item,50019,paint,walker,True),"")
+            item.CurrentProcessId=2;parent.CurrentIsPassword=True
+            self.assertEqual(adapter._navigation_label(item,50019,paint,walker,True),"")
+            parent.CurrentIsPassword=False;parent.CurrentControlType=50033
+            self.assertEqual(adapter._navigation_label(item,50019,paint,walker,True),"")
+            getter.assert_not_called()
+
     def test_unknown_installed_app_has_no_mutation(self):
         with patch.object(adapter.sem.checks, "_system_directory", return_value=r"C:\Windows\System32"):
             self.assertFalse(adapter._navigation_app(SemanticWindow(1,2,3,r"C:\Program Files\Vendor\mspaint.exe","X")))
@@ -459,6 +490,32 @@ class NativeNavigation(unittest.TestCase):
             actual=next((c for c in after.controls if c.id==candidate.id),None)
             self.assertIsNotNone(actual)
             self.assertIs(actual.expanded, True)
+        finally:
+            target.close()
+
+
+@unittest.skipUnless(sys.platform=="win32" and os.environ.get("AERO_TEST_PAINT_TAB_NAVIGATION")=="1",
+                     "Actual classic Paint named navigation requires an authorized ordinary-user foreground test app.")
+class ActualClassicPaintTabNavigation(unittest.TestCase):
+    def test_actual_named_tab_selection(self):
+        # Explicit opt-in requires a blank, nonsensitive foreground classic
+        # Paint instance. Failure is not skipped once enabled; this test does
+        # not establish modern packaged Paint compatibility.
+        from skydive_assist.agent_session import verify_transition
+        windows=[w for w in adapter.list_agent_windows() if w.hwnd==adapter.native._Foreground()
+                 and adapter.ntpath.basename(w.executable).casefold()=="mspaint.exe" and adapter._navigation_app(w)]
+        self.assertEqual(len(windows),1,"No verified ordinary foreground classic Paint test app.")
+        target=adapter.AgentNativeTarget(windows[0])
+        try:
+            before=target.observe()
+            names={label:[c for c in before.controls if c.role=="tab-item" and c.name==label]
+                   for label in ("Home","View")}
+            self.assertTrue(all(len(items)==1 for items in names.values()),"Classic Paint Home/View ribbon tab identities not verified.")
+            candidates=[c for items in names.values() for c in items if c.selected is False and "select" in c.capabilities]
+            self.assertEqual(len(candidates),1,"Expected a unique inactive known navigation tab.")
+            action=NextAction("select",candidates[0].id,expected="selected")
+            target.execute(action,before,threading.Event())
+            self.assertTrue(verify_transition(action,before,target.observe()))
         finally:
             target.close()
 
