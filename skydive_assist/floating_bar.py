@@ -7,6 +7,7 @@ No transcript, image, meter or progress values are fabricated or persisted.
 from collections import deque
 from io import BytesIO
 import math
+import re
 import sys
 import time
 import tkinter as tk
@@ -27,6 +28,8 @@ MAX_HISTORY = 16
 MAX_HISTORY_LINE = 400
 MAX_PROPOSAL = 20_000
 MAX_PREVIEW_BYTES = 4_000_000
+MAX_CONTROL_RESULT = 12000
+MAX_CONTROL_CHOICES = 12
 METER_FRESH_SECONDS = 0.6
 DETAILS_TRANSITION_STEPS = 6
 DETAILS_TRANSITION_INTERVAL_MS = 18
@@ -80,6 +83,55 @@ def _proposal_text(text):
     if any(not c.isprintable() and c not in "\n\t" for c in text):
         return None
     return text
+
+
+def _control_display_text(value, limit, *, multiline=False):
+    """Bound untrusted plain text for local rendering, never task authority.
+
+    This is defense-in-depth for a local display, not a DLP guarantee:
+    producers still must exclude sensitive content before passing it here.
+    """
+    if type(value) is not str or len(value) > limit:
+        return None
+    if any(not c.isprintable() and c not in ("\n", "\t") for c in value):
+        return None
+    if not multiline:
+        value = " ".join(value.split())
+    value = re.sub(r"(?i)(?:https?://|file://|www\.)[^\s<>]+", "[address omitted]", value)
+    value = re.sub(r"(?i)(?:[A-Z]:\\|\\\\)[^\n\t<>]+", "[local path omitted]", value)
+    value = re.sub(r"(?i)(?:api[ _-]?key|password|secret|access[ _-]?token)\s*[:=]\s*\S+",
+                   "[sensitive value omitted]", value)
+    value = re.sub(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+                   "[address omitted]", value)
+    value = re.sub(r"(?i)\b(?:AIza[A-Za-z0-9_-]{20,}|(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{16,})\b",
+                   "[sensitive value omitted]", value)
+    return value.strip() or None
+
+
+def _control_result_text(explanation=None, source=None, choices=()):
+    """Return local-only display text; reject malformed or oversized inputs."""
+    if source == "Selected app":
+        label = source
+    else:
+        from .public_browser import _public_host
+        label = source if type(source) is str and _public_host(source) else None
+    if label is None or type(choices) is not tuple or len(choices) > MAX_CONTROL_CHOICES:
+        return None
+    if explanation is not None:
+        explanation = _control_display_text(explanation, MAX_CONTROL_RESULT, multiline=True)
+        if explanation is None:
+            return None
+    titles = tuple(_control_display_text(title, 512) for title in choices)
+    if any(title is None for title in titles) or not (explanation or titles):
+        return None
+    sections = ["Source: " + label,
+                "Observed-screen context only. AI interpretation may be incomplete. Not proof of an action or a spoken reply."]
+    if explanation:
+        sections.append(explanation)
+    if titles:
+        sections.append("Visible approved titles at the last observation (may now have changed). These are text only, not buttons; no result has been chosen here. Give a new deliberate instruction to choose one by its title.")
+        sections.append("\n".join(f"{i}. {title}" for i, title in enumerate(titles, 1)))
+    return "\n\n".join(sections)
 
 
 def _position(x, y, width, height, screen_width, screen_height):
@@ -185,6 +237,7 @@ class FloatingBar:
         self._hold_available = False
         self._state = _BarState()
         self._history = ()
+        self._control_result = None
         self._exact_proposal = None
         self._proposal_present = False
         self._guide_available = False
@@ -358,6 +411,9 @@ class FloatingBar:
         self.review_tab = self._button(nav, "Preview & review",
                                        command=lambda: self._set_tab("review"))
         self.review_tab.pack(side="left")
+        self.result_tab=self._button(nav, "Result", command=lambda:self._set_tab("result"))
+        self.result_tab.pack(side="left", padx=(4,0))
+        self.result_tab.configure(state="disabled")
         self.heard_button=self._button(nav,"Review heard task",key="heard")
         self.heard_button.pack(side="right")
         self.heard_button.configure(state="disabled")
@@ -373,6 +429,15 @@ class FloatingBar:
         self.heard_label.pack(fill="x",pady=(0,4))
         self.history_pane = tk.Frame(self.panel, bg=FIELD)
         self.review_pane = tk.Frame(self.panel, bg=SHELL)
+        self.result_pane = tk.Frame(self.panel, bg=FIELD)
+        result_scroll = tk.Scrollbar(self.result_pane)
+        result_scroll.pack(side="right", fill="y")
+        self.result_text = tk.Text(self.result_pane, bg=FIELD, fg=TEXT, wrap="word",
+            bd=0, relief="flat", padx=10, pady=8, height=6, font=("Segoe UI", 10),
+            yscrollcommand=result_scroll.set, takefocus=True)
+        self.result_text.pack(fill="both", expand=True)
+        result_scroll.configure(command=self.result_text.yview)
+        self._replace_text(self.result_text, "No current control result.")
         history_scroll = tk.Scrollbar(self.history_pane)
         history_scroll.pack(side="right", fill="y")
         self.history_text = tk.Text(self.history_pane, bg=FIELD, fg=TEXT, wrap="word",
@@ -520,10 +585,16 @@ class FloatingBar:
         self._tab = tab
         self.history_pane.pack_forget()
         self.review_pane.pack_forget()
-        pane = self.history_pane if tab == "history" else self.review_pane
+        self.result_pane.pack_forget()
+        if tab == "result" and self._control_result is None:
+            tab = "history"
+            self._tab = tab
+        pane = {"history":self.history_pane, "review":self.review_pane,
+                "result":self.result_pane}[tab]
         pane.pack(fill="both", expand=True)
         self.history_tab.configure(fg=TEAL if tab == "history" else TEXT)
         self.review_tab.configure(fg=TEAL if tab == "review" else TEXT)
+        self.result_tab.configure(fg=TEAL if tab == "result" else TEXT)
 
     def _cancel_resize(self):
         if self._resize_timer is not None:
@@ -565,7 +636,7 @@ class FloatingBar:
         self._expanded = True
         self.panel.pack(fill="both", expand=True, pady=(7,0))
         self._set_tab(self._tab)
-        self.expand_button.configure(text="Details ▴")
+        self.expand_button.configure(text="Details ▴" + (" •" if self._control_result else ""))
         self._resize_details(EXPANDED_HEIGHT, animate)
 
     def collapse(self, *, animate=False):
@@ -573,7 +644,7 @@ class FloatingBar:
             return
         self._expanded = False
         self.panel.pack_forget()
-        self.expand_button.configure(text="Details ▾")
+        self.expand_button.configure(text="Details ▾" + (" •" if self._control_result else ""))
         self._resize_details(COMPACT_HEIGHT, animate)
 
     def toggle_details(self):
@@ -658,6 +729,7 @@ class FloatingBar:
         self._state.control_active = active
         if not active:
             self._hold_available = False
+            self.clear_control_result()
         self._sync_hold_control()
         caption = _single_line(status, 180)
         self.control_status_label.configure(
@@ -736,6 +808,37 @@ class FloatingBar:
         value = "Activity history (earlier events; not current status)\n\n" + ("\n\n".join(self._history) or "No completed activity yet.")
         self._replace_text(self.history_text, value)
         self.history_text.see("end")
+
+    def set_control_result(self, *, explanation=None, source=None, choices=()):
+        """Display one current controller-verified local read-only response.
+
+        Must be called on the UI thread after independent epoch/target checks.
+        No task, provider call or focus change originates from this method.
+        """
+        if self._closed:
+            return False
+        self.clear_control_result()
+        if not self._state.control_active:
+            return False
+        value = _control_result_text(explanation, source, choices)
+        if value is None:
+            return False
+        self._control_result = value
+        self._replace_text(self.result_text, value)
+        self.result_text.see("1.0")
+        self.result_tab.configure(text="Result •", state="normal")
+        self.expand_button.configure(text=("Details ▴" if self._expanded else "Details ▾") + " •")
+        return True
+
+    def clear_control_result(self):
+        if self._closed:
+            return
+        self._control_result = None
+        self._replace_text(self.result_text, "No current control result.")
+        self.result_tab.configure(text="Result", state="disabled")
+        self.expand_button.configure(text="Details ▴" if self._expanded else "Details ▾")
+        if self._tab == "result":
+            self._set_tab("history")
 
     def set_preview(self, png):
         if self._closed:
@@ -957,6 +1060,7 @@ class FloatingBar:
         self._timer = None
         self._preview = None
         self._history = ()
+        self._control_result = None
         self._exact_proposal = None
         try:
             self.window.destroy()

@@ -9,6 +9,7 @@ has issued and consumed an operation-specific permit.
 from dataclasses import dataclass
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .control_planner import ControlProposal, plan_control_step
 from .control_session import ControlSession, ActionEvidence, VisibleLink, _text_digest
@@ -23,6 +24,8 @@ class ControlResult:
     message: str
     summary: str | None = None
     saved: bool = False
+    source: str | None = None
+    choices: tuple[str, ...] = ()
 
 
 def _identity_key(identity):
@@ -36,7 +39,7 @@ def _observation_same(a, b):
     # compare native identity, geometry, verified location and actual visible
     # text/link evidence instead of accepting the previous screenshot.
     return (a.frame.identity == b.frame.identity and
-            a.frame.state_digest == b.frame.state_digest and
+            a.frame.state_digest == b.frame.state_digest and a.frame.png == b.frame.png and
             a.frame.width == b.frame.width and a.frame.height == b.frame.height and
             a.url == b.url and a.visible_text == b.visible_text and
             [(x.label, x.url, x.bounds, x.allowed) for x in a.links] ==
@@ -142,10 +145,15 @@ class ControlRunner:
                 if target is not None:
                     target.close()
 
-        def browser_observation():
+        def browser_observation(*, activate=True):
             if self.browser is None:
                 return None
-            native_foreground(self.browser)
+            if activate:
+                native_foreground(self.browser)
+            else:
+                check()
+                if self.browser._require_foreground()!=self.browser.identity.hwnd:
+                    raise Rejected("CONTROL: Focus the exact authorized browser before reading. No focus was changed.")
             actual = self.browser.observe(native_cancel)
             check()
             if actual.frame.identity != self.browser.identity or actual.url != self.scope.current_browser_url:
@@ -224,8 +232,81 @@ class ControlRunner:
                 target.close()
                 self.notepad = None
 
+        def read_only_turn():
+            # No launch/focus/click/search/save authority in this lane. Local
+            # observation only of the already consented, foreground exact app.
+            check()
+            if not self.scope.allow_provider_frames:
+                raise Rejected("CONTROL: No selected public frame sharing consent.")
+            actual=browser_observation(activate=False)
+            if actual is None:
+                raise Rejected("CONTROL: No authorized current public page. Open an explicitly granted browser first.")
+            if actual.url=="about:blank":
+                return ControlResult((),"Observed isolated blank browser. No public page to explain.",summary="The authorized isolated browser is blank.",source="Selected app")
+            from .control_screen import prepare_control_screen
+            def frame_guard():
+                try:
+                    return (guard() and self.browser.identity==actual.frame.identity
+                            and self.browser._require_foreground()==actual.frame.identity.hwnd)
+                except Rejected:
+                    return False
+            screen=prepare_control_screen(actual,identity=self.browser.identity,approved_hosts=self.scope.approved_hosts,
+                                          allow_provider_frames=True,guard_ok=frame_guard)
+            p=permit("summarize","chrome",target_verified=True)
+            try:
+                report("thinking","Explaining the authorized visible page; no desktop input.")
+                context={"read_only_screen":True,"current_public_page":screen.context}
+                offered=("summarize","done","stop")
+                proposal=self.planner(command.transcript,context,allowed_kinds=offered,
+                    screen_parts=({"inlineData":{"mimeType":"image/png","data":screen.image_b64}},),
+                    guard_ok=lambda:guard() and self.scope.permit_current(p),remote_consent=True,
+                    pre_send=lambda:screen.check_delivery(frame_guard))
+                check()
+                if type(proposal) is not ControlProposal or proposal.kind not in offered:
+                    raise Rejected("CONTROL: Read-only turn rejected a non-explanation proposal. No input.")
+                if proposal.kind!="summarize":
+                    self.scope.fail(p)
+                    return ControlResult((),"No reliable visible-screen explanation produced; no input.")
+                current=browser_observation(activate=False)
+                if not _observation_same(actual,current):
+                    raise Rejected("CONTROL: Visible source changed before explanation acceptance.")
+                digest=_text_digest(proposal.argument)
+                if not digest:
+                    raise Rejected("CONTROL: Invalid model screen explanation.")
+                finish(p,ActionEvidence("summarize","chrome",_identity_key(self.browser.identity),True,
+                                        text=proposal.argument,sha256=digest,source_url=current.url))
+                return ControlResult(tuple(actions),"Read-only model explanation of the verified visible page. No desktop input.",
+                                     summary=proposal.argument,source=urlsplit(current.url).hostname)
+            except Exception:
+                self.scope.fail(p)
+                raise
+
+        def ordinal_turn():
+            # A generic geometric link list cannot prove search-result rank.
+            # Never consult a model for an ordinal guess, and do not turn this
+            # local display list into any later grant or cached selection.
+            check()
+            self.scope.reserve_disambiguation(command)
+            actual=browser_observation(activate=False)
+            if actual is None or actual.url=="about:blank":
+                return ControlResult((),"No current authorized public result to disambiguate. No link opened.")
+            from .public_browser import visible_title_choices
+            choices=visible_title_choices(actual,self.scope.approved_hosts)
+            check()
+            if (choices.identity!=actual.frame.identity or choices.revision!=actual.revision
+                    or choices.source_url!=actual.url):
+                raise Rejected("CONTROL: Visible title evidence changed. No link opened.")
+            if not choices.titles:
+                return ControlResult((),"No safe unique visible approved titles. No link opened.")
+            return ControlResult((),"Search result rank is unverified. Open Result and deliberately speak an exact visible title; no link opened.",
+                                 source=urlsplit(actual.url).hostname,choices=choices.titles)
+
         seen = set()
         try:
+            if command.ordinal_only:
+                return ordinal_turn()
+            if command.read_only:
+                return read_only_turn()
             for _ in range(6):
                 check()
                 actual = browser_observation()
@@ -321,6 +402,9 @@ class ControlRunner:
                     if len(choices)!=1 or not choices[0][1].allowed:
                         raise Rejected("CONTROL: Link is not a unique current approved visible public destination.")
                     ordinal,link=choices[0]
+                    from .public_browser import is_unique_safe_visible_title
+                    if not is_unique_safe_visible_title(actual,self.scope.approved_hosts,link.label):
+                        raise Rejected("CONTROL: Exact current title is ambiguous or unsafe. No link opened.")
                     evidence=VisibleLink(_identity_key(self.browser.identity),actual.revision,
                         actual.url,actual.frame.captured_at,ordinal,link.label,link.url)
                     p=permit("open_link","chrome",url=link.url,title=link.label,ordinal=ordinal,
@@ -349,8 +433,8 @@ class ControlRunner:
                     except Exception:
                         self.scope.fail(p)
                         raise
-                    return ControlResult(tuple(actions), "Model summary of the verified visible page (factual accuracy not independently verified): "+proposal.argument,
-                                         summary=proposal.argument)
+                    return ControlResult(tuple(actions), "Model summary of the verified visible page (factual accuracy not independently verified). Open Result.",
+                                         summary=proposal.argument,source=urlsplit(current.url).hostname)
             raise Rejected("CONTROL: Bounded per-turn plan exhausted. No additional native actions.")
         finally:
             self.scope.revoke_command()

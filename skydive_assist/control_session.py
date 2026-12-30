@@ -48,6 +48,8 @@ class ControlCommand:
     # A direct public search utterance is restricted to that exact query and
     # Chrome only, even if its literal query text mentions other operations.
     search_query: str | None = field(default=None, repr=False)
+    read_only: bool = False
+    ordinal_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -175,6 +177,41 @@ def _imperative(text):
     if re.search(r"(?:\b(?:kholo|khol|khol do|karo|kar do|kariye|likho|likh do|samjhao|dhundo|dhundho|dekhao|dikhao|खोलो|खोल दो|करो|कर दो|लिखो|लिख दो|समझाओ|ढूंढो|खोजो|दिखाओ|सेव करो))$",n):
         return True
     return correction and bool(re.match(r"^(?:mujhe|मुझे)\s+.+\s+(?:chahiye|चाहिए)$",n))
+
+
+def _read_only_request(text):
+    """Unambiguous whole-utterance request to describe the current screen.
+
+    This admission never grants launch, navigation, save, or mutation, even
+    if the model proposes them. Exact local source checks remain mandatory.
+    """
+    n=_norm(text).strip(" .?!")
+    n=re.sub(r"^(?:(?:please|kindly|bro|cloudy|ab|now|कृपया|अब)\b[ ,:]+)+","",n)
+    return bool(re.fullmatch(r"(?:what is visible|what (?:is|do you see) on (?:my|the|this) screen|what do you see|"
+        r"(?:explain|describe|summarize|show me) (?:this|the|my|current) (?:screen|page|desktop)|"
+        r"(?:explain|describe|summarize) what (?:you see|is visible)|"
+        r"(?:meri |is |ye |my )?screen (?:dekho|dekh lo|samjhao)|"
+        r"(?:meri |is |ye )?screen par kya (?:hai|dikh raha hai)|"
+        r"(?:is|ye) page (?:ki important information |ka summary )?(?:summarize|summary|explain) karo|"
+        r"(?:iski|iska|is page ka) summary (?:batao|samjhao)|"
+        r"(?:मेरी )?स्क्रीन (?:देखो|समझाओ)|स्क्रीन पर क्या दिख रहा है)",n))
+
+
+def _mixed_read_only(text):
+    # A description request must not smuggle an additional action through the
+    # ordinary imperative branch. Mixed objectives can use separate turns.
+    for match in re.finditer(r"\s+(?:and(?:\s+then)?|then|aur|और|phir|फिर)\s+|;",text,re.I):
+        if _read_only_request(text[:match.start()]):
+            return True
+    return False
+
+
+def _correction_query(text):
+    """Literal follow-up only; caller must already have a verified search."""
+    m=re.fullmatch(r"\s*(?:ruko|actually|instead|रुको)\s*[, :]\s*(?:(?:mujhe|मुझे|sirf|सिर्फ)\s+)?(.+?)\s+(?:chahiye|चाहिए|dikhao|दिखाओ)\s*[.!]?\s*",text,re.I|re.S)
+    if m is None:return None
+    value=m.group(1).strip()
+    return value if _public_query(value) and not _word(_norm(value),("open","launch","kholo","save","write","delete","send","email","login","password")) else None
 
 
 def _search_candidate(text):
@@ -400,6 +437,7 @@ class ControlSession:
         self._voice_current=None
         self._pending=None
         self._claimed=False
+        self._observation_reserved=False
         self._identities={}
         self._browser_url=""
         self._last_search=False
@@ -478,6 +516,7 @@ class ControlSession:
         self._voice_current=None
         self._pending=None
         self._claimed=False
+        self._observation_reserved=False
 
     def revoke_command(self):
         """Local new speech/physical takeover/provider loss revokes pending work."""
@@ -514,11 +553,36 @@ class ControlSession:
         """Trusted selected-target broker reserves independently bounded steps."""
         with self._lock:
             if (not self._selected_structural or not self.allow_provider_frames or
-                    not self._current_locked(command) or command.search_query is not None or
+                    not self._current_locked(command) or command.search_query is not None or command.read_only or command.ordinal_only or
                     self._pending is not None or type(steps) is not int or steps != 1 or
                     self._actions >= self.max_actions):
                 raise Rejected("No current selected structural operation budget.")
             self._actions += 1
+            return command.cancel
+
+    def reserve_read_only(self, command):
+        """Consume one selected-app description step; never native authority."""
+        with self._lock:
+            if (not self.selected_structural or not self.allow_provider_frames or
+                    not self._current_locked(command) or not command.read_only or command.ordinal_only or self._observation_reserved or
+                    command.search_query is not None or self._pending is not None or
+                    self._actions >= self.max_actions):
+                raise Rejected("No current selected read-only observation budget.")
+            self._actions += 1
+            self._observation_reserved=True
+            return command.cancel
+
+    def reserve_disambiguation(self, command):
+        """One local visible-link clarification, never rank or navigation."""
+        with self._lock:
+            if (not self._current_locked(command) or not command.ordinal_only or command.read_only or
+                    command.search_query is not None or self._observation_reserved or
+                    "chrome" not in self.approved_apps or not self._browser_url or
+                    not self._identities.get("chrome") or self._pending is not None or
+                    self._actions>=self.max_actions):
+                raise Rejected("No current local link clarification authority.")
+            self._actions+=1
+            self._observation_reserved=True
             return command.cancel
 
     def begin_command(self, transcript, voice_revision, command_revision, *, voice_current):
@@ -544,14 +608,26 @@ class ControlSession:
                 valid=voice_current() is True
             except Exception:
                 valid=False
+            read_only=_read_only_request(transcript)
             direct_query=_direct_search_query(transcript)
+            correction_query=_correction_query(transcript)
+            verified_correction=(correction_query is not None and self._last_search and bool(self._browser_url))
+            if verified_correction:
+                direct_query=correction_query
+            ordinal_only=(not read_only and direct_query is None and
+                          _word(_norm(transcript),("open","kholo","khol","खोलो","खोल","click")) and
+                          _word(_norm(transcript),("first","second","third","fourth","fifth","1st","2nd","3rd","4th","5th","1","2","3","4","5","pehla","pehli","dusra","doosra","teesra","पहला","पहली","दूसरा","दूसरी","तीसरा","चौथा","पाँचवाँ")))
             candidate=_search_candidate(transcript)
-            if (not valid or not _imperative(transcript) or _indirect(transcript) or _private_text(transcript) or
+            if (not valid or _private_text(transcript) or _mixed_read_only(transcript) or (read_only and not self.allow_provider_frames) or
+                    (not read_only and not verified_correction and not _imperative(transcript)) or
+                    (not read_only and _indirect(transcript)) or
+                    (not read_only and "?" in transcript) or
+                    (correction_query is not None and direct_query!=correction_query) or
                     (candidate is not None and not _public_query(candidate[0])) or
-                    (direct_query is None and not _positive(transcript))):
+                    (not read_only and direct_query is None and not _positive(transcript))):
                 raise Rejected("Command is not an exact deliberate authorized ordinary task.")
             command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,
-                self._clock(),secrets.token_hex(24),threading.Event(),direct_query)
+                self._clock(),secrets.token_hex(24),threading.Event(),direct_query,read_only,ordinal_only)
             self._command=command
             self._voice_current=voice_current
             return command
@@ -587,6 +663,10 @@ class ControlSession:
                     not _plain(title,500,empty=True) or type(ordinal) is not int or not 0<=ordinal<=20):
                 raise Rejected("Invalid or exhausted scoped operation.")
             heard=_norm(command.transcript)
+            if command.ordinal_only:
+                raise Rejected("Ordinal-only request needs local title clarification; rank is not verified.")
+            if command.read_only and (app!="chrome" or kind!="summarize"):
+                raise Rejected("Read-only explanation grants no native action authority.")
             if command.search_query is not None and (app!="chrome" or kind not in {"launch","search"}):
                 raise Rejected("This deliberate turn authorizes only the exact public search, not interpreting its query as another command.")
             current=self._identities.get(app, "")
@@ -624,7 +704,8 @@ class ControlSession:
                 expected_source=self._browser_url
                 ok=(app=="chrome" and self.allow_provider_frames and bool(expected_source) and not value and
                     not url and not title and ordinal==0 and evidence is None and
-                    _word(heard,("summarize","summary","explain","samjhao","सारांश","समझाओ","important information")))
+                    (not command.read_only or not self._observation_reserved) and
+                    (command.read_only or _word(heard,("summarize","summary","explain","samjhao","सारांश","समझाओ","important information"))))
             elif kind=="draft":
                 summary=self._summary
                 summary_match=(summary is not None and value==summary[1] and _text_digest(value)==summary[2]
@@ -667,6 +748,7 @@ class ControlSession:
                 raise Rejected("Invalid, stale or already consumed action permit.")
             self._claimed=True
             self._actions+=1
+            if permit.kind=="summarize" and self._command.read_only:self._observation_reserved=True
             if permit.kind=="save":self._save_used=True # no retry after uncertain creation
             return permit.cancel
 
@@ -718,7 +800,11 @@ class ControlSession:
                 elif kind=="summarize":
                     digest=_text_digest(evidence.text)
                     valid=(evidence.source_url==permit.expected_source and digest is not None and evidence.sha256==digest)
-                    if valid:self._summary=(evidence.source_url,evidence.text,digest)
+                    if valid:
+                        if _word(_norm(self._command.transcript),("summarize","summary","सारांश")):
+                            self._summary=(evidence.source_url,evidence.text,digest)
+                        else:
+                            self._summary=None
                 elif kind=="draft":
                     digest=_text_digest(permit.value)
                     valid=(digest is not None and _text_digest(evidence.text)==digest and evidence.sha256==digest and not evidence.path)

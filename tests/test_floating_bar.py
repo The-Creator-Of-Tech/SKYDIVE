@@ -60,6 +60,31 @@ class FloatingStateTests(unittest.TestCase):
         for malformed in (None, "", " ", "text\x1b", "x"*(f.MAX_PROPOSAL+1)):
             self.assertIsNone(f._proposal_text(malformed))
 
+    def test_control_result_preserves_long_explanation_and_order_without_urls(self):
+        explanation = "Visible tutorial details. " * 30 + "\nहिन्दी notes for user."
+        value=f._control_result_text(explanation, "docs.python.org",
+            ("First tutorial", "Second tutorial https://docs.python.org/private", "तीसरा"))
+        self.assertIn(explanation,value)
+        self.assertIn("Source: docs.python.org",value)
+        self.assertIn("1. First tutorial\n2. Second tutorial [address omitted]\n3. तीसरा",value)
+        self.assertNotIn("/private",value)
+        self.assertIn("not buttons",value)
+        self.assertIn("Not proof of an action or a spoken reply",value)
+
+    def test_control_result_rejects_unbounded_or_malformed_fields(self):
+        for source in ("https://docs.python.org/path", None, "unknown.window", "C:\\private.txt", "localhost"):
+            if source=="unknown.window":
+                continue  # Shape validation is not domain ownership proof.
+            self.assertIsNone(f._control_result_text("Observed",source))
+        for value in ("", "unsafe\x1b", "x"*(f.MAX_CONTROL_RESULT+1)):
+            self.assertIsNone(f._control_result_text(value,"Selected app"))
+        for titles in (["title"], ("unsafe\x1b",), ("x"*513,), ("title",)*13):
+            self.assertIsNone(f._control_result_text(None,"Selected app",titles))
+        self.assertIsNone(f._control_result_text(None,"Selected app"))
+        value=f._control_result_text("email a@example.com\nPassword: example_secret\nC:\\Users\\Test\\file.txt", "Selected app")
+        for secret in ("a@example.com", "example_secret", "file.txt"):
+            self.assertNotIn(secret,value)
+
     def test_drag_clamped_to_screen(self):
         self.assertEqual(f._position(-20, -50, 680, 120, 1280, 720), (0, 0))
         self.assertEqual(f._position(2000, 1000, 680, 120, 1280, 720), (600, 600))
@@ -215,6 +240,31 @@ class NativeFloatingTests(unittest.TestCase):
         self.root.update()
         self.assertFalse(self.bar.visible)
         self.assertEqual(self.events[-1],("restore",()))
+
+    def test_local_result_is_read_only_and_does_not_show_or_execute_automatically(self):
+        self.assertFalse(self.bar.set_control_result(explanation="Observed", source="Selected app"))
+        self.bar.set_control_session(True)
+        self.bar.collapse()
+        self.assertTrue(self.bar.set_control_result(explanation="Visible details "*40,
+            source="docs.python.org",choices=("First", "Second")))
+        self.assertFalse(self.bar._expanded)
+        self.assertEqual(self.events,[])
+        self.assertIn("•",self.bar.expand_button.cget("text"))
+        self.bar.expand()
+        self.bar.result_tab.invoke()
+        self.root.update()
+        self.assertTrue(self.bar.result_text.winfo_viewable())
+        self.assertEqual(str(self.bar.result_text.cget("state")),"disabled")
+        value=self.bar.result_text.get("1.0","end")
+        self.assertIn("Visible details "*40,value)
+        self.assertIn("1. First\n2. Second",value)
+        self.assertEqual(self.events,[])
+        self.assertTrue(self.bar.control_button.winfo_viewable())
+        self.assertTrue(self.bar.privacy_label.winfo_viewable())
+        self.bar.set_control_session(False)
+        self.assertNotIn("Visible details",self.bar.result_text.get("1.0","end"))
+        self.assertEqual(str(self.bar.result_tab.cget("state")),"disabled")
+        self.assertEqual(self.bar._tab,"history")
 
     def test_native_held_control_only_visible_while_grant_active(self):
         def record(name):

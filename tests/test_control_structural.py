@@ -7,11 +7,13 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from test_agent_session import TestNative, SID
+from tests.test_agent_session import TestNative, SID
 from skydive_assist.agent_session import NextAction
 from skydive_assist.control_session import ControlSession
 from skydive_assist.control_structural import StructuralControlRunner
 from skydive_assist.session import Rejected
+from skydive_assist.semantic_guidance import SemanticExplanation
+from skydive_assist.semantic_window import SemanticFrame
 
 
 class NativeBoundary(TestNative):
@@ -19,6 +21,10 @@ class NativeBoundary(TestNative):
     requires_action_review = False
     def _foreground(self): return self.identity.hwnd
     def close(self): pass
+    def capture(self):
+        obs=self.observe();return SemanticFrame(obs.identity,obs.revision,obs.captured_at,obs.state_digest,obs.png,obs.width,obs.height,())
+    def verify_frame(self,frame):
+        if self.png!=frame.png: raise Rejected("Changed synthetic frame")
 
 
 class StructuralTests(unittest.TestCase):
@@ -76,3 +82,19 @@ class StructuralTests(unittest.TestCase):
         with self.assertRaises(Rejected): ControlSession(authorized=True,approved_apps=(),approved_hosts=())
         self.target.requires_action_review=True
         with self.assertRaises(Rejected): StructuralControlRunner(self.scope,self.target,self.reviewed)
+
+    def test_readonly_selected_app_explanation_no_native_action(self):
+        def explain(frame,objective,**kw):
+            self.assertTrue(kw["guard_ok"]());self.assertTrue(kw["remote_consent"])
+            self.calls.append(objective)
+            return SemanticExplanation('Visible controls only.',None)
+        runner=StructuralControlRunner(self.scope,self.target,self.reviewed,explainer=explain,planner=lambda *a,**kw:self.fail("Structural planner invoked"))
+        result=self.run_command(runner,"Bro, meri screen dekho")
+        self.assertEqual(result.summary,'Visible controls only.');self.assertEqual(result.source,'Selected app')
+        self.assertEqual(result.verified_actions,());self.assertEqual(self.target.executed,[])
+        self.assertIsNone(self.scope.summary_text)
+    def test_readonly_changed_preview_never_transfers(self):
+        runner=StructuralControlRunner(self.scope,self.target,self.reviewed,explainer=lambda *a,**kw:self.fail("Unapproved frame transfer"))
+        image=BytesIO();Image.new("RGB",(200,100),"black").save(image,format="PNG");self.target.png=image.getvalue()
+        with self.assertRaises(Rejected):self.run_command(runner,"What is visible?")
+        self.assertEqual(self.target.executed,[])

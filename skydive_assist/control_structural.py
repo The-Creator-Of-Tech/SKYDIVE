@@ -16,6 +16,7 @@ from .agent_session import (AgentSession, NextAction, PolicyBroker,
 from .control_session import ControlSession, _norm, _word
 from .control_runner import ControlResult
 from .session import Rejected
+from .semantic_guidance import explain_semantic, SemanticExplanation
 
 
 _WORDS = {
@@ -37,15 +38,16 @@ class StructuralControlRunner:
     reported when there is no independently specified final goal.
     """
 
-    def __init__(self, scope, target, reviewed, *, planner=plan_step):
+    def __init__(self, scope, target, reviewed, *, planner=plan_step, explainer=explain_semantic):
         if (type(scope) is not ControlSession or not scope.selected_structural or
                 not scope.allow_provider_frames or type(target) is not AgentNativeTarget or
                 target._known_navigation is not True or target.requires_action_review is not False or
-                not callable(planner)):
+                not callable(planner) or not callable(explainer)):
             raise Rejected("Explicit known selected-app structural scope required.")
         validate_observation(reviewed, target.identity, max_age=MAX_APPROVAL_AGE)
         self.scope, self.target, self.reviewed = scope, target, reviewed
         self.planner = planner
+        self.explainer = explainer
         self._closed = False
         self._used = False
 
@@ -54,9 +56,54 @@ class StructuralControlRunner:
         self.scope.close()
         self.target.close()
 
+    def _explain_current(self,command,cancel,*,guard_ok,emit):
+        # The same reviewed exact native target and screenshot are required.
+        # No SetForegroundWindow, pointer, input, broker or mutation is used.
+        def guard():
+            try:
+                return (not self._closed and not cancel.is_set() and self.scope.current(command)
+                        and guard_ok() is True and self.target._foreground()==self.target.identity.hwnd)
+            except Exception:
+                return False
+        if not guard():
+            raise Rejected("Focus the exact reviewed selected app before read-only explanation; no focus changed.")
+        self.scope.reserve_read_only(command)
+        current=self.target.observe()
+        validate_observation(current,self.target.identity)
+        if not guard() or not same_observation(current,self.reviewed) or current.png!=self.reviewed.png:
+            self._used=True
+            raise Rejected("Selected app changed since the consented preview; no provider transfer.")
+        frame=self.target.capture()
+        if frame.identity!=current.identity or frame.png!=current.png or not guard():
+            self._used=True
+            raise Rejected("Read-only selected frame does not equal the reviewed image; no provider transfer.")
+        try:
+            self.target.verify_frame(frame)
+            if not guard():
+                raise Rejected("Selected frame revoked before read-only explanation.")
+            emit("thinking","Explaining exact reviewed selected app; no desktop input.")
+            explanation=self.explainer(frame,command.transcript,remote_consent=True,guard_ok=guard)
+            if type(explanation) is not SemanticExplanation or not guard():
+                raise Rejected("Selected app explanation revoked or invalid.")
+            self.target.verify_frame(frame)
+            after=self.target.observe()
+            validate_observation(after,self.target.identity)
+            if not guard() or not same_observation(current,after) or current.png!=after.png:
+                raise Rejected("Selected app changed before explanation acceptance.")
+            self.reviewed=after
+            return ControlResult((),"Read-only model explanation of exact observed selected app. No desktop input.",
+                                 summary=explanation.text,source="Selected app")
+        except Exception:
+            self._used=True
+            raise
+
     def run(self, command, cancel, *, foreground, guard_ok, bind_broker, emit):
         if self._closed or self._used or not self.scope.current(command) or command.search_query is not None:
             raise Rejected("Selected app preview consumed or command stale; re-arm a fresh exact preview.")
+        if command.ordinal_only:
+            raise Rejected("Ordinal browser result selection is not authorized in the selected app scope.")
+        if command.read_only:
+            return self._explain_current(command,cancel,guard_ok=guard_ok,emit=emit)
         self._used = True
         heard = _norm(command.transcript)
         allowed = tuple(kind for kind, words in _WORDS.items() if _word(heard, words))

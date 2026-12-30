@@ -388,6 +388,8 @@ class ConcurrentDesktopController(DesktopController):
         if scope is not None:
             scope.close()
         self.control_final_pending=None
+        if hasattr(self.bar,"clear_control_result"):
+            self.bar.clear_control_result()
         if getattr(self,"control_runner",None) is not None and not self._busy():
             self.control_runner.close()
             self.control_runner=None
@@ -404,6 +406,20 @@ class ConcurrentDesktopController(DesktopController):
             return False
         self.media_events.put((lease,"control_final",(command,self.voice_revision)))
         return True
+
+    def _accept_control_result(self,lease,value):
+        """Local UI-only result; never a new action, speech or provider send."""
+        from .control_runner import ControlResult
+        scope,runner,dto,revision,generation,result=value
+        gate=getattr(self,"command_turn",None)
+        if (scope is not self.control_session or runner is not self.control_runner
+                or scope.remaining_seconds<=0 or lease is not self.media_lease
+                or not self.coordinator.current(lease) or self.stop_requested
+                or generation!=self.generation or self.cancel.is_set() or self.voice_revision!=revision
+                or gate is None or not gate.valid_final(dto.revision,dto.transcript)
+                or type(result) is not ControlResult):
+            return False
+        return self.bar.set_control_result(explanation=result.summary,source=result.source,choices=result.choices)
 
     def _dispatch_control_final(self):
         pending=self.control_final_pending
@@ -439,6 +455,8 @@ class ConcurrentDesktopController(DesktopController):
                     emit=lambda phase,msg:self._emit(generation,phase,msg))
                 if type(result) is not ControlResult or cancel.is_set() or not current():
                     return False
+                if result.source is not None and (result.summary or result.choices):
+                    self.media_events.put((lease,"control_result",(scope,runner,dto,revision,generation,result)))
                 self._emit(generation,"idle",result.message)
                 return False  # Verified steps are not an independently proven entire objective.
             finally:
@@ -489,6 +507,8 @@ class ConcurrentDesktopController(DesktopController):
         if scope is not None:
             scope.revoke_command()
             self.control_final_pending=None
+            if hasattr(self.bar,"clear_control_result"):
+                self.bar.clear_control_result()
         self._on_user_event(lease,LiveUserEvent("reset_review"))
         self._on_user_event(lease,LiveUserEvent("onset"))
         self.heard=None
@@ -971,6 +991,8 @@ class ConcurrentDesktopController(DesktopController):
     def poll(self):
         if self.correction:
             self.correction=False
+            if hasattr(self.bar,"clear_control_result"):
+                self.bar.clear_control_result()
             self._invalidate_semantic_scope()
             self.preview_frame=None
             self.pending_guide=None
@@ -987,6 +1009,8 @@ class ConcurrentDesktopController(DesktopController):
             if kind=="control_final":
                 dto,revision=value
                 self.control_final_pending=(lease,dto,revision)
+            elif kind=="control_result":
+                self._accept_control_result(lease,value)
             elif kind=="heard":
                 self.heard=value
                 self.displayed_proposal=None
@@ -1044,6 +1068,9 @@ class ConcurrentDesktopController(DesktopController):
         super().poll()
         if not self.closing:
             if getattr(self,"control_session",None) is not None:
+                if self.stop_requested or self.control_session.remaining_seconds<=0:
+                    if hasattr(self.bar,"clear_control_result"):
+                        self.bar.clear_control_result()
                 if not self._media_busy():
                     self._close_control()
                 elif not self._busy():

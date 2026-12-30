@@ -48,8 +48,16 @@ choices. Then use **Hold talk** for each deliberate instruction; ordinary
 operations inside that grant do not require a second transcript submission.
 The control session uses the existing normal Windows activation, exact native
 identity, human-input cancellation, emergency Stop, and independent action
-and result checks. Model proposals cannot create their own authority. The
-separate legacy Live review workflow is still available.
+and result checks. Model proposals cannot create their own authority. Deliberate screen questions
+(e.g. “Bro, meri screen dekho”, “What is visible?”) use the exact current
+already authorized foreground public browser or previously reviewed selected
+known ordinary app with separate frame-sharing consent. They do not launch,
+focus, click, search, save or perform structural operations. Local Result
+shows a bounded, source-qualified model explanation. A generic screen answer
+is not automatically retained as a writable document summary. If the exact
+foreground/consented source changed, explanation stops rather than exposing
+a different frame. No additional spoken result claim.
+The separate legacy Live review workflow is still available.
 
 The held audio is sent to Gemini Live and a separate one-shot recognition
 request over the exact locally sealed turn. Final recognition must complete
@@ -61,8 +69,10 @@ Voice output is not a receipt for native work. No paid fallback.
 
 Dynamic browser navigation selects only exact independently observed public
 links on preapproved hosts. Generic link order is **not** evidence of organic
-search-result rank: say the exact visible result title instead of an ambiguous
-ordinal where rank cannot be verified. New document saving verifies exact
+search-result rank. If an ordinal cannot be verified, the read-only Result tab
+shows up to six independently observed safe unique approved visible titles in
+alphabetical (not result-ranked) order. No link is opened. Deliberately speak
+the exact title on the current page to request navigation. New document saving verifies exact
 native readback and the actual new file's digest; no overwrite or model-chosen
 output path. Unexpected/uncertain effects stop rather than retry silently.
 

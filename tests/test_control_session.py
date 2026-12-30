@@ -45,6 +45,10 @@ class ControlSessionTests(unittest.TestCase):
         cmd=self.command("Second result kholo")
         destination="https://www.youtube.com/watch?v=J9aZ3_0LxQ1"
         link=VisibleLink("native-chrome","rev-123",source,self.clock.now,2,"Python Tutorial",destination,result_rank_verified=True)
+        self.assertTrue(cmd.ordinal_only)
+        with self.assertRaises(Rejected):self.session.authorize(cmd,"open_link","chrome",url=destination,title=link.title,ordinal=2,evidence=link,target_verified=True)
+        self.session.reserve_disambiguation(cmd)
+        cmd=self.command("Open Python Tutorial")
         self.action(cmd,"open_link","chrome",ActionEvidence("open_link","chrome","native-chrome",True,url=destination,source_url=source),url=destination,title=link.title,ordinal=2,evidence=link,target_verified=True)
         cmd=self.command("Ruko, mujhe Java ke tutorials chahiye")
         source=self.search(cmd,"Java ke tutorials")
@@ -137,11 +141,52 @@ class ControlSessionTests(unittest.TestCase):
         url="https://www.youtube.com/watch?v=J9aZ3_0LxQ1"
         link=VisibleLink("native-chrome","r",source,self.clock.now,2,"Tutorial",url)
         with self.assertRaises(Rejected):self.session.authorize(cmd,"open_link","chrome",url=url,title="Tutorial",ordinal=2,evidence=link,target_verified=True)
+        self.assertFalse(self.session.reserve_disambiguation(cmd).is_set())
+        with self.assertRaises(Rejected):self.session.reserve_disambiguation(cmd)
         cmd=self.command("Open Tutorial")
         p=self.session.authorize(cmd,"open_link","chrome",url=url,title="Tutorial",ordinal=2,evidence=link,target_verified=True)
         self.session.claim(p);self.assertTrue(self.session.permit_current(p))
         self.live=False
         self.assertFalse(self.session.permit_current(p));self.assertTrue(p.cancel.is_set())
+
+    def test_read_only_explanation_has_no_native_or_persisted_draft_authority(self):
+        cmd=self.command("Chrome kholo");self.launch(cmd)
+        cmd=self.command("Search lunar observation");source=self.search(cmd,"lunar observation")
+        cmd=self.command("Bro, meri screen dekho")
+        self.assertTrue(cmd.read_only)
+        for kind,app in (("launch","notepad"),("search","chrome"),("open_link","chrome"),("save","notepad"),("draft","notepad"),("structural","chrome"),("switch","chrome")):
+            with self.subTest(kind=kind),self.assertRaises(Rejected):self.session.authorize(cmd,kind,app,target_verified=True)
+        self.action(cmd,"summarize","chrome",ActionEvidence("summarize","chrome","native-chrome",True,text="Observed search page",sha256=digest("Observed search page"),source_url=source),target_verified=True)
+        self.assertIsNone(self.session.summary_text)
+        with self.assertRaises(Rejected): self.session.authorize(cmd,"summarize","chrome",target_verified=True)
+        cmd=self.command("What is visible?"); self.assertTrue(cmd.read_only)
+        cmd=self.command("Summarize this page"); self.assertTrue(cmd.read_only)
+        self.action(cmd,"summarize","chrome",ActionEvidence("summarize","chrome","native-chrome",True,text="Summary text",sha256=digest("Summary text"),source_url=source),target_verified=True)
+        self.assertEqual(self.session.summary_text,"Summary text")
+
+    def test_literal_correction_needs_prior_verified_search(self):
+        with self.assertRaises(Rejected):self.command("Actually meteor shower observation guides chahiye")
+        cmd=self.command("Chrome kholo");self.launch(cmd)
+        cmd=self.command("Search lunar observation");self.search(cmd,"lunar observation")
+        cmd=self.command("Actually meteor shower observation guides chahiye")
+        self.assertEqual(cmd.search_query,"meteor shower observation guides")
+        with self.assertRaises(Rejected):self.session.authorize(cmd,"search","chrome",value="made-up query",target_verified=True)
+        cmd=self.command("Ruko, sirf Hindi wale courses dikhao")
+        self.assertEqual(cmd.search_query,"Hindi wale courses")
+
+    def test_selected_read_only_capability_is_one_budget_without_native_operation(self):
+        s=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,allow_provider_frames=True,clock=self.clock)
+        c=s.begin_command("What is visible?",1,1,voice_current=lambda:True)
+        self.assertTrue(c.read_only)
+        with self.assertRaises(Rejected):s.reserve_structural(c)
+        with self.assertRaises(Rejected):s.reserve_disambiguation(c)
+        self.assertFalse(s.reserve_read_only(c).is_set())
+        with self.assertRaises(Rejected):s.reserve_read_only(c)
+        self.assertEqual(s.remaining_actions,s.max_actions-1)
+
+    def test_mixed_description_and_mutation_requires_separate_commands(self):
+        for t in ("Explain this page and open Chrome","Summarize this page then save it", "Bro meri screen dekho aur Chrome kholo"):
+            with self.subTest(t=t),self.assertRaises(Rejected):self.command(t)
 
     def test_explicit_search_only_query_not_action_authority(self):
         cmd=self.command("Search how to send email")

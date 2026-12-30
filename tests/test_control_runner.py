@@ -67,7 +67,33 @@ class ControlRunnerTests(unittest.TestCase):
         self.assertEqual([r.kind for r in self.scope.receipts],['launch','search','open_link','summarize'])
     def test_unverified_ordinal_does_not_dispatch(self):
         self.turn('Search Python',ControlProposal('launch','chrome'),ControlProposal('search','Python'),ControlProposal('done'))
-        with self.assertRaises(Rejected):self.turn('Second result kholo',ControlProposal('open_link',self.browser.link.id))
+        count=len(self.contexts)
+        result=self.turn('Second result kholo')
+        self.assertEqual(result.choices,('Learn Python',));self.assertEqual(result.verified_actions,())
+        self.assertIn('rank is unverified',result.message);self.assertEqual(len(self.contexts),count)
+        self.assertEqual(self.browser.calls,[('search','Python')])
+        result=self.turn('Open Learn Python',ControlProposal('open_link',self.browser.link.id),ControlProposal('done'))
+        self.assertEqual(result.verified_actions,('open_link',))
+    def test_read_only_question_rejects_mutation_and_does_not_retain_general_answer(self):
+        self.turn('Search Python',ControlProposal('launch','chrome'),ControlProposal('search','Python'),ControlProposal('done'))
+        with self.assertRaises(Rejected):self.turn('Bro, meri screen dekho',ControlProposal('search','Java'))
+        self.assertEqual(self.browser.calls,[('search','Python')]);self.assertIsNone(self.scope.summary_text)
+        result=self.turn('What is visible?',ControlProposal('summarize','Visible introduction.'))
+        self.assertEqual(result.summary,'Visible introduction.');self.assertEqual(result.source,'www.google.com')
+        self.assertIsNone(self.scope.summary_text);self.assertEqual(self.browser.calls,[('search','Python')])
+    def test_read_only_stale_pixels_rejected_before_display(self):
+        self.turn('Search Python',ControlProposal('launch','chrome'),ControlProposal('search','Python'),ControlProposal('done'))
+        def changing(*args,**kwargs):
+            image=io.BytesIO();Image.new('RGB',(400,240),'red').save(image,format='PNG');self.browser.png=image.getvalue()
+            return ControlProposal('summarize','Old view')
+        self.runner.planner=changing
+        with self.assertRaises(Rejected):self.turn('What is visible?')
+        self.assertIsNone(self.scope.summary_text)
+    def test_changed_page_after_disambiguation_never_uses_cached_selection(self):
+        self.turn('Search Python',ControlProposal('launch','chrome'),ControlProposal('search','Python'),ControlProposal('done'))
+        result=self.turn('Second result kholo');self.assertEqual(result.choices,('Learn Python',))
+        self.browser.url='https://www.google.com/search?q=Other'
+        with self.assertRaises(Rejected):self.turn('Open Learn Python',ControlProposal('open_link',self.browser.link.id))
         self.assertEqual(self.browser.calls,[('search','Python')])
     def test_cancelled_command_never_launches(self):
         self.cancel.set()
@@ -115,3 +141,26 @@ class ActualControllerIngressTests(unittest.TestCase):
         ctl._start.assert_called_once()
         ctl.command_turn.press()
         self.assertFalse(ctl._on_final_command(lease,dto))
+
+    def test_control_result_exact_lease_generation_and_voice_gate_only(self):
+        from skydive_assist.concurrent_controller import ConcurrentDesktopController
+        from skydive_assist.session_coordinator import ConcurrentSessionCoordinator
+        from skydive_assist.live_guidance import FinalVoiceCommand
+        from skydive_assist.command_turn import CommandTurn
+        from skydive_assist.control_runner import ControlResult
+        from tests.test_final_voice_command import seal
+        ctl=ConcurrentDesktopController.__new__(ConcurrentDesktopController)
+        ctl.coordinator=ConcurrentSessionCoordinator();ctl.media_lease=ctl.coordinator.start('media')
+        ctl.control_session=ControlSession(authorized=True,approved_apps=('chrome',),allow_provider_frames=True)
+        ctl.control_runner=Mock();ctl.bar=Mock();ctl.bar.set_control_result.return_value=True
+        ctl.voice_revision=4;ctl.generation=12;ctl.cancel=threading.Event();ctl.stop_requested=False
+        ctl.command_turn=CommandTurn(final_capture=True)
+        revision=seal(ctl.command_turn);turn=ctl.command_turn.take_sealed()
+        self.assertTrue(ctl.command_turn.complete_final(turn,'What is visible?'))
+        dto=FinalVoiceCommand(revision,'What is visible?')
+        result=ControlResult((),'Read-only explanation.',summary='Visible heading',source='www.google.com')
+        value=(ctl.control_session,ctl.control_runner,dto,4,12,result)
+        self.assertTrue(ctl._accept_control_result(ctl.media_lease,value))
+        ctl.bar.set_control_result.assert_called_once_with(explanation='Visible heading',source='www.google.com',choices=())
+        ctl.command_turn.press();self.assertFalse(ctl._accept_control_result(ctl.media_lease,value))
+        ctl.bar.set_control_result.assert_called_once()

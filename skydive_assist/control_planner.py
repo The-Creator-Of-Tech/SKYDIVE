@@ -28,6 +28,9 @@ Use dynamic reasoning, not preprogrammed demonstrations:
   the user (must be a substring of the utterance; no credentials/private data).
 - open_link: argument is exactly an ID from the current verified visible
   public link list. Never invent a URL or click arbitrary content.
+- For a local context with read_only_screen=true, answer the explicit screen question
+  using summarize (bounded explanation of visible evidence) or done if uncertain;
+  never suggest or report a native action. This is read-only even in question form.
 - summarize: argument is a bounded plain summary of the actual visible
   approved current page, if requested. Attribute it to visible evidence,
   not hidden or invented facts.

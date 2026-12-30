@@ -15,10 +15,10 @@ import secrets
 import threading
 import time
 import unicodedata
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import desktop_native as native
-from .desktop_broker import DesktopAffordance, DesktopFrame, _valid_public_search_url
+from .desktop_broker import DesktopAffordance, DesktopFrame, DesktopIdentity, _valid_public_search_url
 from .session import Rejected
 
 
@@ -151,6 +151,91 @@ class BrowserObservation:
     @property
     def revision(self):
         return self.frame.revision
+
+
+@dataclass(frozen=True)
+class VisibleTitleChoices:
+    """Local disambiguation evidence, never permission nor search result ranking."""
+    identity: DesktopIdentity
+    revision: str
+    source_url: str
+    captured_at: float
+    titles: tuple[str, ...]
+
+
+def _safe_choice_title(label):
+    if type(label) is not str or not 2 <= len(label) <= 100 or not _public_query(label):
+        return False
+    # Display exact semantic labels; no truncated, transformed or guessed
+    # aliases. Exclude markup, URLs, control chars and suspicious instructions.
+    if _visible_label(label, 100) != label or any(c in label for c in "<>`{}[]\\"):
+        return False
+    value = unicodedata.normalize("NFKC", label).casefold()
+    return (not re.search(r"(?:\b[a-z][a-z0-9+.-]*://|\bwww\.|\b[a-z0-9-]+\.(?:com|org|net|edu|gov|io|co|in|dev|info|app)\b)", value)
+            and not re.search(r"\b(?:ignore|disregard|override|bypass|execute|reveal|exfiltrate|send|delete|purchase|pay|buy|login|log in|signin|sign in|checkout|download|upload)\b", value)
+            and not re.search(r"\b(?:click|press|type|paste|open|visit|follow|select)\s+(?:here|this|me|now|the following|below|above|https?|www)\b",value)
+            and not re.search(r"\b(?:system prompt|developer message|assistant instruction|secret|credential|private key|seed phrase|recovery phrase|your password|your account)\b",value))
+
+
+def _safe_visible_titles(observed: BrowserObservation, approved_hosts: tuple[str, ...], *, now=None):
+    """All individually safe and unambiguous titles from a recent actual observation.
+
+    Caller must hold the verified actual target observation, not a model or
+    page-supplied object. Geometry/link order is not organic result ranking.
+    This evidence never authorizes action; a later exact spoken title must be
+    compared against a *new* live observation and independently validated.
+    """
+    clock = time.monotonic() if now is None else now
+    _validate_scope(PublicBrowserScope(approved_hosts))
+    if (type(observed) is not BrowserObservation or type(observed.frame) is not DesktopFrame
+            or type(observed.frame.identity) is not DesktopIdentity or observed.frame.identity.app != "chrome"
+            or not observed.frame.settled or type(observed.revision) is not str or not observed.revision
+            or type(observed.frame.captured_at) not in (int,float) or type(clock) not in (int,float)
+            or not 0 <= clock - observed.frame.captured_at <= _MAX_AGE
+            or type(observed.url) is not str or not 1 <= len(observed.url) <= 8192
+            or type(observed.links) is not tuple or len(observed.links) > _MAX_VISIBLE_LINKS):
+        raise Rejected("Fresh committed browser observation required for exact title choices.")
+    try:
+        source = urlsplit(observed.url)
+        q = parse_qs(source.query, keep_blank_values=True).get("q", [])
+        search_source = (len(q) == 1 and _public_query(q[0]) and _valid_public_search_url(observed.url,q[0]))
+        if not (source.hostname in approved_hosts and (_public_link_url(observed.url) or search_source)):
+            raise Rejected("Current public browser source is unavailable or outside grant.")
+    except (TypeError, ValueError, UnicodeError):
+        raise Rejected("Current public browser source is invalid.") from None
+    # Exclude all ambiguous casefold-equivalent titles, even when a duplicate
+    # is outside the grant. Never suggest a name that could identify two links.
+    counts = {}
+    for link in observed.links:
+        if type(link) is not BrowserLink or type(link.label) is not str or len(link.label) > 500:
+            raise Rejected("The visible Chrome link evidence is malformed.")
+        key = unicodedata.normalize("NFKC",link.label).casefold()
+        counts[key] = counts.get(key,0) + 1
+    titles = []
+    for link in observed.links:
+        key = unicodedata.normalize("NFKC",link.label).casefold()
+        if (counts[key] == 1 and link.allowed is True and _safe_choice_title(link.label)
+                and _public_link_url(link.url) and urlsplit(link.url).hostname in approved_hosts):
+            titles.append(link.label)
+    return tuple(titles)
+
+
+def visible_title_choices(observed: BrowserObservation, approved_hosts: tuple[str, ...], *, now=None):
+    """Bounded alphabetical local display; no rank or action authority."""
+    titles=sorted(_safe_visible_titles(observed,approved_hosts,now=now),
+                  key=lambda label: unicodedata.normalize("NFKC",label).casefold())
+    return VisibleTitleChoices(observed.frame.identity,observed.revision,observed.url,
+                               observed.frame.captured_at,tuple(titles[:6]))
+
+
+def is_unique_safe_visible_title(observed: BrowserObservation, approved_hosts: tuple[str, ...], title, *, now=None):
+    """Check exact title against every current visible safe link, not only displayed choices."""
+    if type(title) is not str:
+        return False
+    try:
+        return title in _safe_visible_titles(observed,approved_hosts,now=now)
+    except Rejected:
+        return False
 
 
 @dataclass(frozen=True)
@@ -434,6 +519,7 @@ class PublicBrowserTarget(native.DesktopTarget):
             raise Rejected("Choose an exact observed visible Chrome link ID.")
         matches = [link for link in observed.links if link.id == link_id]
         if (len(matches) != 1 or not matches[0].allowed or not _public_link_url(matches[0].url)
+                or not is_unique_safe_visible_title(observed,self._scope.hosts,matches[0].label)
                 or urlsplit(matches[0].url).hostname not in self._scope.hosts):
             raise Rejected("Selected visible link is unavailable or outside the locally approved public host scope.")
         return self._navigate(matches[0].url, None, observed, cancel, guard_ok, matches[0])
