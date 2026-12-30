@@ -118,3 +118,24 @@ class AgentRunnerTests(unittest.TestCase):
         wire=json.dumps(transport.call_args.args[1])
         self.assertNotIn(literal,wire)
         self.assertIn("local_literal_authorized",wire)
+
+
+    def test_actual_runner_stops_verified_reverse_cycle_without_next_dispatch(self):
+        target,broker,review=self.target()
+        replies=iter((NextAction("expand",fixture.EID,expected="expanded"),
+                      NextAction("collapse",fixture.EID,expected="collapsed"),
+                      NextAction("expand",fixture.EID,expected="expanded"),
+                      NextAction("collapse",fixture.EID,expected="collapsed"),
+                      NextAction("expand",fixture.EID,expected="expanded")))
+        emit=Mock()
+        self.assertFalse(run_agent(broker,review,emit,planner=lambda *a,**kw:next(replies)))
+        self.assertEqual([action.kind for action in target.executed],["expand","collapse","expand","collapse"])
+        self.assertFalse(broker.completed)
+        self.assertTrue(any(call.args[0]=="paused" and "cycle" in call.args[1].lower() for call in emit.call_args_list))
+
+    def test_actual_runner_repeated_scroll_with_different_verified_states_not_stuck(self):
+        target,broker,review=self.target(GoalCheck(fixture.SID,"scroll_vertical",50.))
+        self.assertTrue(run_agent(broker,review,Mock(),planner=lambda *_a,**_kw:NextAction(
+            "scroll",fixture.SID,"down",1,"scroll_changed")))
+        self.assertEqual(len(target.executed),4)
+        self.assertTrue(broker.completed)

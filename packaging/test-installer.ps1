@@ -52,6 +52,14 @@ try {
     Assert-True ($uninstallers.Count -eq 1) 'Expected exactly one actual uninstaller.'
     $uninstaller=$uninstallers[0].FullName
     $checks.Add('fresh actual installer completed')
+    $sourceLicense=Join-Path $installRoot 'docs\third-party-notices\freefall-source\LICENSE'
+    $sourceNotices=Join-Path $installRoot 'docs\THIRD_PARTY_NOTICES.md'
+    Assert-True (Test-Path -LiteralPath $sourceLicense -PathType Leaf) 'Installed Freefall MIT source license missing.'
+    Assert-True ((Get-FileHash -LiteralPath $sourceLicense -Algorithm SHA256).Hash.ToLowerInvariant() -eq '88609e5af51d7179633b2f967375596b4d99dc9f3c58d713d3be57b23ba9d9ad') 'Installed Freefall MIT source license hash mismatch.'
+    Assert-True (Test-Path -LiteralPath $sourceNotices -PathType Leaf) 'Installed third-party source attribution missing.'
+    Assert-True ((Get-Content -LiteralPath $sourceNotices -Raw).Contains('548a00995765f6f5c8c3d8b6a3b9ddf98026ba88')) 'Installed third-party source attribution missing exact pin.'
+    $checks.Add('actual installed Freefall pinned MIT license and source attribution verified')
+
     Assert-True (Test-Path -LiteralPath $shortcut -PathType Leaf) 'Per-user Start menu shortcut missing.'
     $wsh=New-Object -ComObject WScript.Shell
     $link=$wsh.CreateShortcut($shortcut)

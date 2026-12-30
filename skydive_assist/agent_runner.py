@@ -12,6 +12,7 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
     """
     from .agent_session import PolicyBroker,NextAction,StaleObservation,same_observation,MAX_AGE
     from .agent_task import AgentTaskRouter
+    from .freefall_recovery import CycleGuard
     multi=type(broker) is AgentTaskRouter
     if type(broker) is not PolicyBroker and not multi:
         raise Rejected("AGENT: A scoped policy broker is required.")
@@ -24,6 +25,7 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
         if not guard():
             raise Rejected("AGENT: Scope stopped or manual activity guard unavailable.")
     progress=[]
+    recovery=CycleGuard(broker.scope.epoch,tuple(item["id"] for item in broker.app_choices) if multi else ("selected",))
     stale=0
     try:
         require()
@@ -51,6 +53,8 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
             if type(proposal) is not NextAction:
                 raise Rejected("AGENT: Planner returned invalid action type.")
             emit("acting","Reobserving and independently checking proposed operation.",None)
+            before=current
+            before_app=broker.active_grant if multi else "selected"
             try:
                 receipt=broker.step(proposal,current)
             except StaleObservation:
@@ -96,6 +100,15 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
                 emit("idle","Actual authorized literal readback verified; no post-edit image sent." if proposal.kind=="edit" else "Independently specified observable goal verified.",current)
                 require()
                 return True
+            # MIT-derived Freefall repeated-action algorithm on *independently
+            # verified* typed transitions only. Never grants new action or
+            # treats pixels/model feedback as evidence of task completion.
+            decision=recovery.record(before,receipt,epoch=broker.scope.epoch,
+                before_app=before_app,after_app=broker.active_grant if multi else "selected")
+            if decision.review_required:
+                require()
+                emit("paused",decision.reason or "Verified state cycle detected; review before another operation.",current)
+                return False
             if receipt.action_count>=broker.scope.max_actions:
                 emit("paused","Bounded session used all steps; verified actions recorded. Review result.",current)
                 return False

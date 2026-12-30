@@ -45,6 +45,17 @@ Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination (Join-Path $do
 Get-ChildItem -LiteralPath (Join-Path $repo 'docs') -File -Filter '*.md' | Copy-Item -Destination $docs
 & $py packaging/collect_notices.py (Join-Path $docs 'third-party-notices')
 if ($LASTEXITCODE -ne 0) { throw 'Dependency notice collection failed.' }
+# MIT source adaptation notice and unchanged pinned upstream license are
+# distributed with the frozen application, not just in the source checkout.
+$upstreamNotice=Join-Path $repo 'third_party\freefall\LICENSE'
+if ((Get-FileHash -LiteralPath $upstreamNotice -Algorithm SHA256).Hash.ToLowerInvariant() -ne '88609e5af51d7179633b2f967375596b4d99dc9f3c58d713d3be57b23ba9d9ad') {
+    throw 'Pinned Freefall MIT license bytes do not match reviewed upstream.'
+}
+Copy-Item -LiteralPath (Join-Path $repo 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $docs 'THIRD_PARTY_NOTICES.md')
+$sourceNotice=Join-Path $docs 'third-party-notices\freefall-source'
+New-Item -ItemType Directory -Path $sourceNotice | Out-Null
+Copy-Item -LiteralPath $upstreamNotice -Destination (Join-Path $sourceNotice 'LICENSE')
+
 & $py -m pip freeze | Set-Content -LiteralPath (Join-Path $docs 'build-dependencies.txt') -Encoding UTF8
 $installer=Join-Path $out 'Aero-Workbench-Windows-Setup.exe'
 if (Test-Path -LiteralPath $installer) { throw 'Refusing to overwrite an existing installer output; choose a new output directory.' }

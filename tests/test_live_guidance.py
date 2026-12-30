@@ -282,6 +282,63 @@ class LiveGuidanceTests(unittest.TestCase):
         self.assertEqual([r["response"]["status"] for r in responses], ["rejected", "awaiting_user_review"])
         self.assertFalse(any(e.text=="Stop" for e in user))  # interim never becomes objective
 
+    def test_vendored_local_vad_revokes_even_when_provider_pcm_send_stalls(self):
+        import struct
+        stop, sd, events, user = threading.Event(), FakeSD(), [], []
+        loud=struct.pack('<h',6000)*320
+        class BlockedAudioSend(Transport):
+            async def send(self, raw):
+                payload=json.loads(raw)
+                if "audio" in payload.get("realtimeInput",{}):
+                    # Real local detector sees probable onset while this
+                    # synthetic provider send never acknowledges completion.
+                    for _ in range(5):
+                        self.sd.streams[1].kwargs["callback"](loud,320,None,SimpleNamespace(input_overflow=False))
+                    await asyncio.sleep(100)
+                self.sent.append(payload)
+        def revoke(event):
+            user.append(event)
+            if event.kind=="onset": stop.set()
+        transport=BlockedAudioSend(stop,sd)
+        self.invoke(transport,sd,stop,events,frame=None,user_event=revoke)
+        self.assertEqual(user,[live.LiveUserEvent("onset")])
+        self.assertFalse(any("audio" in m.get("realtimeInput",{}) for m in transport.sent))
+        self.assertTrue(all(x.closed and x.aborted for x in sd.streams))
+
+    def test_live_review_uses_bounded_raw_piece_snapshots_not_guessed_spaces(self):
+        stop,events=threading.Event(),[]
+        progress=live._Progress(sent_pcm=True)
+        for piece in ("Open Note","pad"," and type (2024)"):
+            live._input_event({"inputTranscription":{"text":piece}},stop,progress,events.append)
+        self.assertEqual(progress.latest_transcript,"Open Notepad and type (2024)")
+        self.assertEqual([e.text for e in events if e.kind=="transcript_partial"],
+            ["Open Note","Open Notepad","Open Notepad and type (2024)"])
+        # Noise annotations only do not generate a new objective.
+        progress=live._Progress(sent_pcm=True);events=[]
+        live._input_event({"inputTranscription":{"text":"[BLANK_AUDIO]"}},stop,progress,events.append)
+        self.assertFalse(progress.latest_transcript)
+        self.assertFalse(any(e.kind=="transcript_partial" for e in events))
+        # Never truncate an overlong transcript to an executable suffix.
+        progress=live._Progress(sent_pcm=True)
+        live._input_event({"inputTranscription":{"text":"x"*999}},stop,progress,events.append)
+        with self.assertRaises(live.LiveFailure) as raised:
+            live._input_event({"inputTranscription":{"text":"more"}},stop,progress,events.append)
+        self.assertEqual(raised.exception.category,"transcript_limit")
+        self.assertFalse(progress.latest_transcript)
+
+    def test_whole_stop_transcript_only_revokes_not_task_proposal(self):
+        stop, proposals, cancels=threading.Event(),[],[]
+        async def probe():
+            ws=Transport(stop,FakeSD())
+            lane=live._TaskLane(lambda req:proposals.append(req) or True,cancels.append)
+            for i, phrase in enumerate(("Stop please","रुको","Ruko!","bas karo bro")):
+                progress=live._Progress(sent_pcm=True,latest_transcript=phrase,transcript_at=time.monotonic())
+                await lane.propose(ws,{"functionCalls":[{"id":str(i),"name":live.TASK_NAME,
+                    "args":{"intent":"navigate_selected_app","objective":phrase}}]},stop,progress)
+            self.assertTrue(all(x["toolResponse"]["functionResponses"][0]["response"]["status"]=="rejected"
+                                for x in ws.sent))
+        asyncio.run(probe());self.assertEqual(proposals,[]);self.assertEqual(cancels,[])
+
     def test_input_revoke_may_stop_before_publishing_transcript(self):
         user, stop = [], threading.Event()
         def callback(event):

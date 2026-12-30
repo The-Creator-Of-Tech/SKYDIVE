@@ -28,6 +28,7 @@ import time
 from urllib.parse import urlencode
 
 from . import win32 as native
+from .input_provenance import tagged_key_input, tagged_mouse_input
 from . import read_only_window as checks
 from .desktop_broker import (DesktopIdentity, DesktopFrame, DesktopAffordance, DesktopAction,
                              _valid_public_search_url, _normalize_newlines)
@@ -888,10 +889,7 @@ def _modifiers_released():
 
 
 def _keyboard(vk=0, scan=0, flags=0):
-    event = _Input()
-    event.kind = 1
-    event.keyboard = _Keyboard(vk, scan, flags, 0, 0)
-    return event
+    return tagged_key_input(_Input, _Keyboard, vk, scan, flags)
 
 
 def _absolute_point(x, y, desktop):
@@ -905,10 +903,7 @@ def _absolute_point(x, y, desktop):
 
 
 def _mouse(flags, dx=0, dy=0):
-    item = _Input()
-    item.kind = 0
-    item.mouse = _Mouse(dx, dy, 0, flags, 0, 0)
-    return item
+    return tagged_mouse_input(_Input, _Mouse, flags, dx, dy)
 
 
 class DesktopTarget:
@@ -1162,7 +1157,7 @@ class DesktopTarget:
             _modifiers_released()
 
         # Injected absolute virtual-desktop motion, distinguishable from
-        # manual movement by Windows low-level mouse hook injected flags.
+        # other input by Windows low-level injected flag + local provenance tag.
         self._send([_mouse(0x0001 | 0x4000 | 0x8000, dx, dy)], cancelled, move_guard)
 
         def guard():

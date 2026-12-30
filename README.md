@@ -258,3 +258,19 @@ on Linux. On Windows the native returned-handle directory operation is separatel
 verified by the actual host tests. This is genuine local
 file output, not Notepad/browser automation, autonomous folder management, or
 verified end-to-end voice/task parity. See [local file output scope](docs/WORKSPACE-OUTPUT.md).
+
+
+## Freefall source integration development branch
+
+A separate development branch, `feature/freefall-engine-integration`, selectively
+reuses actual MIT-licensed source from the exact official
+[Freefall v0.5.0 commit](https://github.com/walidboulanouar/freefall/tree/548a00995765f6f5c8c3d8b6a3b9ddf98026ba88)
+within the existing independent scoped desktop engine. It adapts native
+input provenance, bounded verified-cycle recovery, local voice activity and
+whole-stop recognition, exact bounded transcript review, and optional scoped
+teaching marker geometry. No upstream binary, unrestricted line-command
+executor, provider key, network/update configuration, broad screen capture or
+branding is bundled. Source map, adaptations, rejected alternatives and actual
+acceptance limitations are in [Freefall integration evaluation](docs/FREEFALL-INTEGRATION.md)
+and [third-party source notices](THIRD_PARTY_NOTICES.md). No claim of full
+Freefall or OpenAI Skydive feature parity follows from selective reuse.

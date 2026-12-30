@@ -1,13 +1,16 @@
 """Opt-in per-task physical activity cancellation, not a key logger.
 
-Only low-level injected flags are read. No key codes, text, coordinates,
-buttons, timestamps or raw events are stored or exposed. Hooks never block
+Only low-level injected flags and a local attribution tag are read. No
+key codes, text, coordinates, buttons, timestamps or raw events are stored
+or exposed. Physical input and unknown injected input both disarm the task. Hooks never block
 input and are installed only during an explicitly authorized desktop task.
 """
 import ctypes as C
 from ctypes import wintypes as W
 import sys
 import threading
+
+from .input_provenance import own_injected_event
 
 _GUARD_SLOT=threading.Lock()
 
@@ -55,16 +58,18 @@ class ManualActivityGuard:
     def pending(self):
         return bool(self._thread and self._thread.is_alive())
 
-    def _physical(self,flags,injected_flag):
-        # Read only whether an event is injected. One signal per consented task.
-        if not flags & injected_flag and not self._triggered.is_set() and not self.closing.is_set():
+    def _physical(self,flags,injected_flag,extra=0):
+        # No content or events are retained. Distinguish only our own
+        # verified synthetic events; any other source means human priority.
+        if (not own_injected_event(flags,injected_flag,extra)
+                and not self._triggered.is_set() and not self.closing.is_set()):
             self._triggered.set()
             self.signal()
 
     def _run(self):
         from . import win32 as native
-        # Layout includes native fields solely to access flags; no other
-        # fields are read, retained, logged or sent.
+        # Layout includes other native fields solely to reach flags/extra.
+        # No key/code/coordinate fields are read, retained, logged or sent.
         class KeyboardEvent(C.Structure):
             _fields_=[("vkCode",W.DWORD),("scanCode",W.DWORD),("flags",W.DWORD),
                       ("time",W.DWORD),("extra",C.c_size_t)]
@@ -83,18 +88,34 @@ class ManualActivityGuard:
         @HOOKPROC
         def keyboard(code,wparam,lparam):
             try:
-                if code>=0 and lparam:
-                    self._physical(C.cast(lparam,C.POINTER(KeyboardEvent)).contents.flags,0x10)
+                if code>=0:
+                    if lparam:
+                        item=C.cast(lparam,C.POINTER(KeyboardEvent)).contents
+                        self._physical(item.flags,0x10,item.extra)
+                    else:
+                        self._physical(0,0x10,0)
             except Exception:
-                pass
+                # A classification failure is unknown input, never permission
+                # to continue. Still forward the hook unconditionally.
+                try:
+                    self._physical(0,0x10,0)
+                except Exception:
+                    pass
             return next_hook(None,code,wparam,lparam)
         @HOOKPROC
         def mouse(code,wparam,lparam):
             try:
-                if code>=0 and lparam:
-                    self._physical(C.cast(lparam,C.POINTER(MouseEvent)).contents.flags,0x01)
+                if code>=0:
+                    if lparam:
+                        item=C.cast(lparam,C.POINTER(MouseEvent)).contents
+                        self._physical(item.flags,0x01,item.extra)
+                    else:
+                        self._physical(0,0x01,0)
             except Exception:
-                pass
+                try:
+                    self._physical(0,0x01,0)
+                except Exception:
+                    pass
             return next_hook(None,code,wparam,lparam)
         khook=mhook=None
         try:

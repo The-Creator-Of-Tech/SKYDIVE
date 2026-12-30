@@ -11,6 +11,7 @@ import sys
 import threading
 
 from . import win32 as native
+from .freefall_guide_geometry import GuideArrow, scoped_guide_arrow
 from .session import Rejected
 
 TTL_SECONDS = 4.5
@@ -34,6 +35,7 @@ class Placement:
     bounds: tuple[int, int, int, int]
     center: tuple[int, int]
     label: tuple[int, int, int, int] | None
+    arrow: GuideArrow | None = None
 
 
 def _valid_point(point):
@@ -73,7 +75,14 @@ def _placement(client, point, text=""):
     bounds = ring if label is None else (
         min(ring[0], label[0]), min(ring[1], label[1]),
         max(ring[2], label[2]), max(ring[3], label[3]))
-    return Placement(bounds, (x, y), label)
+    # Add a local, in-scope direction cue only to an already reviewed
+    # labelled guide and only when its entire painted footprint fits.
+    arrow = scoped_guide_arrow(client, (x, y), RADIUS, label) if label is not None else None
+    if arrow is not None:
+        a = arrow.bounds
+        bounds = (min(bounds[0], a[0]), min(bounds[1], a[1]),
+                  max(bounds[2], a[2]), max(bounds[3], a[3]))
+    return Placement(bounds, (x, y), label, arrow)
 
 
 def _intersects(a, b):
@@ -137,6 +146,8 @@ if sys.platform == "win32":
     _GetStockObject = native.bind(native.g, "GetStockObject", native.HANDLE, C.c_int)
     _Ellipse = native.bind(native.g, "Ellipse", W.BOOL,
                            native.HDC, C.c_int, C.c_int, C.c_int, C.c_int)
+    _Polyline = native.bind(native.g, "Polyline", W.BOOL,
+                            native.HDC, C.POINTER(W.POINT), C.c_int)
     _SetBkMode = native.bind(native.g, "SetBkMode", C.c_int, native.HDC, C.c_int)
     _SetTextColor = native.bind(native.g, "SetTextColor", W.DWORD, native.HDC, W.DWORD)
     _DrawText = native.bind(native.u, "DrawTextW", C.c_int,
@@ -221,6 +232,17 @@ def _paint(hwnd, placement, text):
                     if not _Ellipse(hdc, cx - RADIUS, cy - RADIUS,
                                     cx + RADIUS + 1, cy + RADIUS + 1):
                         raise Rejected("Guide marker could not be painted.")
+                    if placement.arrow is not None:
+                        # Only local Freefall-derived geometry is accepted;
+                        # native Guide remains hit-transparent, nonactivating
+                        # and scoped to the complete verified popup bounds.
+                        arrow = placement.arrow
+                        for line in ((arrow.start, arrow.tip),
+                                     (arrow.head[0], arrow.tip, arrow.head[1])):
+                            points = (W.POINT * len(line))(
+                                *(W.POINT(x-left, y-top) for x, y in line))
+                            if not _Polyline(hdc, points, len(line)):
+                                raise Rejected("Guide arrow could not be painted.")
                 finally:
                     native.SelectObject(hdc, oldpen)
                     native.DeleteObject(pen)

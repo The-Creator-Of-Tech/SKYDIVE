@@ -23,6 +23,7 @@ from typing import Callable
 
 from .session import Rejected
 from .command_turn import CommandTurn
+from .voice_activity import LocalVoiceActivity, append_review_fragment, has_review_words, is_stop_only
 
 MODEL = "gemini-live-1"
 ENDPOINT = ("wss://generativelanguage.googleapis.com/ws/"
@@ -116,7 +117,7 @@ class LiveFailure(Rejected):
 class LiveUserEvent:
     """Untrusted provider input; no speaker authentication or task authority.
 
-    'onset' means conservative revoke signal, NOT authenticated/measured speech onset.
+    'onset' means conservative revoke signal, including local energy VAD, NOT authenticated speech.
     'transcript_partial' is review-only; no undocumented finality is inferred.
     'reset_review' clears prior consumed proposal text only on new valid input.
     """
@@ -152,6 +153,7 @@ class _Progress:
     transcript_events: int = 0
     latest_transcript: str = ""
     heard_transcript: str = ""
+    heard_raw: str = ""
     transcript_at: float = 0.0
     reset_review_on_input: bool = False
     command_revision: int | None = None
@@ -288,11 +290,12 @@ def _audio_module():
 class _Audio:
     """Bounded callback buffers; no blocking device reads in the async loop."""
 
-    def __init__(self, sd, stop, meter=None, command_turn=None):
+    def __init__(self, sd, stop, meter=None, command_turn=None, local_activity=None):
         self.sd = sd
         self.stop = stop
         self.meter = meter
         self.command_turn = command_turn
+        self.local_activity = local_activity
         self.closed = threading.Event()
         self.failed = threading.Event()
         self.failure = "microphone_overflow"
@@ -310,6 +313,8 @@ class _Audio:
             return
         try:
             data=bytes(indata)
+            if self.local_activity is not None:
+                self.local_activity.feed(data)
             if self.command_turn is None:
                 self.mic.put_nowait(data)
             else:
@@ -342,6 +347,8 @@ class _Audio:
             del self.output[:length]
             if length and self.command_turn is not None:
                 self.command_turn.note_playback()
+            if length and self.local_activity is not None:
+                self.local_activity.playback()
             if self.meter is not None:
                 try:
                     self.meter.observe("speaker",bytes(outdata))
@@ -409,6 +416,8 @@ class _Audio:
 
     def close(self):
         self.closed.set()
+        if self.local_activity is not None:
+            self.local_activity.close()
         # Abort, rather than waiting to play buffered audio, on every exit.
         while self.streams:
             stream = self.streams.pop()
@@ -644,6 +653,14 @@ async def _microphone(ws, audio, stop, progress, emit, user_event=None, command_
         await asyncio.sleep(0)
 
 
+async def _local_voice_activity(detector, stop, progress, user_event):
+    """Independent local VAD signal lane: no remote receive/send required."""
+    while not stop.is_set():
+        if detector.take_onset():
+            _revoke_early_input(stop, progress, user_event, local=True)
+        await asyncio.sleep(.01)
+
+
 def _input_event(content, stop, progress, user_event, command_turn=None):
     """Use only documented inputTranscription, never model/output text.
 
@@ -664,7 +681,8 @@ def _input_event(content, stop, progress, user_event, command_turn=None):
         progress.command_revision = revision
     if not isinstance(item, dict) or type(item.get("text")) is not str:
         return
-    text = item["text"].strip()
+    raw_piece = item["text"]
+    text = raw_piece.strip()
     progress.latest_transcript = ""
     progress.transcript_at = 0.0
     if not text:
@@ -674,7 +692,7 @@ def _input_event(content, stop, progress, user_event, command_turn=None):
             # A proposal consumed the previous transcript. Keep its review
             # visible until a new genuine input fragment arrives, then start
             # a fresh independent review buffer before normal revocation.
-            progress.heard_transcript = ""
+            progress.heard_transcript = progress.heard_raw = ""
             progress.reset_review_on_input = False
             user_event(LiveUserEvent("reset_review"))
             if stop.is_set():
@@ -689,19 +707,27 @@ def _input_event(content, stop, progress, user_event, command_turn=None):
         if progress.transcript_events > MAX_TRANSCRIPT_EVENTS:
             raise _failure("transcript_limit", "stream",
                            "Live input events exceeded the session review limit. Session stopped.")
-        if len(text) > MAX_TRANSCRIPT_CHARS or not text.isprintable():
+        if len(raw_piece) > MAX_TRANSCRIPT_CHARS or not raw_piece.isprintable():
+            progress.heard_transcript = progress.heard_raw = ""
+            progress.reset_review_on_input = True
             return  # revoke only; never pass malformed/control text for review
-        user_event(LiveUserEvent("transcript_partial", text))
-        if not stop.is_set() and len(text) <= 1000:
-            # Mirror controller's bounded fragment merge. If the controller
-            # independently cleared review, it rejects any mismatch.
-            prior = progress.heard_transcript
-            if text.startswith(prior):
-                prior = text
-            elif not prior.endswith(text):
-                prior = (prior + " " + text).strip() if prior else text
-            progress.heard_transcript = prior[-1000:]
-            progress.latest_transcript = progress.heard_transcript
+        # Derived from Freefall's raw piece accumulator. Preserve split words
+        # and actual spaces, support exact cumulative prefix updates, and fail
+        # rather than silently truncate an overlong objective to its tail.
+        combined = append_review_fragment(progress.heard_raw or progress.heard_transcript, raw_piece)
+        if combined is None:
+            progress.heard_transcript = progress.heard_raw = ""
+            raise _failure("transcript_limit", "stream", "Live input events exceeded the session review limit. Session stopped.")
+        if not has_review_words(combined):
+            progress.heard_transcript = progress.heard_raw = ""
+            user_event(LiveUserEvent("reset_review"))
+            return  # no actual review words; never use altered/cleaned text
+        visible = combined.strip()
+        user_event(LiveUserEvent("transcript_partial", visible))
+        if not stop.is_set():
+            progress.heard_raw = combined
+            progress.heard_transcript = visible
+            progress.latest_transcript = visible
             progress.transcript_at = time.monotonic()
     except LiveFailure as exc:
         # Only our local event bound is a trusted categorized diagnostic.
@@ -715,17 +741,17 @@ def _input_event(content, stop, progress, user_event, command_turn=None):
                        "Live input review failed. Session stopped.") from None
 
 
-def _revoke_early_input(stop, progress, user_event, command_turn=None):
+def _revoke_early_input(stop, progress, user_event, command_turn=None, *, local=False):
     """Documented VAD/interim/barge-in signals can revoke, never grant authority.
 
     They may arrive out of order, contain ambient input, or be delayed. Drop
     the prior review buffer even when a new full transcript has not arrived.
     """
-    if user_event is None or stop.is_set() or not progress.sent_pcm:
+    if user_event is None or stop.is_set() or (not local and not progress.sent_pcm):
         return
     if command_turn is not None:
         command_turn.revoke_review()
-    progress.latest_transcript = progress.heard_transcript = ""
+    progress.latest_transcript = progress.heard_transcript = progress.heard_raw = ""
     progress.command_revision = None
     progress.transcript_at = 0.0
     progress.reset_review_on_input = False
@@ -843,7 +869,7 @@ class _TaskLane:
             progress.latest_transcript, progress.transcript_at = "", 0.0
             progress.command_revision = None
             progress.reset_review_on_input = True
-            if (progress.sent_pcm and transcript and 0 <= elapsed <= TASK_TRANSCRIPT_TTL
+            if (progress.sent_pcm and transcript and not is_stop_only(transcript) and 0 <= elapsed <= TASK_TRANSCRIPT_TTL
                     and isinstance(args, dict) and set(args) == {"intent", "objective"}):
                 intent, objective = args["intent"], args["objective"]
                 if (type(intent) is str and intent in TASK_INTENTS and type(objective) is str and
@@ -1017,7 +1043,10 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
             stage = "audio"
             # Open devices only after provider acknowledges setup. Do not send
             # an approved image if the actual audio devices cannot be opened.
-            audio = _Audio(sd, stop, meter, command_turn)
+            # Only the explicitly opted-in reviewed-voice profile gets this
+            # local revoke-only detector. Hold mode already cancels at press.
+            detector = LocalVoiceActivity() if user_event is not None and command_turn is None else None
+            audio = _Audio(sd, stop, meter, command_turn, detector)
             workers = []
             try:
                 audio.open()
@@ -1042,6 +1071,8 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                     return
                 workers = [asyncio.create_task(_microphone(ws, audio, stop, progress, emit, user_event, command_turn)),
                            asyncio.create_task(_speaker(ws, audio, stop, emit, progress, user_event, task_lane, command_turn))]
+                if detector is not None:
+                    workers.append(asyncio.create_task(_local_voice_activity(detector, stop, progress, user_event)))
                 if task_lane is not None and task_lane.outcome is not None:
                     workers.append(asyncio.create_task(_outcomes(ws, stop, task_lane)))
                 if frame_source is not None:
@@ -1120,6 +1151,9 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
     """Run on a worker thread, after explicit one-session remote/media consent.
 
     Optional user_event additionally requires explicit transcription consent.
+    In continuous reviewed mode Freefall's vendored adaptive VAD runs locally
+    only to revoke on probable onset, independent of network transcript delay;
+    it does not identify a speaker, authorize an action, or emit more audio.
     The callback must be nonblocking and immediately invalidate any pending
     native task on onset. Transcript fragments are untrusted, review-only,
     may be delayed or echo playback, and must never directly initiate actions.
