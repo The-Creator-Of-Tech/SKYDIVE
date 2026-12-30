@@ -46,8 +46,31 @@ class UnifiedControlRunner:
         try:self.browser_runner.close()
         finally:self.selected_runner.close()
 
-    def capture_idle_live_frame(self,cancel):return None
-    def live_frame_target_current(self,sample):return False
+    def _live_runner(self):
+        active=self.scope.active_live_scope
+        if active is self.browser_runner.scope:return self.browser_runner
+        if active is self.selected_runner.scope and type(self.selected_runner) is StructuralControlRunner:
+            return self.selected_runner
+        return None
+
+    def capture_idle_live_frame(self,cancel):
+        # Same native lane as all actions and explicit switches. Never
+        # activate a window, and never ask an inactive child to capture.
+        if not self._native_lane.acquire(blocking=False):return None
+        try:
+            if self._closed or cancel.is_set():return None
+            runner=self._live_runner()
+            if runner is None:return None
+            sample=runner.capture_idle_live_frame(cancel)
+            if self._closed or cancel.is_set() or self._live_runner() is not runner:return None
+            return sample
+        finally:self._native_lane.release()
+
+    def live_frame_target_current(self,sample):
+        if self._closed or self._native_lane.locked():return False
+        runner=self._live_runner()
+        return runner is not None and runner.live_frame_target_current(sample) is True
+
     def reply_offer_target_current(self,offer):return False
 
     def _selected(self):

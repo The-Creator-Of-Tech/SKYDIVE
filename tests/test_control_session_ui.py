@@ -304,6 +304,33 @@ class LocalChoicesTests(unittest.TestCase):
             self.choices(**dict(unified,direct_file_save=True),
                          selected_structural_export_aliases=("pinned window 2",))
 
+    def test_unified_active_lane_stream_separate_permissions_and_shared_limit(self):
+        opts=dict(unified_control=True,selected_structural=True,selected_structural_label="Reviewed Reader",
+                  unified_browser_frames=True,unified_selected_frames=True,
+                  allow_hands_free=True,hands_free_model_path=r"C:\Test\model",
+                  model_check=lambda _:True,ttl="120")
+        baseline=self.choices(**opts)
+        self.assertFalse(baseline.unified_live_browser_frames)
+        self.assertFalse(baseline.unified_live_selected_frames)
+        both=self.choices(**opts,unified_live_browser_frames=True,unified_live_selected_frames=True)
+        self.assertTrue(both.unified_live_browser_frames and both.unified_live_selected_frames)
+        self.assertFalse(both.allow_live_scoped_frames)
+        for invalid in ({"ttl":"121"},{"allow_hands_free":False},{"unified_control":False},
+                        {"unified_browser_frames":False},{"unified_selected_frames":False}):
+            with self.subTest(invalid=invalid),self.assertRaises(Rejected):
+                self.choices(**dict(opts,**invalid),unified_live_browser_frames=True)
+        pair=dict(opts,selected_structural_pair=True,pinned_structural_label="Reviewed Clock")
+        self.assertTrue(self.choices(**pair,unified_live_browser_frames=True).unified_live_browser_frames)
+        with self.assertRaises(Rejected):
+            self.choices(**pair,unified_live_selected_frames=True)
+        export=dict(opts,notepad=False,output_path=None,output_folder=r"C:\Test\Output",
+                    selected_structural_direct_save=True,folder_check=lambda _:True)
+        self.assertTrue(self.choices(**export,unified_live_browser_frames=True).unified_live_browser_frames)
+        with self.assertRaises(Rejected):
+            self.choices(**export,unified_live_selected_frames=True)
+        with self.assertRaises(Rejected):
+            self.choices(**opts,unified_live_browser_frames=True,allow_live_scoped_frames=True)
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",
@@ -560,6 +587,42 @@ class ActualConsentModalTests(unittest.TestCase):
             self.assertIn("disabled",browser_frames.state())
             cancel.invoke()
         self._modal_interaction(interact,selected_structural_label="Reviewed Explorer")
+
+    def test_actual_unified_live_opt_ins_independent_and_selected_pair_disables_only_selected(self):
+        def interact(dialog,children):
+            find=lambda kind,caption:next(w for w in children if isinstance(w,kind)
+                                          and w.cget("text").startswith(caption))
+            unified=find(ttk.Checkbutton,"Optional unified session")
+            chrome=find(ttk.Checkbutton,"Isolated ordinary Chrome")
+            structural=find(ttk.Checkbutton,"Allow structural control")
+            pair=find(ttk.Checkbutton,"Also authorize the exact previously pinned")
+            selected_frames=find(ttk.Checkbutton,"Unified: allow fresh reviewed")
+            browser_frames=find(ttk.Checkbutton,"Unified: allow fresh isolated")
+            hands=find(ttk.Checkbutton,"Allow hands-free microphone")
+            browser_live=find(ttk.Checkbutton,"Unified: stream fresh isolated")
+            selected_live=find(ttk.Checkbutton,"Unified: stream fresh exact")
+            cancel=find(ttk.Button,"Cancel")
+            self.assertIn("disabled",browser_live.state())
+            self.assertIn("disabled",selected_live.state())
+            unified.invoke(); chrome.invoke(); structural.invoke()
+            selected_frames.invoke(); browser_frames.invoke(); hands.invoke()
+            self.assertNotIn("disabled",browser_live.state())
+            self.assertNotIn("disabled",selected_live.state())
+            self.assertNotIn("selected",browser_live.state())
+            self.assertNotIn("selected",selected_live.state())
+            browser_live.invoke(); selected_live.invoke()
+            self.assertIn("selected",browser_live.state())
+            self.assertIn("selected",selected_live.state())
+            pair.invoke()
+            self.assertIn("disabled",selected_live.state())
+            self.assertNotIn("selected",selected_live.state())
+            self.assertIn("selected",browser_live.state())
+            browser_frames.invoke()
+            self.assertIn("disabled",browser_live.state())
+            self.assertNotIn("selected",browser_live.state())
+            cancel.invoke()
+        self._modal_interaction(interact,selected_structural_label="Reviewed Reader",
+                                pinned_structural_label="Reviewed Clock")
 
     def test_actual_direct_mode_requires_frame_consent_and_excludes_editor(self):
         def interact(dialog,children):

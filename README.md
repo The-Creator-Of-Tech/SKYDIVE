@@ -175,8 +175,12 @@ can be selected without claiming foreground activation; then deliberately
 request “Open Chrome”. Switching between existing exact targets requires the
 normal verified Windows foreground transition and retained state. One shared
 command/action/time budget, revocation and voice revision gate covers both.
-No inactive frame sharing, continuous frames or wake-free replies in this
-initial unified mode. A selected-source export grant remains source-bound
+Optional hands-free active-lane live frames require additional independent
+streaming consent per eligible lane, at most 120 seconds and one shared
+frame budget: isolated public Chrome or an exact single ordinary reviewed
+nonexport app. Never inactive, editor, multi-window or selected export
+frames; no automatic fallback, and no wake-free replies. A selected-source
+export grant remains source-bound
 and excludes a second browser output; no automatic generic-explanation or
 cross-source transfer is authorized.
 

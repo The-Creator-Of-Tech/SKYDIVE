@@ -298,9 +298,23 @@ transition and requires re-review. Only active child scope may plan or
 execute; a lane-specific explicit summary remains bound to that lane's actual
 verified source, not a generic explanation or automatic cross-source export.
 One exact eligible output grant retains existing no-overwrite/readback policy.
-Initial unified mode does not permit continuous or inactive screen sharing,
-wake-free follow-up, automatic application discovery, arbitrary launch or
-unreviewed model permission changes. The separate existing modes remain.
+Separately opted unified hands-free live frames are active-lane only. Local
+consent may independently permit isolated approved public Chrome frames or
+one exact ordinary reviewed nonexport selected app; no editor, multi-window
+set, selected export or inactive source frames, and no automatic fallback.
+The combined grant is capped at 120 seconds when either live source is
+approved. One unified frame cadence and total capture/send budget spans both
+sources, reusing existing per-child validated one-use bytes and exact current
+foreground evidence. Shared native worker lock prevents overlap with actions;
+voice onset, explicit lane switch, pause/Stop, expired authority, stale frame
+or changed source revokes outstanding delivery. No initial unreviewed frame,
+no provider task tool authority. Frames already handed to the network cannot
+be recalled. Current-frame task consent is distinct from live streaming.
+Portable tests exercise the exact local ticket and controller/runner path
+with synthetic native/provider boundaries; actual live microphone/Gemini
+acceptance remains unverified. Unified mode still excludes wake-free follow-up,
+automatic application discovery, arbitrary launch and model permission changes.
+The separate existing modes remain.
 
 ### Optional exact reviewed window set (2–4)
 

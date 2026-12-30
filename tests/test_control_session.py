@@ -91,6 +91,56 @@ class ControlSessionTests(unittest.TestCase):
         self.assertEqual(authority.remaining_seconds,0)
         with self.assertRaises(Rejected):browser.begin_command("Open Chrome",1,1,voice_current=lambda:True)
 
+    def _unified_live(self,browser_live=True,selected_live=False):
+        authority=UnifiedSessionAuthority(authorized=True,ttl_seconds=120,allow_live_frames=True,clock=self.clock)
+        browser=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com",),allow_provider_frames=True,
+            allow_live_frames=browser_live,hands_free_consent=True,authority=authority,lane="browser")
+        selected=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,selected_structural=True,
+            allow_live_frames=selected_live,hands_free_consent=True,authority=authority,lane="selected")
+        authority.arm();self.session=authority;self.rev=0
+        return authority,browser,selected
+
+    def test_unified_live_active_child_epoch_eligibility_and_cancel(self):
+        authority,browser,selected=self._unified_live()
+        self.assertTrue(authority.allow_live_frames)
+        self.assertEqual(authority.live_scopes,(("browser",browser),))
+        self.assertIsNone(authority.active_live_scope)
+        self.assertIsNone(authority.idle_frame_epoch())
+        p=self.command("Switch to browser lane")
+        self.assertIsNone(authority.idle_frame_epoch())
+        authority.finish_switch(p,source_verified=True,target_verified=True)
+        self.assertIs(authority.active_live_scope,browser)
+        epoch=authority.idle_frame_epoch()
+        self.assertIsNotNone(epoch)
+        c=self.command("Open Chrome")
+        self.assertIsNone(authority.idle_frame_epoch())
+        browser.end_addressed_turn(c)
+        self.assertNotEqual(authority.idle_frame_epoch(),epoch)
+        p=self.command("Switch to selected lane")
+        self.assertIsNone(authority.idle_frame_epoch())
+        authority.finish_switch(p,source_verified=True,target_verified=True)
+        self.assertIsNone(authority.active_live_scope)
+        authority.close()
+        self.assertIsNone(authority.idle_frame_epoch())
+
+    def test_unified_live_two_independent_optins_share_epoch_and_decline_invalid(self):
+        authority,browser,selected=self._unified_live(True,True)
+        self.assertEqual(authority.live_scopes,(("browser",browser),("selected",selected)))
+        self.assertIs(authority.active_live_scope,selected)
+        epoch=authority.idle_frame_epoch()
+        p=self.command("Switch to browser lane")
+        authority.finish_switch(p,source_verified=True,target_verified=True)
+        self.assertNotEqual(authority.idle_frame_epoch(),epoch)
+        self.assertIsNone(selected.idle_frame_epoch())
+        with self.assertRaises(Rejected):UnifiedSessionAuthority(authorized=True,allow_live_frames=True,ttl_seconds=121)
+        authority=UnifiedSessionAuthority(authorized=True,allow_live_frames=True,ttl_seconds=120)
+        with self.assertRaises(Rejected):ControlSession(authorized=True,approved_apps=("chrome",),allow_provider_frames=True,
+            authority=authority,lane="browser",hands_free_consent=False)
+        authority=UnifiedSessionAuthority(authorized=True,ttl_seconds=120)
+        with self.assertRaises(Rejected):ControlSession(authorized=True,approved_apps=("chrome",),allow_provider_frames=True,
+            authority=authority,lane="browser",hands_free_consent=True,allow_live_frames=True)
+        with self.assertRaises(Rejected):self._unified_live(False,False)
+
     def test_unified_literal_search_lane_not_switch_and_unknown_directive_rejected(self):
         authority,browser,selected=self._unified()
         p=self.command("Switch to browser lane")

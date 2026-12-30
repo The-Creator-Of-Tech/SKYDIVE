@@ -46,6 +46,8 @@ class ControlSessionChoices:
     unified_selected_frames: bool = False
     unified_browser_frames: bool = False
     selected_structural_export_aliases: tuple[str,...] = ()
+    unified_live_browser_frames: bool = False
+    unified_live_selected_frames: bool = False
 
     @property
     def max_tasks(self):
@@ -116,23 +118,33 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   selected_structural_set=False, pinned_structural_labels=(),
                   selected_structural_direct_save=False, unified_control=False,
                   unified_selected_frames=False, unified_browser_frames=False,
-                  selected_structural_export_aliases=()):
+                  selected_structural_export_aliases=(),
+                  unified_live_browser_frames=False, unified_live_selected_frames=False):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
     public network eligibility, provider authorization or native scope.
     """
     if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply, direct_file_save, selected_structural_pair, selected_structural_set, selected_structural_direct_save, unified_control,
-                unified_selected_frames, unified_browser_frames)):
+                unified_selected_frames, unified_browser_frames, unified_live_browser_frames, unified_live_selected_frames)):
         raise Rejected("Invalid authorization choices.")
     if unified_control:
         if not (chrome and selected_structural and frames and unified_selected_frames and unified_browser_frames
                 and _eligible_label(selected_structural_label)):
             raise Rejected("Unified session requires both exact reviewed selected lane and isolated browser lane, with separate frame consent for both.")
         if allow_live_scoped_frames or allow_followup_reply:
-            raise Rejected("Unified session does not permit continuous frames or wake-free replies.")
+            raise Rejected("Unified session requires separate per-lane stream consent and does not permit wake-free replies.")
     elif unified_selected_frames or unified_browser_frames:
         raise Rejected("Separate unified frame consent requires explicit unified mode.")
+    if unified_live_browser_frames or unified_live_selected_frames:
+        if not (unified_control and allow_hands_free and frames
+                and unified_selected_frames and unified_browser_frames):
+            raise Rejected("Unified live frames require hands-free and separate browser/selected task-frame consent.")
+        if _bounded_int(ttl,1,300)>120:
+            raise Rejected("Unified live frames have a shared session maximum of 120 seconds.")
+        if unified_live_selected_frames and (selected_structural_pair or selected_structural_set
+                or selected_structural_direct_save):
+            raise Rejected("Unified selected live frames require one reviewed ordinary nonexport window only.")
     if selected_structural_direct_save:
         if (not selected_structural or not frames or (chrome and not unified_control) or notepad
                 or direct_file_save or allow_live_scoped_frames or allow_followup_reply):
@@ -222,7 +234,8 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  hands_free_model_path, allow_live_scoped_frames, allow_followup_reply,
                                  output_folder, direct_file_save, selected_structural_pair,
                                  selected_structural_set, selected_structural_direct_save, unified_control,
-                                 unified_selected_frames, unified_browser_frames, selected_structural_export_aliases)
+                                 unified_selected_frames, unified_browser_frames, selected_structural_export_aliases,
+                                 unified_live_browser_frames, unified_live_selected_frames)
 
 
 def _eligible_label(label):
@@ -345,7 +358,7 @@ def review_control_session(parent, *, initial_directory=None,
         unified_choice=ttk.Checkbutton(body,variable=unified,
             text="Optional unified session with both reviewed selected-app and isolated Chrome lanes")
         unified_choice.pack(anchor="w")
-        label("Off by default. Entering or leaving unified mode clears previous application and output choices. Explicitly authorize both lanes below and each lane's separate frame-sharing consent. Say Switch to browser lane or Switch to selected lane to change the active lane. One active lane, one shared time/command/action budget, one optional file-output grant only. No continuous frame sharing, wake-free reply, unreviewed apps, or automatic transfer of private content.")
+        label("Off by default. Entering or leaving unified mode clears previous application and output choices. Explicitly authorize both lanes below and each lane's separate frame-sharing consent. Say Switch to browser lane or Switch to selected lane to change the active lane. One active lane, one shared time/command/action budget, one optional file-output grant only. No wake-free reply, unreviewed apps, or automatic transfer of private content. Continuous frames require a separate eligible-active-lane opt-in below.")
     chrome = tk.BooleanVar(master=dialog, value=True)
     notepad = tk.BooleanVar(master=dialog, value=True)
     frames = tk.BooleanVar(master=dialog, value=False)
@@ -659,13 +672,15 @@ def review_control_session(parent, *, initial_directory=None,
 
     label("Optional live scoped frame sharing", headline=True)
     live_frames = tk.BooleanVar(master=dialog, value=False)
+    unified_live_browser = tk.BooleanVar(master=dialog,value=False)
+    unified_live_selected = tk.BooleanVar(master=dialog,value=False)
     def change_live_frames(*_):
         eligible = hands_free.get() and frames.get() and (chrome.get() or structural.get()) and not structural_pair.get() and not structural_set.get() and not structural_direct.get() and not unified.get()
         live_choice.state(["!disabled"] if eligible else ["disabled"])
         if not eligible:
             live_frames.set(False)
     def adjust_live_limit():
-        if live_frames.get():
+        if live_frames.get() or unified_live_browser.get() or unified_live_selected.get():
             try:
                 if _bounded_int(values[0].get(),1,300) > 120:
                     values[0].set("120")
@@ -681,6 +696,33 @@ def review_control_session(parent, *, initial_directory=None,
     change_live_frames()
     label("Off by default; requires hands-free and separate approved app-frame consent, at most 120 seconds. Fresh pixels from the exact current foreground approved isolated public Chrome or reviewed known app may be delivered to Gemini Live. Visible pixels may include sensitive information; do not expose private content. No whole desktop, unrelated windows, background captures or new action authority. Pause mic, Stop, lost scope or expiry ends sharing.")
 
+    label("Optional unified active-lane live frames", headline=True)
+    unified_live_browser_choice=ttk.Checkbutton(body,variable=unified_live_browser,
+        text="Unified: stream fresh isolated public Chrome frames while browser lane is active",
+        command=adjust_live_limit)
+    unified_live_browser_choice.pack(anchor="w")
+    unified_live_selected_choice=ttk.Checkbutton(body,variable=unified_live_selected,
+        text="Unified: stream fresh exact single reviewed ordinary app frames while selected lane is active",
+        command=adjust_live_limit)
+    unified_live_selected_choice.pack(anchor="w")
+    def update_unified_live(*_):
+        eligible=(unified.get() and hands_free.get() and frames.get()
+                  and unified_selected.get() and unified_browser.get()
+                  and chrome.get() and structural.get())
+        selected_eligible=(eligible and not structural_pair.get() and not structural_set.get()
+                           and not structural_direct.get())
+        unified_live_browser_choice.state(["!disabled"] if eligible else ["disabled"])
+        unified_live_selected_choice.state(["!disabled"] if selected_eligible else ["disabled"])
+        if not eligible:
+            unified_live_browser.set(False)
+        if not selected_eligible:
+            unified_live_selected.set(False)
+    for var in (unified,hands_free,frames,unified_selected,unified_browser,chrome,structural,
+                structural_pair,structural_set,structural_direct):
+        var.trace_add("write",update_unified_live)
+    update_unified_live()
+    label("Both off by default and separate from each lane's task-frame permission. Combined mode lasts at most 120 seconds total. Only fresh approved foreground pixels from the active eligible opted-in lane may go to Gemini Live. Visible pixels may contain sensitive information. Never stream Notepad/editor, selected window sets, selected export mode, inactive lane, unrelated windows or whole desktop. No automatic stream fallback. Pause mic, Stop, lost scope or expiry ends sharing.")
+
     label("Optional local spoken status", headline=True)
     local_speech = tk.BooleanVar(master=dialog, value=False)
     ttk.Checkbutton(body, variable=local_speech,
@@ -691,7 +733,7 @@ def review_control_session(parent, *, initial_directory=None,
         # Neither a standalone consent nor a previous output scope is reused.
         for flag in (chrome,notepad,structural,structural_pair,structural_set,
                      frames,unified_selected,unified_browser,direct_file,structural_direct,
-                     live_frames,followup_reply,voice,hands_free,local_speech):
+                     live_frames,unified_live_browser,unified_live_selected,followup_reply,voice,hands_free,local_speech):
             flag.set(False)
         result_path.set("")
         result_folder.set("")
@@ -741,6 +783,8 @@ def review_control_session(parent, *, initial_directory=None,
                                   unified_control=unified.get(),
                                   unified_selected_frames=unified_selected.get(),
                                   unified_browser_frames=unified_browser.get(),
+                                  unified_live_browser_frames=unified_live_browser.get(),
+                                  unified_live_selected_frames=unified_live_selected.get(),
                                   ttl=values[0].get(), commands=values[1].get(),
                                   actions=values[2].get(), voice=voice.get(),
                                   frames=frames.get(), chrome=chrome.get(),

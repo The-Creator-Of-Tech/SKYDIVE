@@ -754,21 +754,27 @@ class UnifiedSessionAuthority:
     Shared lock, budgets and command revisions; no capability union or model
     lane switching. The local native controller verifies actual focus/state.
     """
-    def __init__(self, *, authorized, ttl_seconds=600, max_commands=8, max_actions=24, clock=time.monotonic):
+    def __init__(self, *, authorized, ttl_seconds=600, max_commands=8, max_actions=24,
+                 allow_live_frames=False, clock=time.monotonic):
         if (authorized is not True or type(ttl_seconds) is not int or not 1<=ttl_seconds<=MAX_TTL or
                 type(max_commands) is not int or not 1<=max_commands<=MAX_COMMANDS or
-                type(max_actions) is not int or not 1<=max_actions<=MAX_ACTIONS or not callable(clock)):
+                type(max_actions) is not int or not 1<=max_actions<=MAX_ACTIONS or not callable(clock) or
+                type(allow_live_frames) is not bool or (allow_live_frames and ttl_seconds>120)):
             raise Rejected("Explicit finite unified session authorization required.")
         self._lock=threading.RLock();self._clock=clock
         self._issued=clock();self._expires=self._issued+ttl_seconds
         self._max_commands=max_commands;self._max_actions=max_actions
         self._epoch=0;self._commands=0;self._actions=0;self._last_voice=-1;self._last_turn=-1
         self._lanes={};self._active=None;self._closed=False;self._pending=None;self._voice_current=None
+        self._live_frames_opt_in=allow_live_frames
 
     def _register(self, lane, scope):
         with self._lock:
             if (self._closed or self._active is not None or lane not in ("browser","selected") or lane in self._lanes or
-                    scope.allow_live_frames or scope.allow_reply_slot or not scope.allow_provider_frames or
+                    scope.allow_reply_slot or not scope.allow_provider_frames or
+                    (self._live_frames_opt_in and not scope.hands_free_consent) or
+                    (scope.allow_live_frames and (not self._live_frames_opt_in or not scope.hands_free_consent or
+                        (lane=="selected" and (scope.paired_selected or scope.selected_structural_direct_save)))) or
                     (lane=="selected" and not scope.selected_structural) or
                     (lane=="browser" and (scope.selected_structural or "chrome" not in scope.approved_apps)) or
                     (scope.output_directory is not None and any(s.output_directory is not None for s in self._lanes.values()))):
@@ -778,7 +784,8 @@ class UnifiedSessionAuthority:
     def arm(self, *, initial_lane="selected"):
         with self._lock:
             if (self._closed or self._active is not None or set(self._lanes)!={"browser","selected"} or
-                    initial_lane not in self._lanes or not self._issued<=self._clock()<=self._expires):
+                    initial_lane not in self._lanes or not self._issued<=self._clock()<=self._expires or
+                    (self._live_frames_opt_in and not self.live_scopes)):
                 raise Rejected("Both independent reviewed lanes must be registered before one local arm.")
             self._active=initial_lane
 
@@ -817,7 +824,22 @@ class UnifiedSessionAuthority:
         scope=self.active_scope
         return bool(scope is not None and scope.allow_provider_frames)
     @property
-    def allow_live_frames(self):return False
+    def allow_live_frames(self):return bool(self.live_scopes)
+    @property
+    def live_scopes(self):
+        """Immutable exact opted child identities, never a capability union."""
+        with self._lock:
+            return tuple((lane,self._lanes[lane]) for lane in ("browser","selected")
+                         if self._live_frames_opt_in and lane in self._lanes and self._lanes[lane].allow_live_frames)
+    @property
+    def active_live_scope(self):
+        with self._lock:
+            child=self.active_scope
+            return child if child is not None and any(scope is child for _,scope in self.live_scopes) else None
+    def idle_frame_epoch(self):
+        with self._lock:
+            child=self.active_live_scope
+            return child.idle_frame_epoch() if child is not None else None
     @property
     def allow_reply_slot(self):return False
     @property

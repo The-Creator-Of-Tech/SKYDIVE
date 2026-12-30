@@ -521,6 +521,32 @@ class LiveModeTests(unittest.TestCase):
             self.assertIsNone(kwargs['frame_source']())
             self.assertFalse(kwargs['screen_guard'](b'forged'))
 
+    def test_actual_unified_controller_entry_uses_active_lane_ticket_gate(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from skydive_assist.control_session import ControlSession,UnifiedSessionAuthority
+        from skydive_assist.unified_live_frames import UnifiedLiveFrames
+        c=self.controller('unused')
+        authority=UnifiedSessionAuthority(authorized=True,ttl_seconds=30,allow_live_frames=True)
+        ControlSession(authorized=True,approved_apps=('chrome',),allow_provider_frames=True,
+            allow_live_frames=True,hands_free_consent=True,ttl_seconds=30,authority=authority,lane="browser")
+        ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,allow_provider_frames=True,
+            hands_free_consent=True,ttl_seconds=30,authority=authority,lane="selected")
+        authority.arm(initial_lane="selected")  # no selected-lane stream consent
+        c.control_session=authority
+        c.control_choices=SimpleNamespace(ttl_seconds=30,allow_hands_free=True,
+            hands_free_model_path=r'C:\LocalModel',allow_local_receipt_speech=False)
+        c.control_runner=Mock();c.control_final_pending=None
+        with patch.dict('os.environ',{'GEMINI_API_KEY':'synthetic-not-real-key'}),patch('skydive_assist.concurrent_controller.run_live') as run:
+            self.assertTrue(c.live(control=True));c.media_worker.join(2)
+            run.assert_called_once();kwargs=run.call_args.kwargs
+            self.assertIs(kwargs['hands_free_frames_consent'],True)
+            self.assertIs(type(c.scoped_live_frames),UnifiedLiveFrames)
+            self.assertIsNone(kwargs['frame_source']())
+            self.assertFalse(kwargs['screen_guard'](b'forged'))
+            c.control_runner.capture_idle_live_frame.assert_not_called()
+            self.assertIsNone(kwargs['task_request'])
+
     def test_actual_control_entry_separate_read_only_reply_consent(self):
         from unittest.mock import patch
         from types import SimpleNamespace

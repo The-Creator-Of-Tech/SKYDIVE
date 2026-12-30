@@ -21,7 +21,7 @@ from tests.test_control_structural import NativeBoundary
 
 
 class UnifiedRunnerTests(unittest.TestCase):
-    def setup_runner(self,output=None):
+    def setup_runner(self,output=None,*,browser_live=False,selected_live=False):
         self.cancel=threading.Event()
         self.fg=[100];self.switches=[];self.requests=[];self.rev=0
         self.target=NativeBoundary(time.monotonic)
@@ -38,13 +38,15 @@ class UnifiedRunnerTests(unittest.TestCase):
         self.fake._require_foreground=browser_fg
         self.fake.observe_live=lambda c:self.fake.observe(c)
         self.reviewed=self.target.observe()
-        self.authority=UnifiedSessionAuthority(authorized=True,max_commands=20,max_actions=30)
-        self.browser_scope=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com",),allow_provider_frames=True,authority=self.authority,lane="browser",max_commands=20,max_actions=30)
+        live=browser_live or selected_live
+        limits=dict(max_commands=20,max_actions=30,ttl_seconds=120 if live else 600)
+        self.authority=UnifiedSessionAuthority(authorized=True,allow_live_frames=live,**limits)
+        self.browser_scope=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com",),allow_provider_frames=True,authority=self.authority,lane="browser",allow_live_frames=browser_live,hands_free_consent=live,**limits)
         kwargs={}
         if output is not None:
             kwargs=dict(selected_structural_direct_save=True,output_folder=output.root,workspace_identity=output.identity_key,
                         selected_summary_source=SelectedTargetGrant("current window",self.target.identity,self.reviewed.state_digest,sha256(self.reviewed.png).hexdigest()))
-        self.selected_scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,allow_provider_frames=True,authority=self.authority,lane="selected",max_commands=20,max_actions=30,**kwargs)
+        self.selected_scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,allow_provider_frames=True,authority=self.authority,lane="selected",allow_live_frames=selected_live,hands_free_consent=live,**limits,**kwargs)
         def explain(frame,objective,**opts):
             self.assertTrue(opts["guard_ok"]());self.requests.append(objective)
             return SemanticExplanation("Reviewed content • अभ्यास",None)
@@ -76,6 +78,31 @@ class UnifiedRunnerTests(unittest.TestCase):
         self.assertEqual(self.switches,[(100,101),(101,100),(100,101)])
         self.assertEqual(self.fake.calls,[("search","networking tutorials")]);self.assertEqual(self.requests,["Explain this screen"])
         self.assertIsNone(self.runner.capture_idle_live_frame(self.cancel));self.assertFalse(self.runner.reply_offer_target_current(None))
+
+    def test_actual_runner_idle_capture_only_active_opted_exact_target(self):
+        self.setup_runner(browser_live=True,selected_live=True)
+        a=self.runner.capture_idle_live_frame(self.cancel)
+        self.assertIs(a.target,self.target);self.assertTrue(self.runner.live_frame_target_current(a))
+        self.turn("Switch to browser lane")
+        self.assertFalse(self.runner.live_frame_target_current(a));self.assertIsNone(self.runner.capture_idle_live_frame(self.cancel))
+        self.turn("Open Chrome");self.turn("Search networking tutorials")
+        b=self.runner.capture_idle_live_frame(self.cancel)
+        self.assertIs(b.target,self.fake);self.assertTrue(self.runner.live_frame_target_current(b))
+        self.turn("Switch to selected lane")
+        self.assertFalse(self.runner.live_frame_target_current(b))
+        self.assertIs(self.runner.capture_idle_live_frame(self.cancel).target,self.target)
+        self.runner._native_lane.acquire()
+        try:self.assertIsNone(self.runner.capture_idle_live_frame(self.cancel))
+        finally:self.runner._native_lane.release()
+
+    def test_unconsented_selected_lane_runner_never_captures_or_falls_back(self):
+        self.setup_runner(browser_live=True)
+        self.target.before_observe=lambda *_:self.fail("Unconsented selected idle capture")
+        self.assertIsNone(self.runner.capture_idle_live_frame(self.cancel))
+        self.target.before_observe=None
+        self.turn("Switch to browser lane");self.turn("Open Chrome");self.turn("Search networking tutorials")
+        self.fg[0]=999
+        self.assertIsNone(self.runner.capture_idle_live_frame(self.cancel))
 
     def test_empty_browser_roundtrip_no_activation(self):
         self.setup_runner();self.turn("Switch to browser lane")

@@ -437,17 +437,23 @@ class ConcurrentDesktopController(DesktopController):
                 from .unified_control_runner import UnifiedControlRunner
                 from .control_structural import StructuralControlRunner
                 limits=dict(ttl_seconds=choices.ttl_seconds,max_commands=choices.max_commands,max_actions=choices.max_actions)
-                authority=UnifiedSessionAuthority(authorized=True,**limits)
+                browser_live=getattr(choices,"unified_live_browser_frames",False)
+                selected_live=getattr(choices,"unified_live_selected_frames",False)
+                if (type(browser_live) is not bool or type(selected_live) is not bool or
+                        (browser_live or selected_live) and (getattr(choices,"allow_hands_free",False) is not True or choices.ttl_seconds>120) or
+                        selected_live and (selected_targets or selected_export)):
+                    raise Rejected("CONTROL: Separate unified live-frame consent requires an eligible source, hands-free and at most 120 seconds.")
+                authority=UnifiedSessionAuthority(authorized=True,allow_live_frames=browser_live or selected_live,**limits)
                 browser_scope=ControlSession(authorized=True,approved_apps=choices.applications,
                     approved_hosts=choices.domains,output_path=None if selected_export else choices.output_path,
                     output_folder=None if selected_export else folder,allow_provider_frames=True,**limits,
-                    hands_free_consent=getattr(choices,"allow_hands_free",False),
+                    hands_free_consent=getattr(choices,"allow_hands_free",False),allow_live_frames=browser_live,
                     direct_file_save=getattr(choices,"direct_file_save",False) and not selected_export,
                     workspace_identity=direct_output.identity_key if direct_output is not None and not selected_export else None,
                     authority=authority,lane="browser")
                 selected_scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,
                     output_folder=folder if selected_export else None,allow_provider_frames=True,**limits,
-                    hands_free_consent=getattr(choices,"allow_hands_free",False),selected_targets=selected_targets,
+                    hands_free_consent=getattr(choices,"allow_hands_free",False),allow_live_frames=selected_live,selected_targets=selected_targets,
                     active_selected_alias="current window" if selected_targets else None,
                     selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source,selected_summary_aliases=export_aliases,
                     workspace_identity=direct_output.identity_key if direct_output is not None and selected_export else None,
@@ -619,6 +625,8 @@ class ConcurrentDesktopController(DesktopController):
         share=getattr(self,"scoped_live_frames",None)
         if share is not None:
             share.invalidate()
+            from .unified_live_frames import UnifiedLiveFrames
+            if type(share) is UnifiedLiveFrames:self.scoped_frames_sent=False
 
     def _close_scoped_frames(self):
         cancel=getattr(self,"scoped_frames_cancel",None)
@@ -1306,7 +1314,13 @@ class ConcurrentDesktopController(DesktopController):
                 if state=="idle" or (state=="review" and self.scoped_completed_revision==revision):
                     return marker
                 return None
-            scoped_frames=ScopedLiveFrames(control_scope,lease_current=live_lease,idle_current=idle_current,
+            from .control_session import UnifiedSessionAuthority
+            if type(control_scope) is UnifiedSessionAuthority:
+                from .unified_live_frames import UnifiedLiveFrames
+                frame_gate=UnifiedLiveFrames
+            else:
+                frame_gate=ScopedLiveFrames
+            scoped_frames=frame_gate(control_scope,lease_current=live_lease,idle_current=idle_current,
                 capture_idle=lambda:runner.capture_idle_live_frame(frame_cancel),target_current=runner.live_frame_target_current,
                 media_marker=media_marker)
             self.scoped_live_frames=scoped_frames
