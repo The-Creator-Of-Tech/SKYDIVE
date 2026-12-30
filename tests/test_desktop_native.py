@@ -362,7 +362,7 @@ class NativeDesktopTests(unittest.TestCase):
         armed throughout; unsupported Chrome/token/UIA is a failure, not
         a successful fallback or simulated result.
         """
-        from skydive_assist.public_browser import PublicBrowserScope, launch_public_browser
+        from skydive_assist.public_browser import PublicBrowserScope, launch_public_browser, is_unique_safe_visible_title
         from skydive_assist.manual_activity import ManualActivityGuard
         from skydive_assist.desktop_native import _chrome_paths, _ISOLATED_CHROME, _Foreground
         set_dpi_awareness()
@@ -370,7 +370,7 @@ class NativeDesktopTests(unittest.TestCase):
             self.skipTest("Google Chrome executable unavailable on hosted desktop")
         cancel = threading.Event()
         target = launch_public_browser(PublicBrowserScope(("www.google.com", "docs.python.org", "dev.java"),
-                                                          max_actions=3, ttl_seconds=90), cancel)
+                                                          max_actions=4, ttl_seconds=90), cancel)
         proc, _, _ = _ISOLATED_CHROME[target.identity.pid]
         guard = ManualActivityGuard(cancel.set)
         try:
@@ -382,7 +382,8 @@ class NativeDesktopTests(unittest.TestCase):
                                     guard_ok=lambda: guard.available)
             self.assertTrue(results.frame.settled)
             self.assertTrue(_valid_public_search_url(results.url, "site:docs.python.org Python tutorial introduction"))
-            offered = [link for link in results.links if link.allowed and link.url.startswith("https://docs.python.org/")]
+            offered = [link for link in results.links if link.allowed and link.url.startswith("https://docs.python.org/")
+                       and is_unique_safe_visible_title(results,target.scope.hosts,link.label)]
             self.assertTrue(offered, "Actual visible document exposes no approved Python documentation result URL")
             selected = offered[0]
             # No pre-programmed destination; the ID is derived from the
@@ -391,8 +392,11 @@ class NativeDesktopTests(unittest.TestCase):
             self.assertEqual(article.url, selected.url)
             self.assertTrue(article.frame.settled)
             self.assertTrue(article.visible_text, "Actual visible article exposes no static text")
+            returned=target.return_to_previous(results.url,article,cancel,guard_ok=lambda:guard.available)
+            self.assertEqual(returned.url,results.url,"Exact earlier verified public result page must be re-observed")
+            self.assertTrue(returned.frame.settled)
             corrected_query = "site:dev.java Java tutorial variables"
-            corrected = target.search(corrected_query, article, cancel, guard_ok=lambda: guard.available)
+            corrected = target.search(corrected_query, returned, cancel, guard_ok=lambda: guard.available)
             self.assertTrue(_valid_public_search_url(corrected.url, corrected_query))
             self.assertTrue(corrected.frame.settled)
             self.assertFalse(cancel.is_set(), "Human takeover/unknown input unexpectedly canceled")

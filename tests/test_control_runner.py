@@ -39,6 +39,10 @@ class FakeBrowser:
         assert guard_ok() and ident==self.link.id and not cancel.is_set()
         self.calls.append(('open',ident));self.url=self.link.url
         return self.observe(cancel)
+    def return_to_previous(self,url,observed,cancel,*,guard_ok):
+        assert guard_ok() and not cancel.is_set()
+        self.calls.append(('back',url));self.url=url
+        return self.observe(cancel)
     def close(self):pass
 
 class ControlRunnerTests(unittest.TestCase):
@@ -103,6 +107,40 @@ class ControlRunnerTests(unittest.TestCase):
         self.browser.url='https://www.google.com/search?q=Other'
         with self.assertRaises(Rejected):self.turn('Open Learn Python',ControlProposal('open_link',self.browser.link.id))
         self.assertEqual(self.browser.calls,[('search','Python')])
+    def test_addressed_back_uses_previous_exact_verified_public_url_without_planner(self):
+        self.turn('Search Python',ControlProposal('launch','chrome'),ControlProposal('search','Python'),ControlProposal('done'))
+        previous=self.browser.url
+        self.turn('Open Learn Python',ControlProposal('open_link',self.browser.link.id),ControlProposal('done'))
+        count=len(self.contexts)
+        result=self.turn('Go back')
+        self.assertEqual(result.verified_actions,('back',))
+        self.assertEqual(self.browser.calls[-1],('back',previous))
+        self.assertEqual(self.scope.current_browser_url,previous)
+        self.assertEqual(len(self.contexts),count)
+        self.browser.url='https://www.google.com/search?q=Changed'
+        with self.assertRaises(Rejected):self.turn('Go back')
+        self.assertEqual(self.browser.calls[-1],('back',previous))
+
+    def test_connected_read_only_reply_offer_is_consumed_and_not_chained(self):
+        self.scope=ControlSession(authorized=True,approved_apps=('chrome',),
+            approved_hosts=('www.google.com','docs.python.org'),allow_provider_frames=True,
+            hands_free_consent=True,allow_reply_slot=True)
+        self.runner.scope=self.scope
+        result=self.turn('Search Python',ControlProposal('launch','chrome'),ControlProposal('search','Python'),ControlProposal('done'))
+        offer=result.reply_offer
+        self.assertIsNotNone(offer)
+        self.assertTrue(self.scope.reply_offer_current(offer))
+        self.rev+=1
+        cmd=self.scope.begin_followup(offer,'What is visible?',self.rev,self.rev,
+            voice_current=lambda:True,local_intent='what is visible')
+        self.proposals=[ControlProposal('summarize','Visible introduction.')]
+        result=self.runner.run(cmd,self.cancel,foreground=lambda *a:None,guard_ok=lambda:True,
+            bind_broker=lambda _:True,emit=lambda *a:None)
+        self.assertEqual(result.summary,'Visible introduction.')
+        self.assertIsNone(result.reply_offer)
+        self.assertFalse(self.scope.reply_offer_current(offer))
+        self.assertEqual(self.browser.calls,[('search','Python')])
+        self.assertIsNone(self.scope.summary_text)
     def test_cancelled_command_never_launches(self):
         self.cancel.set()
         with self.assertRaises(Rejected):self.turn('Chrome kholo',ControlProposal('launch','chrome'))

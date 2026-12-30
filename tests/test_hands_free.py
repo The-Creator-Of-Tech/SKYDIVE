@@ -268,6 +268,15 @@ class ActualVoskWindowsAcousticTests(unittest.TestCase):
     @unittest.skipUnless(os.name=="nt" and bool(os.environ.get("AERO_TEST_HANDS_FREE_VOSK_MODEL")),
                          "Opt-in actual Windows Vosk/SAPI acoustic test with verified model.")
     def test_actual_sapi_vosk_addressed_and_unaddressed(self):
+        self._actual_acoustic((("Cloudy open Chrome","cloudy"),("Open Chrome",None)),recognize_wake)
+
+    @unittest.skipUnless(os.name=="nt" and bool(os.environ.get("AERO_TEST_HANDS_FREE_VOSK_MODEL")),
+                         "Opt-in actual Windows Vosk/SAPI read-only reply acoustic test.")
+    def test_actual_sapi_vosk_readonly_followup(self):
+        from skydive_assist.hands_free import recognize_follow_up
+        self._actual_acoustic((("What is visible","what is visible"),("Open Chrome",None)),recognize_follow_up)
+
+    def _actual_acoustic(self,phrases,matcher):
         import time
         import comtypes
         from comtypes.client import CreateObject
@@ -284,7 +293,7 @@ class ActualVoskWindowsAcousticTests(unittest.TestCase):
         try:
             voice=CreateObject("SAPI.SpVoice",dynamic=True)
             _select_voice(voice,"en")
-            for text,expected in (("Cloudy open Chrome","cloudy"),("Open Chrome",None)):
+            for text,expected in phrases:
                 with self.subTest(phrase=text):
                     stream=CreateObject("SAPI.SpMemoryStream",dynamic=True)
                     stream.Format.Type=18
@@ -321,9 +330,9 @@ class ActualVoskWindowsAcousticTests(unittest.TestCase):
                         item=capture.take_candidate()
                         self.assertIsNotNone(item,"Actual speech did not form a finite local VAD candidate.")
                         self.assertIsNone(gate.next_wire(),"No candidate may upload before offline recognition.")
-                        wake=recognize_wake(model,item.pcm,stop)
-                        self.assertEqual(wake,expected,
-                                         "Actual Vosk did not recognize/reject the exact expected first wake word.")
+                        actual=matcher(model,item.pcm,stop)
+                        self.assertEqual(actual,expected,
+                                         "Actual Vosk did not recognize/reject the exact expected acoustic phrase.")
                     finally:
                         if pending:
                             try:voice.Speak("",1|2|16)

@@ -35,6 +35,7 @@ class ControlSessionChoices:
     allow_hands_free: bool = False
     hands_free_model_path: str | None = None
     allow_live_scoped_frames: bool = False
+    allow_followup_reply: bool = False
 
     @property
     def max_tasks(self):
@@ -84,14 +85,16 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   selected_structural=False, selected_structural_label=None,
                   allow_local_receipt_speech=False, allow_hands_free=False,
                   hands_free_model_path=None, model_check=_model_dir,
-                  allow_live_scoped_frames=False):
+                  allow_live_scoped_frames=False, allow_followup_reply=False):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
     public network eligibility, provider authorization or native scope.
     """
-    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames)):
+    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply)):
         raise Rejected("Invalid authorization choices.")
+    if allow_followup_reply and not (allow_hands_free and frames and chrome):
+        raise Rejected("A read-only follow-up reply requires hands-free and explicitly approved public Chrome frame sharing.")
     if allow_live_scoped_frames and not (allow_hands_free and frames and (chrome or selected_structural)):
         raise Rejected("Live scoped frames require hands-free and explicit approved selected-app frame sharing.")
     if allow_live_scoped_frames and _bounded_int(ttl, 1, 300) > 120:
@@ -130,7 +133,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  _bounded_int(actions, 1, 64),
                                  frames and (chrome or selected_structural), voice, selected, domains,
                                  selected_structural, allow_local_receipt_speech, allow_hands_free,
-                                 hands_free_model_path, allow_live_scoped_frames)
+                                 hands_free_model_path, allow_live_scoped_frames, allow_followup_reply)
 
 
 def _eligible_label(label):
@@ -343,6 +346,21 @@ def review_control_session(parent, *, initial_directory=None,
 
     ttk.Button(body, text="Choose offline Vosk model…", command=choose_model).pack(anchor="w",pady=(2,4))
 
+    label("Optional one-turn read-only reply", headline=True)
+    followup_reply = tk.BooleanVar(master=dialog,value=False)
+    def change_followup(*_):
+        eligible=hands_free.get() and frames.get() and chrome.get()
+        followup_choice.state(["!disabled"] if eligible else ["disabled"])
+        if not eligible:
+            followup_reply.set(False)
+    followup_choice=ttk.Checkbutton(body,variable=followup_reply,
+        text="Allow one brief read-only follow-up after a verified addressed Chrome task")
+    followup_choice.pack(anchor="w")
+    for var in (hands_free,frames,chrome,structural):
+        var.trace_add("write",change_followup)
+    change_followup()
+    label("Off by default. After a verified public Chrome task addressed to Aero or Cloudy and a quiet period, a visibly indicated reply slot lasts at most 10 seconds. Wait for at least half a second of silence after the countdown appears, then speak; continuing speech from before the visible slot cannot count. The first possible fresh speech candidate consumes the slot. Only a high-confidence exact supported English question can be sent for independent Gemini transcription confirmation: what do you see, what is visible, explain this screen/page, or describe this screen/page. This slot permits only a read-only explanation of the current approved Chrome page; never search, click, type, save or other mutation. Ordinary actions still require the wake prefix. Nearby speakers may trigger a false match; this is not speaker authentication. Use in private. Pause mic or Stop revokes the slot.")
+
     label("Optional live scoped frame sharing", headline=True)
     live_frames = tk.BooleanVar(master=dialog, value=False)
     def change_live_frames(*_):
@@ -410,7 +428,8 @@ def review_control_session(parent, *, initial_directory=None,
                                   allow_local_receipt_speech=local_speech.get(),
                                   allow_hands_free=hands_free.get(),
                                   hands_free_model_path=model_path.get() or None,
-                                  allow_live_scoped_frames=live_frames.get())
+                                  allow_live_scoped_frames=live_frames.get(),
+                                  allow_followup_reply=followup_reply.get())
         except Rejected as exc:
             status.set(str(exc))
             return

@@ -236,6 +236,28 @@ class FloatingStateTests(unittest.TestCase):
         bar.set_result_guide_available(True)
         self.assertFalse(bar._show_result_guide())
 
+    def test_read_only_reply_countdown_never_extends_deadline(self):
+        now=[100.]
+        state=f._BarState(lambda:now[0])
+        state.followup_reply_deadline=110.
+        self.assertEqual(state.reply_seconds(),10)
+        now[0]=109.3
+        self.assertEqual(state.reply_seconds(),1)
+        now[0]=110.
+        self.assertEqual(state.reply_seconds(),0)
+        self.assertIsNone(state.followup_reply_deadline)
+        bar=f.FloatingBar.__new__(f.FloatingBar)
+        bar._closed=False
+        bar._state=state
+        bar._hands_free_active=True
+        bar._hands_free_paused=False
+        bar._state.control_active=True
+        # No real local visible UI means no handshake and no retained slot.
+        self.assertIs(bar.set_followup_reply_open(True,118.),False)
+        self.assertEqual(state.reply_seconds(),0)
+        with self.assertRaises(ValueError):
+            bar.set_followup_reply_open(1)
+
     def test_waveform_display_is_monotonic_scaling_of_real_samples(self):
         levels = [0, .002, .02, .1, .5, 1]
         heights = [f._meter_half_height(level) for level in levels]
@@ -466,6 +488,29 @@ class NativeFloatingTests(unittest.TestCase):
         self.assertEqual(self.events,[("ring",())])
         other.clear_control_result()
         self.assertEqual(str(other.result_guide_button.cget("state")),"disabled")
+
+    def test_native_reply_countdown_visible_without_hiding_stop_or_claiming_mic(self):
+        self.bar.set_control_session(True)
+        self.bar.set_hands_free(True,False)
+        for invalid in (None,float("inf"),float("nan"),True,self.bar._state.clock()-1.,
+                        self.bar._state.clock()+11.):
+            self.assertIs(self.bar.set_followup_reply_open(True,invalid),False)
+        self.assertIs(self.bar.set_followup_reply_open(True,self.bar._state.clock()+9.),True)
+        self.root.update()
+        self.assertTrue(self.bar.privacy_label.winfo_viewable())
+        self.assertIn("Reply",self.bar.privacy_label.cget("text"))
+        self.assertTrue(self.bar.control_button.winfo_viewable())
+        self.assertTrue(self.bar._buttons["stop"].winfo_viewable())
+        self.assertIsNone(self.bar._state.media_phase)
+        self.assertEqual(self.events,[])
+        self.bar.set_hands_free(True,True)
+        self.assertNotIn("Reply",self.bar.privacy_label.cget("text"))
+        self.bar.set_hands_free(True,False)
+        self.bar.window.withdraw() # Actual Tk hidden state, not a mocked flag.
+        self.root.update()
+        self.assertIs(self.bar.set_followup_reply_open(True,self.bar._state.clock()+9.),False)
+        self.assertEqual(self.bar._state.reply_seconds(),0)
+        self.bar.set_control_session(False)
 
     def test_native_held_control_only_visible_while_grant_active(self):
         def record(name):

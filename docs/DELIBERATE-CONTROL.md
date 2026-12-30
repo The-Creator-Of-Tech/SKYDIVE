@@ -180,3 +180,50 @@ unaddressed English speech into local SAPI memory PCM, pass production VAD and
 Vosk recognition, and deny unaddressed input. No provider, actual microphone,
 speaker output or desktop input is used by that test; it cannot establish
 full voice-to-desktop acceptance.
+
+## Short optional conversational follow-up and previous verified page
+
+After explicitly opting into hands-free plus approved Chrome/frame consent,
+the separate **Allow one short read-only follow-up** setting permits a single
+finite conversational reply slot after a successfully verified addressed
+Chrome command. It is off by default. The local gate waits for a fresh
+physical quiet interval; a mapped, visible local countdown must actually render
+and acknowledge the exact ready deadline, then a new physical quiet interval
+of at least 500 ms must follow. Speech that already began before the visible
+acknowledgment is never eligible to become a wake-free reply.
+The maximum lifetime is 10 seconds, bounded by the current scope deadline,
+including recognition and delivery. The first local candidate consumes the
+slot even if rejected. Supported wake-free questions are exact English
+phrases: “What do you see?”, “What is visible?”, “Explain this screen”,
+“Describe this screen”, “Explain this page”, or “Describe this page”.
+The complete offline recognition must be a high-confidence match; the
+independent sealed-audio provider transcription must agree before the local
+read-only scope may accept it. Only the locally matched clip is shared for
+that transcription. No native mutation, navigation, or save is authorized by
+a wake-free reply. A reply cannot arm another reply slot. Nearby voices can
+match a phrase: this is **not speaker authentication**. Use a private setting.
+New addressed commands, rejected candidates, Pause mic, Stop, expiry, loss
+of the exact browser foreground, or a changed local source revoke or reject
+the reply. The actual read-only visible page is freshly checked and must still
+match the approved current browser state; no old screenshot or cached answer
+is used as evidence. All mutating commands still require the existing wake
+prefix or deliberate held input.
+
+An explicitly addressed “Go back” / “Wapas jao” now revisits **only the exact
+immediately previous independently verified public URL in that same isolated
+Chrome session**. It is not a generic browser history or Alt+Left action,
+and does not ask a model to infer a target address. The previous/current
+source is tracked separately by the local scope and native adapter and a
+fresh actual committed page observation is required. The native result must
+match the exact prior URL, including its query/address, after navigation.
+A changed source, URL mismatch or uncertain navigation refuses/fails and
+does not silently retry. This does not add organic result-rank recognition.
+
+The separate opt-in real Windows acceptance observer and multilingual local
+speech probe are documented in [qa/README.md](../qa/README.md). They distinguish
+native observations from independent witness assertions and synthetic SAPI
+speech from a real microphone; they do not simulate or automatically certify
+the full continuous Gemini/native workflow. The official Vosk Indian English
+small model (36 MB) and Hindi small model (42 MB) are Apache-2.0 models with
+different benchmark corpora; English/Hindi mixed speech has no established
+recognition guarantee for this product. See the [official model catalogue](https://alphacephei.com/vosk/models).

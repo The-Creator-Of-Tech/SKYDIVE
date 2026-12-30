@@ -28,6 +28,7 @@ class ConcurrentDesktopController(DesktopController):
         self.scoped_frames_cancel=threading.Event()
         self.scoped_frames_sent=False
         self.control_guide_offer=None
+        self.control_reply_offer=None
         self.local_receipt_lock=threading.RLock()
         self.local_receipt_pending=None
         self.local_receipt_active=None
@@ -363,7 +364,8 @@ class ConcurrentDesktopController(DesktopController):
                 allow_provider_frames=choices.allow_provider_frames,ttl_seconds=choices.ttl_seconds,
                 max_commands=choices.max_commands,max_actions=choices.max_actions,
                 selected_structural=choices.selected_structural,
-                allow_live_frames=getattr(choices,"allow_live_scoped_frames",False),hands_free_consent=getattr(choices,"allow_hands_free",False))
+                allow_live_frames=getattr(choices,"allow_live_scoped_frames",False),hands_free_consent=getattr(choices,"allow_hands_free",False),
+                allow_reply_slot=getattr(choices,"allow_followup_reply",False))
             if choices.selected_structural:
                 if not eligible():
                     scope.close()
@@ -381,6 +383,7 @@ class ConcurrentDesktopController(DesktopController):
                 self.control_runner=ControlRunner(scope,output_path=choices.output_path,
                     output_parents=_parent_snapshot(selected) if selected else None)
             self._close_scoped_frames()
+            self._drop_control_reply()
             self.control_guide_offer=None
             self.control_choices=choices
             self.control_session=scope
@@ -422,6 +425,7 @@ class ConcurrentDesktopController(DesktopController):
             self.local_receipt_muted=muted
             if muted:
                 self._cancel_local_receipt()
+                self._drop_control_reply()
         self._compose()
         return True
 
@@ -448,7 +452,7 @@ class ConcurrentDesktopController(DesktopController):
             if presented is not True:
                 return False
             status=ReceiptSpeechStatus.EXPLANATION_READY
-        elif result.verified_actions and all(x in {"launch","search","open_link","draft","save","scroll","expand","collapse","focus","wait","switch","select"} for x in result.verified_actions):
+        elif result.verified_actions and all(x in {"launch","search","open_link","back","draft","save","scroll","expand","collapse","focus","wait","switch","select"} for x in result.verified_actions):
             status=ReceiptSpeechStatus.VERIFIED_STEPS
         else:
             return False
@@ -525,9 +529,21 @@ class ConcurrentDesktopController(DesktopController):
             return False  # ring only, no desktop-action completion claim
         return self._start("control-agent",run,"thinking","Revalidating exact read-only teaching marker; focus the selected app.","Local ring only • no upload")
 
+    def _drop_control_reply(self):
+        """Revoke the local continuation only, never confer a new command."""
+        offer=getattr(self,"control_reply_offer",None)
+        self.control_reply_offer=None
+        scope=getattr(self,"control_session",None)
+        gate=getattr(self,"command_turn",None)
+        if scope is not None and offer is not None:
+            scope.cancel_reply_offer(offer)
+        if gate is not None and callable(getattr(gate,"cancel_follow_up",None)):
+            gate.cancel_follow_up()
+
     def _close_control(self):
         """Revoke immediately, only dispose native targets after workers stop."""
         self._cancel_local_receipt()
+        self._drop_control_reply()
         self._close_scoped_frames()
         self._clear_result_guide()
         scope=getattr(self,"control_session",None)
@@ -551,6 +567,10 @@ class ConcurrentDesktopController(DesktopController):
                 or not self.coordinator.current(lease) or gate is None
                 or not gate.valid_final(command.revision,command.transcript) or self.stop_requested):
             return False
+        if command.follow_up and (not gate.valid_follow_up(command.revision,command.transcript,command.local_intent)
+                or not scope.reply_offer_current(getattr(self,"control_reply_offer",None))
+                or self.control_runner.reply_offer_target_current(self.control_reply_offer) is not True):
+            return False
         self.media_events.put((lease,"control_final",(command,self.voice_revision)))
         return True
 
@@ -565,6 +585,8 @@ class ConcurrentDesktopController(DesktopController):
                 or generation!=self.generation or self.cancel.is_set() or self.voice_revision!=revision
                 or gate is None or not gate.valid_final(dto.revision,dto.transcript)
                 or type(result) is not ControlResult):
+            if type(result) is ControlResult and result.reply_offer is not None:
+                scope.cancel_reply_offer(result.reply_offer)
             return False
         displayed=False
         if result.source is not None and (result.summary or result.choices):
@@ -577,6 +599,21 @@ class ConcurrentDesktopController(DesktopController):
                 if hasattr(self.bar,"set_result_guide_available"):
                     self.bar.set_result_guide_available(True)
         queued=self._queue_local_receipt(scope,dto,result,presented=displayed is True)
+        offer=result.reply_offer
+        if offer is not None:
+            # Only an addressed verified receipt can mint one exact expiring
+            # local reply slot; actual wake gate still waits fresh physical quiet.
+            eligible=(not dto.follow_up and bool(result.verified_actions)
+                      and getattr(self.control_choices,"allow_followup_reply",False) is True
+                      and scope.reply_offer_current(offer)
+                      and runner.reply_offer_target_current(offer) is True
+                      and getattr(gate,"hands_free",False) and not gate.hands_free_paused)
+            if eligible:
+                self.control_reply_offer=offer
+                if not gate.arm_follow_up(dto.revision,offer.expires):
+                    self._drop_control_reply()
+            else:
+                scope.cancel_reply_offer(offer)
         return displayed or queued
 
     def _dispatch_control_final(self):
@@ -598,7 +635,17 @@ class ConcurrentDesktopController(DesktopController):
         self._invalidate_scoped_frames()
         self._clear_result_guide()
         try:
-            command=scope.begin_command(dto.transcript,revision,dto.revision,voice_current=current)
+            if dto.follow_up:
+                offer=getattr(self,"control_reply_offer",None)
+                self.control_reply_offer=None
+                if not gate.valid_follow_up(dto.revision,dto.transcript,dto.local_intent):
+                    scope.cancel_reply_offer(offer)
+                    raise Rejected("CONTROL: Wake-free read-only reply no longer current.")
+                command=scope.begin_followup(offer,dto.transcript,revision,dto.revision,
+                    voice_current=current,local_intent=dto.local_intent)
+            else:
+                self._drop_control_reply()
+                command=scope.begin_command(dto.transcript,revision,dto.revision,voice_current=current)
         except Rejected as exc:
             self.scoped_completed_revision=dto.revision
             self._display("paused",str(exc))
@@ -607,6 +654,8 @@ class ConcurrentDesktopController(DesktopController):
             from .manual_activity import ManualActivityGuard
             from .control_runner import ControlResult
             activity=ManualActivityGuard(self._manual_takeover)
+            result=None
+            accepted=False
             try:
                 if not self.hotkey.available or not activity.start() or not current():
                     raise Rejected("CONTROL: Native user-priority guard unavailable; no action.")
@@ -617,11 +666,13 @@ class ConcurrentDesktopController(DesktopController):
                 if type(result) is not ControlResult or cancel.is_set() or not current():
                     return False
                 self.media_events.put((lease,"control_result",(scope,runner,dto,revision,generation,result)))
+                accepted=True
                 self._emit(generation,"idle",result.message)
                 return False  # Verified steps are not an independently proven entire objective.
             finally:
                 self.scoped_completed_revision=dto.revision
-                scope.revoke_command()
+                if not accepted or type(result) is not ControlResult or result.reply_offer is None:
+                    scope.revoke_command()
                 activity.close()
         if not self._start("control-agent",run,"thinking","Planning deliberately spoken task within local grant.",
                            "Active scoped voice control; no ambient authority"):
@@ -630,6 +681,7 @@ class ConcurrentDesktopController(DesktopController):
 
     def _manual_takeover(self):
         self._cancel_local_receipt()
+        self._drop_control_reply()
         self._invalidate_scoped_frames()
         self.control_guide_offer=None
         scope=getattr(self,"control_session",None)
@@ -641,6 +693,7 @@ class ConcurrentDesktopController(DesktopController):
 
     def emergency_stop(self):
         self._cancel_local_receipt()
+        self._drop_control_reply()
         self._close_scoped_frames()
         self.control_guide_offer=None
         scope=getattr(self,"control_session",None)
@@ -671,6 +724,7 @@ class ConcurrentDesktopController(DesktopController):
             return False
         if paused:
             self._cancel_local_receipt()
+            self._drop_control_reply()
             self._close_scoped_frames()  # explicit pause ends separate live-frame share; no silent restart
             self._clear_result_guide()
         accepted=gate.set_hands_free_paused(paused)
@@ -697,6 +751,7 @@ class ConcurrentDesktopController(DesktopController):
         """
         from .live_guidance import LiveUserEvent
         self._cancel_local_receipt()  # even a press refused due to recent playback revokes queued local PCM
+        self._drop_control_reply()
         gate=getattr(self,"command_turn",None)
         lease=getattr(self,"media_lease",None)
         if (gate is None or gate.closed or getattr(gate,"hands_free",False) or not self.coordinator.current(lease)
@@ -753,6 +808,10 @@ class ConcurrentDesktopController(DesktopController):
 
     def _on_user_event(self,lease,event):
         from .live_guidance import LiveUserEvent
+        if type(event) is LiveUserEvent and self.coordinator.current(lease) and event.kind=="followup_rejected":
+            if lease is self.media_lease:
+                self._drop_control_reply()
+            return
         if type(event) is LiveUserEvent and self.coordinator.current(lease) and event.kind in {"onset","reset_review"}:
             gate=getattr(self,"command_turn",None)
             scope=getattr(self,"control_session",None)
@@ -763,7 +822,13 @@ class ConcurrentDesktopController(DesktopController):
                 self._cancel_local_receipt()
                 self._invalidate_scoped_frames()
                 self.control_guide_offer=None
-                scope.revoke_command()
+                offer=getattr(self,"control_reply_offer",None)
+                preserve=(event.kind=="onset" and getattr(event,"follow_up_candidate",False) is True
+                          and scope.reply_offer_current(offer)
+                          and self.control_runner.reply_offer_target_current(offer) is True)
+                if not preserve:
+                    self._drop_control_reply()
+                    scope.revoke_command()
                 self.control_final_pending=None
                 self.media_events.put((lease,"control_reset",None))
             with self.proposal_lock:
@@ -1076,7 +1141,8 @@ class ConcurrentDesktopController(DesktopController):
             self.coordinator.finish(lease)
             self._show_error("Hands-free requires a locally selected extracted offline Vosk model; no microphone opened.")
             return False
-        command_gate=CommandTurn(final_capture=control,hands_free=hands_free) if deliberate else None
+        follow_up=bool(hands_free and getattr(self.control_choices,"allow_followup_reply",False) is True)
+        command_gate=CommandTurn(final_capture=control,hands_free=hands_free,follow_up=follow_up) if deliberate else None
         control_scope=getattr(self,"control_session",None) if control else None
         self.command_turn=command_gate
         self.command_revision=None
@@ -1173,6 +1239,8 @@ class ConcurrentDesktopController(DesktopController):
                              "command_model":COMMAND_TRANSCRIPT_MODEL,"final_consent":True} if control else {})
                 if hands_free:
                     final_args.update(hands_free_model=hands_free_model,hands_free_consent=True)
+                if follow_up:
+                    final_args["follow_up_consent"]=True
                 if scoped_frames is not None:
                     final_args["hands_free_frames_consent"]=True
                 if control and getattr(self.control_choices,"allow_local_receipt_speech",False) is True:
@@ -1212,6 +1280,23 @@ class ConcurrentDesktopController(DesktopController):
         self._compose()
         return True
 
+    def _compose_reply_slot(self, active,busy,hands_free,gate):
+        if not hasattr(self.bar,"set_followup_reply_open"):
+            return
+        offer=getattr(self,"control_reply_offer",None)
+        deadline=getattr(gate,"follow_up_deadline",None)
+        actual=bool(active and busy and hands_free and offer is not None and
+                    self.control_session.reply_offer_current(offer) and deadline is not None)
+        if actual and self.control_runner.reply_offer_target_current(offer) is not True:
+            self._drop_control_reply()
+            actual=False
+        rendered=self.bar.set_followup_reply_open(actual,deadline if actual else None)
+        if actual:
+            if rendered is True:
+                gate.acknowledge_follow_up_visible(gate.follow_up_pending_revision,deadline)
+            else:
+                self._drop_control_reply()
+
     def _compose(self):
         self._current_labels()
         busy=self._media_busy()
@@ -1232,6 +1317,7 @@ class ConcurrentDesktopController(DesktopController):
         if hasattr(self.bar,"set_hands_free"):
             self.bar.set_hands_free(active=active and busy and hands_free and not gate.closed,
                                     paused=bool(getattr(gate,"hands_free_paused",True)))
+        self._compose_reply_slot(active,busy,hands_free,gate)
         if hasattr(self.bar,"set_control_hold_available"):
             self.bar.set_control_hold_available(active and busy and gate is not None and not gate.closed and not hands_free and self.media_phase!="connecting")
         if not busy:

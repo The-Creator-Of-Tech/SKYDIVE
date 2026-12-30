@@ -373,6 +373,7 @@ class PublicBrowserTarget(native.DesktopTarget):
         self._browser_lane = threading.Lock()
         self._current_url = "about:blank"
         self._current_query = None
+        self._previous_page = None
 
     @property
     def scope(self):
@@ -518,7 +519,7 @@ class PublicBrowserTarget(native.DesktopTarget):
 
     def execute(self, action, observed_frame, cancel):
         # Do not widen the original desktop task broker via subclassing.
-        raise Rejected("Public Chrome accepts only scoped search or an exact observed link ID.")
+        raise Rejected("Public Chrome accepts only scoped search, exact observed links or the prior verified public page.")
 
     def _authorize(self, observed, cancel, guard_ok):
         if (not isinstance(cancel, threading.Event) or not callable(guard_ok)
@@ -545,11 +546,31 @@ class PublicBrowserTarget(native.DesktopTarget):
             raise Rejected("Selected visible link is unavailable or outside the locally approved public host scope.")
         return self._navigate(matches[0].url, None, observed, cancel, guard_ok, matches[0])
 
-    def _navigate(self, url, query, observed, cancel, guard_ok, link):
+    def return_to_previous(self,expected_url,observed,cancel,*,guard_ok=None):
+        """Revisit only the immediately preceding distinct verified public page.
+
+        expected_url is independently retained in the local control session,
+        never proposed by the model. Native history is only our own prior
+        successful observed transition, not arbitrary Chrome history.
+        """
+        previous=self._previous_page
+        if (type(expected_url) is not str or previous is None or previous[0]!=expected_url
+                or expected_url=="about:blank" or expected_url==self._current_url):
+            raise Rejected("No exact previous verified public Chrome page is available.")
+        return self._navigate(expected_url,previous[1],observed,cancel,guard_ok,None,return_previous=True)
+
+    def _navigate(self, url, query, observed, cancel, guard_ok, link,*,return_previous=False):
         if not self._browser_lane.acquire(blocking=False):
             raise Rejected("Another selected Chrome operation is in progress; no action queued.")
         try:
             self._authorize(observed, cancel, guard_ok)
+            prior_source=(observed.url,self._current_query)
+            # Recheck the independent locally retained one-page history under
+            # the serialized lane, with exact current/previous URL proof.
+            if return_previous and (self._previous_page!=(url,query) or observed.url!=self._current_url
+                    or observed.url=="about:blank" or observed.url==url
+                    or not self._expected(url,url,query) or (query is not None and not _public_query(query))):
+                raise Rejected("Verified Chrome return source or previous destination changed; no input sent.")
             self._pending = None  # one-use authority before any native input
             self._actions += 1
 
@@ -622,7 +643,7 @@ class PublicBrowserTarget(native.DesktopTarget):
                     if len(fields) != 1:
                         raise Rejected("Chrome navigation address is unavailable.")
                     actual = native._value(fields[0], module).CurrentValue
-                    if self._expected(actual, url, query):
+                    if self._expected(actual, url, query) and (not return_previous or actual==url):
                         try:
                             fresh, _ = self._browser_state(uia, module, url, query)
                         except Rejected as exc:
@@ -630,7 +651,8 @@ class PublicBrowserTarget(native.DesktopTarget):
                                                "Chrome loaded document URL has not independently matched the approved address."}:
                                 raise
                         else:
-                            if fresh.doc_id is not None and fresh.doc_bounds and fresh.geometry == geometry:
+                            if (fresh.doc_id is not None and fresh.doc_bounds and fresh.geometry == geometry
+                                    and (not return_previous or fresh.url==url)):
                                 running()
                                 return fresh.url
                     elif actual != page.url:
@@ -644,13 +666,19 @@ class PublicBrowserTarget(native.DesktopTarget):
                 self._current_url, self._current_query, self._initial = verified_url, query, False
                 result = self._capture_browser(cancel)
                 self._live(cancel.is_set, guard_ok)
-                if not result.frame.settled or not self._expected(result.url, url, query):
+                if (not result.frame.settled or not self._expected(result.url, url, query)
+                        or (return_previous and result.url!=url)):
                     raise Rejected("Actual post-navigation capture did not verify the approved destination.")
             except BaseException:
                 # Once any input could have occurred, never reuse the lane on
                 # uncertain state. Detach only; do not close Chrome or retry.
                 self.close()
                 raise
+            # Record history only after fully verified actual destination,
+            # never about:blank, unverified browser history or a no-op repeat.
+            self._current_url=result.url
+            if prior_source[0]!="about:blank" and prior_source[0]!=result.url:
+                self._previous_page=prior_source
             self._pending = result
             return result
         finally:
@@ -658,6 +686,7 @@ class PublicBrowserTarget(native.DesktopTarget):
 
     def close(self):
         self._pending = None
+        self._previous_page = None
         super().close()
 
 

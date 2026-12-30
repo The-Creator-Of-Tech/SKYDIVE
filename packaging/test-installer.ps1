@@ -47,6 +47,8 @@ try {
     $app=Join-Path $installRoot 'AeroWorkbench.exe'
     $child=Join-Path $installRoot 'workspace\AeroWorkspace.exe'
     Assert-True (Test-Path -LiteralPath $app -PathType Leaf) 'Installed GUI missing.'
+    $installedAppSha=(Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Output "Exact installed AeroWorkbench.exe SHA256: $installedAppSha"
     Assert-True (-not (Test-Path -LiteralPath $child)) 'Unexpected retired practice workspace binary.'
     $uninstallers=@(Get-ChildItem -LiteralPath $installRoot -Filter 'unins*.exe' -File)
     Assert-True ($uninstallers.Count -eq 1) 'Expected exactly one actual uninstaller.'
@@ -126,8 +128,8 @@ try {
     $wakeReport=Get-Content -LiteralPath $wakeReportPath -Raw | ConvertFrom-Json
     Assert-True ($wakeReport.result -eq 'passed' -and $wakeReport.frozen -eq $true -and $wakeReport.mode -eq 'installed offline wake acoustic acceptance') 'Installed exact bundled Vosk acoustic self-test failed.'
     Assert-True ($wakeReport.model -eq 'vosk-model-small-en-us-0.15' -and $wakeReport.installed_manifest_verified -eq $true -and $wakeReport.expected_build_archive_sha256 -eq '30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498') 'Installed model identity or file integrity did not verify.'
-    Assert-True ($wakeReport.checks.Count -eq 2 -and $wakeReport.microphone_recording_tested -eq $false -and $wakeReport.real_provider_tested -eq $false -and $wakeReport.speaker_playback_tested -eq $false -and $wakeReport.actual_native_external_apps_tested -eq $false) 'Unexpected installed acoustic self-test evidence scope.'
-    $checks.Add('installed exact model manifest and actual SAPI memory to native Vosk addressed/unaddressed checks verified; not microphone/provider playback')
+    Assert-True ($wakeReport.checks.Count -eq 4 -and $wakeReport.microphone_recording_tested -eq $false -and $wakeReport.real_provider_tested -eq $false -and $wakeReport.speaker_playback_tested -eq $false -and $wakeReport.actual_native_external_apps_tested -eq $false) 'Unexpected installed acoustic self-test evidence scope.'
+    $checks.Add('installed exact model manifest and actual SAPI generated memory to native Vosk addressed/unaddressed and read-only reply positive/negative checks verified; not microphone/provider playback')
     $doc=Join-Path $testRoot 'unrelated-outside-file.txt'
     [IO.File]::WriteAllText($doc,'preserve outside user file')
     $docHash=(Get-FileHash -LiteralPath $doc -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -155,7 +157,7 @@ try {
     $checks.Add('actual scoped uninstall removed binaries, shortcut and registration')
     $checks.Add('unrelated in-folder and outside files preserved')
     $checks.Add('user and machine PATH unchanged')
-    @{result='passed'; installer_sha256=(Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant();checks=$checks; selftest=$report; wake_acoustic_selftest=$wakeReport} |
+    @{result='passed'; installed_executable_sha256=$installedAppSha; installer_sha256=(Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant();checks=$checks; selftest=$report; wake_acoustic_selftest=$wakeReport} |
         ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'installer-validation.json') -Encoding UTF8
     Write-Output 'ACTUAL INSTALL / REAL FLOATING CONTROLLER / HOTKEY / EXIT / UNINSTALL PASS'
 } finally {

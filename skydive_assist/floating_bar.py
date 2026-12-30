@@ -30,6 +30,7 @@ MAX_PROPOSAL = 20_000
 MAX_PREVIEW_BYTES = 4_000_000
 MAX_CONTROL_RESULT = 12000
 MAX_CONTROL_CHOICES = 12
+MAX_FOLLOWUP_REPLY_SECONDS = 10.0
 METER_FRESH_SECONDS = 0.6
 DETAILS_TRANSITION_STEPS = 6
 DETAILS_TRANSITION_INTERVAL_MS = 18
@@ -165,12 +166,23 @@ class _BarState:
         self.media_phase = None
         self.control_active = False
         self.live_scoped_frames = False
+        self.followup_reply_deadline = None
 
     def media_caption(self):
         """Separate observed audio lane from the concurrent desktop-task phase."""
         if self.media_phase in VOICE_PHASES and self.media_phase != self.phase:
             return "Mic" if self.media_phase == "listening" else "Voice"
         return ""
+
+    def reply_seconds(self):
+        deadline=self.followup_reply_deadline
+        if deadline is None:
+            return 0
+        remain=deadline-self.clock()
+        if remain<=0:
+            self.followup_reply_deadline=None
+            return 0
+        return math.ceil(remain)
 
     def active(self):
         """Conservative visibility latch: don't hide a live audio lane."""
@@ -522,6 +534,7 @@ class FloatingBar:
             # Stop/revoke cannot leave a local push-to-talk gesture pending.
             self._abort_hold()
             self.set_result_guide_available(False)
+            self.set_followup_reply_open(False)
         if action == "control" and not self._control_allowed("control"):
             return False
         if action == "approve":
@@ -756,6 +769,7 @@ class FloatingBar:
             self._receipt_voice_muted = True
             self._hands_free_active = False
             self._hands_free_paused = True
+            self._state.followup_reply_deadline = None
         self._sync_hands_free_control()
         self._sync_hold_control()
         self._sync_local_voice_control()
@@ -781,6 +795,7 @@ class FloatingBar:
                 or not self._hands_free_active):
             return False
         self._abort_hold()
+        self.set_followup_reply_open(False)
         try:
             return self._callbacks["hands_free_pause"](not self._hands_free_paused)
         except Exception:
@@ -814,7 +829,51 @@ class FloatingBar:
             raise ValueError("Hands-free mode requires exact boolean states.")
         self._hands_free_active = active and self._state.control_active
         self._hands_free_paused = paused or not self._hands_free_active
+        if self._hands_free_paused:
+            self._state.followup_reply_deadline=None
         self._sync_hands_free_control()
+        if hasattr(self,"privacy_label"):
+            self._render_privacy()
+
+    def set_followup_reply_open(self, active, expires_at=None):
+        """Acknowledge only actual visible Tk state, not capture or authority."""
+        if self._closed:
+            return False
+        if type(active) is not bool:
+            raise ValueError("Follow-up reply state requires an exact boolean.")
+        self._state.followup_reply_deadline=None
+        now=self._state.clock()
+        if (active and self._state.control_active and self._hands_free_active
+                and not self._hands_free_paused and type(expires_at) in (float,int)
+                and math.isfinite(expires_at) and now<expires_at<=now+MAX_FOLLOWUP_REPLY_SECONDS):
+            self._state.followup_reply_deadline=expires_at
+        if not hasattr(self,"privacy_label"):
+            self._state.followup_reply_deadline=None
+            return False
+        self._render_privacy()
+        if not active:
+            return False
+        # A provider gate may require literal acknowledgement. Require real
+        # mapped surface and text inside its visible compact client bounds.
+        try:
+            self.window.update_idletasks()
+            seconds=self._state.reply_seconds()
+            label=self.privacy_label
+            x,y=self.window.winfo_rootx(),self.window.winfo_rooty()
+            if (seconds and self.visible and self.window.winfo_ismapped()
+                    and label.winfo_ismapped() and label.winfo_viewable()
+                    and label.winfo_width()>1 and label.winfo_height()>1
+                    and x<=label.winfo_rootx()
+                    and label.winfo_rootx()+label.winfo_width()<=x+self.window.winfo_width()
+                    and y<=label.winfo_rooty()
+                    and label.winfo_rooty()+label.winfo_height()<=y+self.window.winfo_height()
+                    and f"Reply {seconds}s" in label.cget("text")):
+                return True
+        except tk.TclError:
+            pass
+        self._state.followup_reply_deadline=None
+        self._render_privacy()
+        return False
 
     def _toggle_local_mute(self):
         if (self._closed or not self._state.control_active
@@ -1072,10 +1131,7 @@ class FloatingBar:
             self._resize_details(EXPANDED_HEIGHT if self._expanded else COMPACT_HEIGHT)
         # Labels remain visible regardless of whether Details is collapsed.
         self.status_label.configure(text=self._state.status)
-        self.privacy_label.configure(text=self._state.privacy + (" • Frames" if self._state.live_scoped_frames else ""),
-                                     fg=AMBER if self._state.live_scoped_frames or self._state.media_phase in VOICE_PHASES or self._state.phase in VOICE_PHASES
-                                     or self._state.phase in {"connecting", "capturing",
-                                                              "stopping"} else MUTED)
+        self._render_privacy()
         busy = self._state.phase in BUSY_PHASES
         for key in ("submit", "capture", "mic", "live", "select"):
             self._buttons[key].configure(state="normal" if self._control_allowed(key) else "disabled")
@@ -1091,6 +1147,15 @@ class FloatingBar:
                                     self._guide_available
                                     else "disabled")
         self._render_meter()
+
+    def _render_privacy(self):
+        seconds=self._state.reply_seconds()
+        suffix=(" • Frames" if self._state.live_scoped_frames else "") + (
+            f" • Reply {seconds}s" if seconds else "")
+        self.privacy_label.configure(text=self._state.privacy+suffix,
+            fg=AMBER if seconds or self._state.live_scoped_frames
+                or self._state.media_phase in VOICE_PHASES or self._state.phase in VOICE_PHASES
+                or self._state.phase in {"connecting","capturing","stopping"} else MUTED)
 
     def _render_meter(self):
         self.indicator.delete("all")
@@ -1123,6 +1188,7 @@ class FloatingBar:
         try:
             if self.visible:
                 self.elapsed_label.configure(text=self._state.elapsed())
+                self._render_privacy()
                 self._render_meter()
             self._timer = self.window.after(65, self._tick)
         except tk.TclError:

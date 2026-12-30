@@ -23,10 +23,10 @@ import time
 from typing import Callable
 
 from .session import Rejected
-from .command_turn import CommandTurn
+from .command_turn import CommandTurn, canonical_follow_up
 from .remote_dictation import COMMAND_TRANSCRIPT_MODEL, transcribe_command_pcm
 from .local_receipt_speech import ReceiptSpeechStatus, SpeechReceipt, synthesize_receipt
-from .hands_free import LocalWakeCapture, load_wake_model, recognize_wake, strip_wake
+from .hands_free import LocalWakeCapture, load_wake_model, recognize_wake, recognize_follow_up, strip_wake
 from .conversation_receipt import ConversationReceipt, receipt_fields
 from .voice_activity import LocalVoiceActivity, append_review_fragment, has_review_words, is_stop_only
 
@@ -152,6 +152,7 @@ class LiveUserEvent:
     """
     kind: str
     text: str = ""
+    follow_up_candidate: bool = False  # trusted local physical ready slot onset only
 
 
 @dataclass(frozen=True)
@@ -164,6 +165,8 @@ class FinalVoiceCommand:
     """
     revision: int
     transcript: str
+    follow_up: bool = False
+    local_intent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -781,7 +784,11 @@ async def _microphone(ws, audio, stop, progress, emit, user_event=None, command_
             if event.kind == "start":
                 # Local button handling independently disarms the controller;
                 # also invalidate any prior provider review before sending.
-                _revoke_early_input(stop, progress, user_event, command_turn)
+                if not command_turn.hands_free:
+                    _revoke_early_input(stop, progress, user_event, command_turn)
+                # Hands-free local VAD already emitted its exact ordinary or
+                # reply-candidate revocation. Do not duplicate an onset at wire
+                # start; it could consume the still-valid scope reply offer.
                 progress.command_revision = None
                 payload = {"realtimeInput": {"activityStart": {}}}
             elif event.kind == "end":
@@ -790,8 +797,13 @@ async def _microphone(ws, audio, stop, progress, emit, user_event=None, command_
                 payload = {"realtimeInput": {"audio": _blob(event.pcm, "audio/pcm;rate=16000")}}
             else:
                 raise _failure("command_capture", "audio", "Invalid local command capture. Session stopped.")
-            if not stop.is_set() and not command_turn.failed and not command_turn.closed:
-                if await _send(ws, payload, stop):
+            if not stop.is_set() and command_turn.wire_current(event):
+                # Deadline/cancellation is checked again by _send immediately
+                # before its socket submission. An in-flight send cannot be recalled.
+                class WireStop:
+                    def is_set(self):
+                        return stop.is_set() or not command_turn.wire_current(event)
+                if await _send(ws, payload, WireStop()):
                     if not command_turn.sent(event):
                         raise _failure("command_capture", "audio", "Hold-to-command capture changed. Session stopped.")
                     if event.kind == "audio" and not progress.sent_pcm:
@@ -823,7 +835,7 @@ class _CurrentCommandStop:
         return self.stop.is_set() or not self.gate.pending_final(self.sealed)
 
 
-async def _final_commands(gate, stop, emit, callback, model, key, recognizer=None):
+async def _final_commands(gate, stop, emit, callback, model, key, recognizer=None, user_event=None):
     """One bounded one-shot ASR request per complete deliberate local turn.
 
     Run separate from Bidi send/receive/playback. A blocking synchronous
@@ -841,10 +853,15 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
             await asyncio.sleep(.02)
             continue
         if stop.is_set() or not gate.pending_final(sealed):
+            if sealed.follow_up_intent is not None and user_event is not None and not stop.is_set():
+                user_event(LiveUserEvent("followup_rejected"))
             continue
+        accepted=False
         if not _COMMAND_ASR_SLOT.acquire(blocking=False):
             if gate.reject_final(sealed):
                 _emit(emit, "Held command recognition is busy. Hold again after it finishes.")
+            if sealed.follow_up_intent is not None and user_event is not None and not stop.is_set():
+                user_event(LiveUserEvent("followup_rejected"))
             continue
         result = queue.Queue(maxsize=1)
         cancelled = _CurrentCommandStop(stop, gate, sealed)
@@ -860,6 +877,8 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
                         # Independent provider final transcription must agree
                         # with the already verified offline leading wake word.
                         text = strip_wake(text,turn.wake)
+                    elif turn.follow_up_intent is not None and canonical_follow_up(text)!=turn.follow_up_intent:
+                        text=None
                     value = (True, text)
                 except Exception:
                     # Neither provider exceptions nor audio/text escape
@@ -892,7 +911,8 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
             # controller handoff. Controller must also check on dispatch.
             if not stop.is_set() and gate.valid_final(sealed.revision, transcript):
                 try:
-                    accepted = callback(FinalVoiceCommand(sealed.revision, transcript)) is True
+                    accepted = callback(FinalVoiceCommand(sealed.revision, transcript,
+                        sealed.follow_up_intent is not None,sealed.follow_up_intent)) is True
                 except Exception:
                     gate.discard_final(sealed.revision)
                     raise _failure("command_sink", "local", "Local held-command handoff failed. Session stopped.") from None
@@ -906,6 +926,8 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
         else:
             if not cancelled.is_set() and gate.reject_final(sealed):
                 _emit(emit, "Held command recognition timed out; no task authorized.")
+        if sealed.follow_up_intent is not None and not accepted and user_event is not None and not stop.is_set():
+            user_event(LiveUserEvent("followup_rejected"))
 
 
 def _load_local_wake(directory,stop):
@@ -933,9 +955,10 @@ def _load_local_wake(directory,stop):
     raise Rejected("Offline wake model unavailable or cancelled. Use Hold mode.")
 
 
-async def _local_wake_turns(capture,gate,stop,model,user_event,emit,recognizer=None):
+async def _local_wake_turns(capture,gate,stop,model,user_event,emit,recognizer=None,followup_recognizer=None):
     """Local VAD is revoke-only; offline wake verification precedes any upload."""
     if recognizer is None:recognizer=recognize_wake
+    if followup_recognizer is None:followup_recognizer=recognize_follow_up
     current=None
     result=None
     deadline=0.
@@ -943,30 +966,41 @@ async def _local_wake_turns(capture,gate,stop,model,user_event,emit,recognizer=N
         def __init__(self,revision):self.revision=revision
         def is_set(self):return stop.is_set() or not gate.pending_handsfree_candidate(self.revision)
     while not stop.is_set() and not gate.closed:
-        onset=capture.take_onset()
+        onset,reply_onset=capture.take_onset_info()
         if onset is not None and not gate.hands_free_paused:
             # Probable local onset only revokes old work. It cannot create a
             # new action (including ambient or background conversations).
-            user_event(LiveUserEvent("onset"))
+            user_event(LiveUserEvent("onset",follow_up_candidate=reply_onset))
+        if capture.take_rejected_reply() is not None:
+            user_event(LiveUserEvent("followup_rejected"))
         if current is not None:
             if not gate.pending_handsfree_candidate(current.revision):
                 current=result=None
             elif time.monotonic()>=deadline:
                 gate.reject_handsfree_candidate(current.revision)
+                if current.was_follow_up:user_event(LiveUserEvent("followup_rejected"))
                 current=result=None
             else:
-                try:wake=result.get_nowait()
-                except queue.Empty:wake=False
-                if wake is not False:
-                    if not gate.confirm_handsfree_candidate(current.revision,current.pcm,wake):
+                try:match=result.get_nowait()
+                except queue.Empty:match=False
+                if match is not False:
+                    wake,intent=match
+                    if not gate.confirm_handsfree_candidate(current.revision,current.pcm,wake,local_intent=intent):
                         gate.reject_handsfree_candidate(current.revision)
+                        if current.was_follow_up:user_event(LiveUserEvent("followup_rejected"))
                     else:
-                        _emit(emit,"Hands-free microphone active: addressed command locally matched.")
+                        if current.was_follow_up and wake is not None:
+                            # Addressed wake takes precedence over optional
+                            # reply slot and revokes its separate scope offer.
+                            user_event(LiveUserEvent("onset"))
+                        _emit(emit,"Hands-free microphone active: read-only reply locally matched." if intent is not None
+                              else "Hands-free microphone active: addressed command locally matched.")
                     current=result=None
         candidate=capture.take_candidate()
         if candidate is not None and gate.pending_handsfree_candidate(candidate.revision):
             if not _WAKE_WORKER_SLOT.acquire(blocking=False):
                 gate.reject_handsfree_candidate(candidate.revision)
+                if candidate.was_follow_up:user_event(LiveUserEvent("followup_rejected"))
             else:
                 result=queue.Queue(maxsize=1)
                 current=candidate
@@ -976,7 +1010,12 @@ async def _local_wake_turns(capture,gate,stop,model,user_event,emit,recognizer=N
                     try:
                         try:wake=recognizer(model,clip.pcm,cancellation)
                         except Exception:wake=None
-                        if not cancellation.is_set():sink.put_nowait(wake)
+                        intent=None
+                        if (wake is None and clip.was_follow_up and gate.pending_follow_up_candidate(clip.revision)
+                                and not cancellation.is_set()):
+                            try:intent=followup_recognizer(model,clip.pcm,cancellation)
+                            except Exception:intent=None
+                        if not cancellation.is_set():sink.put_nowait((wake,intent))
                     finally:
                         _WAKE_WORKER_SLOT.release()
                 try:
@@ -1510,7 +1549,7 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                     workers.append(asyncio.create_task(_local_voice_activity(detector, stop, progress, user_event)))
                 if final_command is not None:
                     workers.append(asyncio.create_task(_final_commands(
-                        command_turn, stop, emit, final_command, command_model, key)))
+                        command_turn, stop, emit, final_command, command_model, key,user_event=user_event)))
                     if local_receipt is not None:
                         workers.append(asyncio.create_task(_local_receipts(audio,command_turn,stop,local_receipt,emit)))
                 if task_lane is not None and task_lane.outcome is not None:
@@ -1595,7 +1634,8 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
              local_receipt: Callable[[], LocalReceiptRequest | None] | None = None,
              hands_free_model: str | None = None,
              hands_free_consent: bool = False,
-             hands_free_frames_consent: bool = False) -> None:
+             hands_free_frames_consent: bool = False,
+             follow_up_consent: bool = False) -> None:
     """Run on a worker thread, after explicit one-session remote/media consent.
 
     Optional user_event additionally requires explicit transcription consent.
@@ -1637,6 +1677,13 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
     bystanders and pronunciation errors remain possible: not speaker auth.
     Playback and quiet recovery suppress local capture; no acoustic echo
     cancellation or hands-free conversational overlap is claimed.
+    An additional explicitly consented read-only reply slot is armed only
+    after a verified addressed result, opens after fresh local quiet, expires
+    within 10 seconds and is consumed by one local candidate. Local offline
+    recognition must match one complete high-confidence English phrase before
+    the finite clip is sent to Gemini. Independent terminal ASR must agree.
+    Nearby speech/replay or false matching can still reach the provider;
+    never grants native mutation or a chain of wake-free replies.
     Optional local_receipt is a nonblocking fixed-status-only source enabled
     by explicit local UI consent. It uses an installed supported English
     Windows voice and the same audio output callback, not Gemini or another
@@ -1709,6 +1756,10 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
                 or hands_free_consent is not True or type(hands_free_model) is not str
                 or not callable(user_event)):
             raise _failure("command_capture","local","Hands-free requires explicit local wake consent, offline Vosk model and revocation callback.")
+        if (type(follow_up_consent) is not bool or
+                (follow_up_consent is True and (not handsfree or not command_turn.follow_up_enabled))
+                or (type(command_turn) is CommandTurn and command_turn.follow_up_enabled and follow_up_consent is not True)):
+            raise _failure("command_capture","local","Read-only reply slots require separate explicit consent and a matching hands-free gate.")
         if type(hands_free_frames_consent) is not bool:
             raise _failure("screen_scope","local","Selected-app Live frame consent must be explicit.")
         hands_free_frames = hands_free_frames_consent is True

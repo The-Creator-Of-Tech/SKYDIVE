@@ -46,6 +46,64 @@ class ConcurrentControllerTests(unittest.TestCase):
         c.broker=Mock()
         self.assertTrue(c.coordinator.bind_broker(c.action_lease,c.broker))
         return c
+    def test_exact_verified_result_arms_one_read_only_reply_and_controller_consumes_it(self):
+        from types import SimpleNamespace
+        from skydive_assist.control_session import ControlSession,ActionEvidence
+        from skydive_assist.control_runner import ControlResult
+        from skydive_assist.command_turn import CommandTurn
+        from skydive_assist.live_guidance import FinalVoiceCommand
+        from tests.test_hands_free import candidate,QUIET,SPEECH
+        c=self.controller();c.coordinator.finish(c.action_lease)
+        c.control_session=ControlSession(authorized=True,approved_apps=('chrome',),
+            allow_provider_frames=True,hands_free_consent=True,allow_reply_slot=True)
+        c.control_choices=SimpleNamespace(allow_followup_reply=True)
+        c.control_runner=Mock();c.control_runner.reply_offer_target_current.return_value=True
+        c.control_reply_offer=None;c.control_final_pending=None
+        c.command_turn=CommandTurn(final_capture=True,hands_free=True,follow_up=True)
+        cap=candidate(c.command_turn);item=cap.take_candidate()
+        self.assertTrue(c.command_turn.confirm_handsfree_candidate(item.revision,item.pcm,'cloudy'))
+        while (evt:=c.command_turn.next_wire()) is not None:c.command_turn.sent(evt)
+        sealed=c.command_turn.take_sealed();self.assertTrue(c.command_turn.complete_final(sealed,'Search Python'))
+        c.voice_revision=1
+        scope=c.control_session;cmd=scope.begin_command('Search Python',1,item.revision,voice_current=lambda:True)
+        p=scope.authorize(cmd,'launch','chrome');scope.claim(p)
+        scope.finish(p,ActionEvidence('launch','chrome','browser-id',True,url='about:blank',blank=True))
+        p=scope.authorize(cmd,'search','chrome',value='Python',target_verified=True);scope.claim(p)
+        scope.finish(p,ActionEvidence('search','chrome','browser-id',True,url='https://www.google.com/search?q=Python',query='Python'))
+        offer=scope.end_addressed_turn(cmd,offer_reply=True);self.assertIsNotNone(offer)
+        result=ControlResult(('launch','search'),'Verified native steps.',reply_offer=offer)
+        dto=FinalVoiceCommand(item.revision,'Search Python')
+        c._accept_control_result(c.media_lease,(scope,c.control_runner,dto,1,c.generation,result))
+        self.assertIs(c.control_reply_offer,offer)
+        self.assertIsNone(c.command_turn.follow_up_deadline)  # not open before fresh quiet
+        # Actual production LocalWakeCapture over synthetic 20 ms PCM blocks:
+        # fresh quiet before rendering and a second quiet boundary after ack.
+        for chunk in [QUIET]*25:cap.feed(chunk)
+        deadline=c.command_turn.follow_up_deadline
+        self.assertIsNotNone(deadline)
+        c.bar.set_followup_reply_open.return_value=True
+        c._compose_reply_slot(True,True,True,c.command_turn)
+        c.bar.set_followup_reply_open.assert_called_once_with(True,deadline)
+        for chunk in [QUIET]*25:cap.feed(chunk)
+        self.assertTrue(c.command_turn.follow_up_post_ack_ready)
+        for chunk in [SPEECH]*35+[QUIET]*100:cap.feed(chunk)
+        reply_clip=cap.take_candidate();self.assertIsNotNone(reply_clip)
+        self.assertTrue(reply_clip.was_follow_up)
+        reply_rev=reply_clip.revision
+        c._on_user_event(c.media_lease,LiveUserEvent('onset',follow_up_candidate=True))
+        self.assertTrue(scope.reply_offer_current(offer));self.assertIs(c.control_reply_offer,offer)
+        self.assertTrue(c.command_turn.confirm_handsfree_candidate(reply_rev,reply_clip.pcm,None,local_intent='what is visible'))
+        while (evt:=c.command_turn.next_wire()) is not None:c.command_turn.sent(evt)
+        sealed=c.command_turn.take_sealed();self.assertTrue(c.command_turn.complete_final(sealed,'What is visible?'))
+        reply=FinalVoiceCommand(reply_rev,'What is visible?',follow_up=True,local_intent='what is visible')
+        self.assertTrue(c._on_final_command(c.media_lease,reply))
+        c._start=Mock(return_value=True)
+        c.control_final_pending=(c.media_lease,reply,c.voice_revision)
+        c._dispatch_control_final()
+        c._start.assert_called_once()
+        self.assertIsNone(c.control_reply_offer);self.assertFalse(scope.reply_offer_current(offer))
+        self.assertTrue(scope._command.read_only);self.assertTrue(scope._command.follow_up)
+        self.assertFalse(c._on_final_command(c.media_lease,reply))
     def test_actual_input_revokes_action_not_voice_and_review_is_not_dispatch(self):
         c=self.controller()
         c._on_user_event(c.media_lease,LiveUserEvent("onset",""))
@@ -462,3 +520,22 @@ class LiveModeTests(unittest.TestCase):
             self.assertIsNone(kwargs['task_request'])
             self.assertIsNone(kwargs['frame_source']())
             self.assertFalse(kwargs['screen_guard'](b'forged'))
+
+    def test_actual_control_entry_separate_read_only_reply_consent(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from skydive_assist.control_session import ControlSession
+        for enabled in (False,True):
+            c=self.controller('unused')
+            c.control_session=ControlSession(authorized=True,approved_apps=('chrome',),
+                allow_provider_frames=True,hands_free_consent=True,allow_reply_slot=enabled,ttl_seconds=30)
+            c.control_choices=SimpleNamespace(ttl_seconds=30,allow_hands_free=True,
+                hands_free_model_path=r'C:\LocalModel',allow_local_receipt_speech=False,
+                allow_followup_reply=enabled)
+            with patch.dict('os.environ',{'GEMINI_API_KEY':'synthetic-not-real-key'}),patch('skydive_assist.concurrent_controller.run_live') as run:
+                self.assertTrue(c.live(control=True));c.media_worker.join(2)
+                self.assertFalse(c.media_worker.is_alive());run.assert_called_once()
+                kw=run.call_args.kwargs
+                self.assertIs(kw.get('follow_up_consent',False),enabled)
+                self.assertIs(kw['command_turn'].follow_up_enabled,enabled)
+                self.assertIsNone(kw['task_request'])

@@ -7,11 +7,12 @@ current parity and physical verification are incomplete.
 
 ## Download and install
 
-**Latest hash-verified diagnostic prerelease:** [v0.3.8-diagnostic](https://github.com/The-Creator-Of-Tech/SKYDIVE/releases/tag/v0.3.8-diagnostic).
+**Development candidates:** choose the successful Windows installable candidate for the exact source revision on the [integration branch Actions page](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions?query=branch%3Afeature%2Ffreefall-engine-integration). The previous actual installed/validated bundled-model candidate is [631cfd2 (Windows artifact)](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52726929796/artifacts/18231765291). The [v0.3.8 diagnostic prerelease](https://github.com/The-Creator-Of-Tech/SKYDIVE/releases/tag/v0.3.8-diagnostic) is historical.
 
-Download the Windows x64 installer from the Assets section. It bundles the
-Python runtime and voice/native dependencies; no manual Python setup is
-needed. It is a per-user diagnostic installer, not a signed-publisher or
+Download the Windows x64 installer and evidence ZIP from a successful candidate
+workflow. It bundles the Python runtime, voice/native dependencies and the
+pinned offline English wake model; no manual Python/model setup is needed.
+The per-user unsigned development installer is not a signed-publisher or
 production-readiness claim. Close earlier Aero instances before installing.
 
 - [Actual hosted installed lifecycle run](https://github.com/The-Creator-Of-Tech/SKYDIVE/actions/runs/52554719303)
@@ -67,14 +68,18 @@ are not guaranteed; the local Result panel remains authoritative.
 The separate legacy Live review workflow is still available.
 
 Optional **hands-free wake-address control** is a separate default-off consent.
-Install the optional local Vosk runtime (`install.ps1 -Voice` for source installs;
-the Windows package already contains Vosk). Download an offline model from the
-[official Vosk model list](https://alphacephei.com/vosk/models) and extract it.
+The Windows development installer contains the pinned official English
+Vosk model and runtime, with locally verified installed files. Source installs
+can install the optional runtime (`install.ps1 -Voice`) and separately select
+an existing extracted local model from the
+[official Vosk model list](https://alphacephei.com/vosk/models).
 For example, `vosk-model-small-en-us-0.15` is a 40 MB Apache-2.0 model; the
 reviewed official archive SHA256 is
 `30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498`
 ([upstream archive checksum review](https://bugzilla.redhat.com/show_bug.cgi?id=2446523)).
-Choose the extracted local folder containing `am` in the Control consent dialog.
+The packaged verified model is preselected but Hands-free is still off by
+default. For a source install or local override, choose the ordinary local
+extracted folder containing `am` in the Control consent dialog.
 No model is automatically downloaded by the running app, and the local model
 path is never transmitted. Missing/unsupported models block hands-free mode;
 End control and arm the separate Hold mode. The selected model's acoustic
@@ -86,7 +91,13 @@ local bounded VAD and the offline recognizer. Only completed clips where that
 recognizer detects a high-confidence leading wake word are sent to Gemini Live
 and the separate independent terminal ASR. Both recognizers must agree on
 that exact prefix; the scope receives the remaining exact finalized command.
-Unaddressed speech is not uploaded by this route and cannot authorize actions.
+Unaddressed speech is not uploaded by the default wake-address route and cannot
+authorize actions. The separately unchecked, one-use read-only reply slot allows
+only six exact English screen questions after an addressed verified Chrome
+receipt, within 10 seconds, with fresh physical quiet before and again after
+the actual visible countdown acknowledgment. Local whole-phrase confidence and independent terminal
+ASR must agree. No wake-free mutation or chained reply is permitted. Nearby
+speech may match; this is not speaker authentication.
 This is not speaker authentication or guaranteed TV/replay/false-wake immunity.
 A new detected local utterance can conservatively cancel old work even if it
 later fails wake recognition. Pause mic discards pending local capture and
@@ -108,13 +119,17 @@ links on preapproved hosts. Generic link order is **not** evidence of organic
 search-result rank. If an ordinal cannot be verified, the read-only Result tab
 shows up to six independently observed safe unique approved visible titles in
 alphabetical (not result-ranked) order. No link is opened. Deliberately speak
-the exact title on the current page to request navigation. New document saving verifies exact
+the exact title on the current page to request navigation. A deliberately
+addressed “Go back” returns only to the exact immediately previous independently
+verified public URL in the same session (not arbitrary browser history).
+New document saving verifies exact
 native readback and the actual new file's digest; no overwrite or model-chosen
 output path. Unexpected/uncertain effects stop rather than retry silently.
 
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See
-[development evidence and limitations](docs/DELIBERATE-CONTROL.md).
+[development evidence and limitations](docs/DELIBERATE-CONTROL.md) and
+[actual installed-product acceptance observer / offline language probe](qa/README.md).
 
 ## Optional Gemini voice and selected-app guidance
 

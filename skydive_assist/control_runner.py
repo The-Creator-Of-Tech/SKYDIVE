@@ -6,7 +6,7 @@ Every deliberate finalized command creates a fresh cancellable local epoch.
 Model steps are proposals; no native call is made until the independent grant
 has issued and consumed an operation-specific permit.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import time
 import threading
 from pathlib import Path
@@ -28,6 +28,7 @@ class ControlResult:
     source: str | None = None
     choices: tuple[str, ...] = ()
     guide: object | None = None  # local typed teaching offer, never serialized or provider authority
+    reply_offer: object | None = None  # exact one-use local continuation offer, never provider authority
 
 
 def _identity_key(identity):
@@ -72,6 +73,17 @@ class ControlRunner:
                 target.close()
         self.browser = self.notepad = None
 
+    def reply_offer_target_current(self,offer):
+        """Lightweight local exact foreground identity guard, no capture/activation."""
+        if (self._closed or self.browser is None or not self.scope.reply_offer_current(offer)):
+            return False
+        try:
+            return (offer.identity_key==_identity_key(self.browser.identity)
+                    and offer.source_url==self.scope.current_browser_url
+                    and self.browser._require_foreground()==self.browser.identity.hwnd)
+        except (Rejected,AttributeError):
+            return False
+
     def capture_idle_live_frame(self,cancel):
         """One optional exact public idle observation; never competes with native task input."""
         if not self._native_lane.acquire(blocking=False):return None
@@ -104,8 +116,15 @@ class ControlRunner:
         if not self._native_lane.acquire(blocking=False):
             raise Rejected("CONTROL: Local observation still finishing; no competing action.")
         try:
-            return self._run_owned(command,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
+            result = self._run_owned(command,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
+            if self.scope.current(command):
+                offer=self.scope.end_addressed_turn(command,offer_reply=bool(result.verified_actions))
+                if offer is not None:
+                    result=replace(result,reply_offer=offer)
+            return result
         finally:
+            if self.scope.current(command):
+                self.scope.revoke_command()
             self._native_lane.release()
 
     def _run_owned(self, command, cancel, *, foreground, guard_ok, bind_broker, emit):
@@ -320,6 +339,32 @@ class ControlRunner:
                 self.scope.fail(p)
                 raise
 
+        def back_turn():
+            # Revisit the exact immediately previous independently verified
+            # public address from this local grant. No model or native browser
+            # history decides the destination, and no foreground switch.
+            from .control_session import BackEvidence
+            destination=self.scope.back_destination(command)
+            actual=browser_observation(activate=False)
+            if actual is None or not destination:
+                raise Rejected("CONTROL: No previous verified public page in this exact session.")
+            evidence=BackEvidence(_identity_key(self.browser.identity),actual.revision,
+                                  actual.url,actual.frame.captured_at)
+            p=permit("back","chrome",url=destination,evidence=evidence,target_verified=True)
+            try:
+                report("acting","Returning to the exact previous verified public page.")
+                result=self.browser.return_to_previous(destination,actual,native_cancel,
+                    guard_ok=lambda:guard() and self.scope.permit_current(p))
+                check()
+                if result.url!=destination or result.frame.identity!=self.browser.identity:
+                    raise Rejected("CONTROL: Exact previous URL did not verify; no retry.")
+                finish(p,ActionEvidence("back","chrome",_identity_key(self.browser.identity),True,
+                                        url=result.url,source_url=actual.url))
+                return ControlResult(tuple(actions),"Exact previous verified public page revisited. Native URL independently verified.")
+            except Exception:
+                self.scope.fail(p)
+                raise
+
         def ordinal_turn():
             # A generic geometric link list cannot prove search-result rank.
             # Never consult a model for an ordinal guess, and do not turn this
@@ -343,6 +388,8 @@ class ControlRunner:
 
         seen = set()
         try:
+            if getattr(command,"back_only",False):
+                return back_turn()
             if command.ordinal_only or command.reference_only:
                 return ordinal_turn()
             if command.read_only:
@@ -476,5 +523,6 @@ class ControlRunner:
                     return ControlResult(tuple(actions), "Model summary of the verified visible page (factual accuracy not independently verified). Open Result.",
                                          summary=proposal.argument,source=urlsplit(current.url).hostname)
             raise Rejected("CONTROL: Bounded per-turn plan exhausted. No additional native actions.")
-        finally:
+        except BaseException:
             self.scope.revoke_command()
+            raise

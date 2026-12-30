@@ -11,7 +11,7 @@ import threading
 import time
 from .session import Rejected
 from .command_turn import CommandTurn,PCM_BYTES
-from .hands_free import LocalWakeCapture,load_wake_model,recognize_wake
+from .hands_free import LocalWakeCapture,load_wake_model,recognize_wake,recognize_follow_up
 from .installed_wake_model import bundled_model_dir,MODEL_NAME,ARCHIVE_SHA256
 
 _QUIET=b"\0"*PCM_BYTES
@@ -25,7 +25,8 @@ def _actual_acoustic(model,report):
     try:
         voice=CreateObject("SAPI.SpVoice",dynamic=True)
         _select_voice(voice,"en")
-        for text,expected in (("Cloudy open Chrome","cloudy"),("Open Chrome",None)):
+        for text,expected,is_reply in (("Cloudy open Chrome","cloudy",False),("Open Chrome",None,False),
+                                       ("What is visible","what is visible",True),("Open Chrome",None,True)):
             stream=CreateObject("SAPI.SpMemoryStream",dynamic=True)
             stream.Format.Type=18  # actual 16 kHz signed PCM mono
             voice.AllowAudioOutputFormatChangesOnNextSet=False
@@ -52,10 +53,23 @@ def _actual_acoustic(model,report):
                 item=capture.take_candidate()
                 if item is None or gate.next_wire() is not None or gate.take_sealed() is not None:
                     raise Rejected("Actual synthesized phrase did not form an isolated local VAD candidate.")
-                matched=recognize_wake(model,item.pcm,threading.Event())
+                matcher=recognize_follow_up if is_reply else recognize_wake
+                matched=matcher(model,item.pcm,threading.Event())
                 if matched!=expected:
-                    raise Rejected("Actual installed Vosk did not recognize/reject the expected leading wake.")
-                if expected is not None:
+                    raise Rejected("Actual installed Vosk did not recognize/reject the expected read-only reply phrase."
+                                   if is_reply else "Actual installed Vosk did not recognize/reject the expected leading wake.")
+                if is_reply:
+                    # No actual prior user receipt or UI acknowledgment was
+                    # generated in this acoustic-only test, so no wake-free
+                    # slot may be armed or transmitted. Verify the real local
+                    # full-phrase matcher only.
+                    if gate.follow_up_deadline is not None or not gate.reject_handsfree_candidate(item.revision) or gate.next_wire() is not None:
+                        raise Rejected("Actual local reply acoustic check unexpectedly gained a wire slot.")
+                    report["checks"].append(
+                        "actual SAPI generated memory speech -> production VAD -> installed Vosk exact read-only reply phrase; no reply slot or provider"
+                        if expected is not None else
+                        "actual SAPI generated memory speech native-action phrase rejected by installed Vosk read-only reply matcher; no reply slot or provider")
+                elif expected is not None:
                     if not gate.confirm_handsfree_candidate(item.revision,item.pcm,matched):
                         raise Rejected("Actual wake result could not enter the local sealed gate.")
                     # Inspect exact local wire queue only; no provider/socket.

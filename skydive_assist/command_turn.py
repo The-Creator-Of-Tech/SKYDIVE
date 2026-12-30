@@ -16,6 +16,7 @@ from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import re
+import math
 import threading
 import time
 
@@ -25,6 +26,14 @@ MAX_PENDING_PCM = 32
 MAX_HOLD_SECONDS = 20
 PLAYBACK_QUIET_SECONDS = .35
 MAX_TEXT = 1000
+MAX_FOLLOW_UP_SECONDS = 10.0
+FOLLOW_UP_PHRASES = frozenset({"what do you see","what is visible","explain this screen","describe this screen","explain this page","describe this page"})
+
+def canonical_follow_up(text):
+    if type(text) is not str or not text.isprintable() or len(text)>100:
+        return None
+    value=" ".join(text.casefold().strip().rstrip(".?!").split())
+    return value if value in FOLLOW_UP_PHRASES else None
 MAX_WAKE_PCM = PCM_RATE * 2 * 12
 MIN_FINAL_PCM = PCM_RATE * 2 // 2  # at least 500 ms, not speaker authentication
 
@@ -43,6 +52,8 @@ class SealedCommandAudio:
     token: object
     pcm: bytes
     wake: str | None = None
+    follow_up_intent: str | None = None
+    follow_up_deadline: float | None = None
 
 
 def _samples(value):
@@ -66,13 +77,21 @@ class CommandTurn:
     ``next_wire``/``sent`` are exclusively transport-side; a queued message is
     not considered delivered until ``sent`` confirms the identical event.
     """
-    def __init__(self, clock=time.monotonic, *, final_capture=False, hands_free=False):
+    def __init__(self, clock=time.monotonic, *, final_capture=False, hands_free=False, follow_up=False):
         self._clock = clock
         self._lock = threading.RLock()
-        if type(final_capture) is not bool or type(hands_free) is not bool or (hands_free and not final_capture):
+        if (type(final_capture) is not bool or type(hands_free) is not bool or type(follow_up) is not bool
+                or (hands_free and not final_capture) or (follow_up and not hands_free)):
             raise ValueError("Invalid deliberate capture mode.")
         self._final_capture = final_capture
         self._hands_free = hands_free
+        self._follow_up_enabled = follow_up
+        self._follow_up_arm = None
+        self._last_follow_up_armed = -1
+        self._follow_up_ack_epoch = 0
+        self._follow_up_candidate_deadline = None
+        self._follow_up_intent = None
+        self._follow_up_deadline = None
         self._hands_free_paused = False
         self._wake = None
         self._final_pcm = bytearray()
@@ -139,14 +158,153 @@ class CommandTurn:
         with self._lock:
             return (self._revision,self._state,self._playback_epoch)
 
+    @property
+    def follow_up_enabled(self):
+        return self._follow_up_enabled
+
+    def _expire_arm(self):
+        if self._follow_up_arm is not None and self._clock()>=self._follow_up_arm[1]:
+            self._follow_up_arm=None
+
+    def arm_follow_up(self, revision, deadline):
+        """Controller only: one offer after a verified addressed local result.
+
+        Pending is NOT ready. Existing capture must observe fresh physical
+        quiet before the slot is visible/open. Never chain a wake-free reply.
+        """
+        with self._lock:
+            now=self._clock()
+            if (not self._follow_up_enabled or not self.valid_final(revision) or self._wake is None
+                    or self._follow_up_intent is not None or self._hands_free_paused
+                    or revision<=self._last_follow_up_armed or type(deadline) is not float
+                    or not math.isfinite(deadline) or deadline<=now):
+                return False
+            self._last_follow_up_armed=revision
+            self._follow_up_arm=(revision,min(deadline,now+MAX_FOLLOW_UP_SECONDS),None,False,False)
+            return True
+
+    @property
+    def follow_up_pending_revision(self):
+        with self._lock:
+            self._expire_arm()
+            return self._follow_up_arm[0] if self._follow_up_arm is not None else None
+
+    @property
+    def follow_up_deadline(self):
+        """UI: only an actual physically ready, unconsumed, current slot."""
+        with self._lock:
+            self._expire_arm()
+            arm=self._follow_up_arm
+            if (arm is None or arm[2]!=self.handsfree_capture_marker or not self.handsfree_capture_ready()):
+                return None
+            return arm[1]
+
+    @property
+    def follow_up_remaining(self):
+        with self._lock:
+            deadline=self.follow_up_deadline
+            return max(0.,deadline-self._clock()) if deadline is not None else 0.
+
+    @property
+    def follow_up_ack_marker(self):
+        """Monotonic local UI-ack epoch, not speech or action evidence."""
+        with self._lock:
+            return self._follow_up_ack_epoch
+
+    @property
+    def follow_up_post_ack_ready(self):
+        with self._lock:
+            return bool(self.follow_up_deadline is not None and self._follow_up_arm[3]
+                        and self._follow_up_arm[4])
+
+    def mark_follow_up_ready(self, observed_marker, observed_ack_marker):
+        """Initial physical quiet opens a visible countdown, not capture."""
+        with self._lock:
+            self._expire_arm()
+            arm=self._follow_up_arm
+            if (arm is None or arm[0]!=self._revision or observed_marker!=self.handsfree_capture_marker
+                    or observed_ack_marker!=self._follow_up_ack_epoch or arm[3]
+                    or not self.handsfree_capture_ready()):
+                return False
+            self._follow_up_arm=(arm[0],arm[1],observed_marker,False,False)
+            return True
+
+    def mark_follow_up_post_ack_quiet(self, observed_marker, observed_ack_marker):
+        """Only actual mic quiet callback after exact visible acknowledgment."""
+        with self._lock:
+            arm=self._follow_up_arm
+            if (self.follow_up_deadline is None or arm is None or not arm[3]
+                    or observed_marker!=self.handsfree_capture_marker
+                    or observed_ack_marker!=self._follow_up_ack_epoch):
+                return False
+            self._follow_up_arm=(arm[0],arm[1],arm[2],True,True)
+            return True
+
+    def acknowledge_follow_up_visible(self,revision,deadline):
+        """Trusted controller confirms the actual visible countdown was rendered.
+
+        Physical quiet alone never enables a hidden wake-free candidate.
+        Exact source revision/deadline/marker must still match this slot.
+        """
+        with self._lock:
+            ready=self.follow_up_deadline
+            arm=self._follow_up_arm
+            if (ready is None or arm is None or type(revision) is not int or revision!=arm[0]
+                    or type(deadline) is not float or deadline!=ready):
+                return False
+            if not arm[3]:
+                # UI polls repeatedly. Only the first exact actual visible
+                # acknowledgment starts a new physical-quiet boundary.
+                self._follow_up_ack_epoch+=1
+                self._follow_up_arm=(arm[0],arm[1],arm[2],True,False)
+            return True
+
+    def candidate_was_follow_up(self,revision):
+        with self._lock:
+            return (self.pending_handsfree_candidate(revision)
+                    and self._follow_up_candidate_deadline is not None)
+
+    def pending_follow_up_candidate(self,revision):
+        with self._lock:
+            return self.candidate_was_follow_up(revision) and self._clock()<self._follow_up_candidate_deadline
+
+    def cancel_follow_up(self):
+        with self._lock:
+            self._follow_up_arm=None
+            if self._follow_up_candidate_deadline is not None or self._follow_up_intent is not None:
+                if self._state=="draining":
+                    self.close()  # never reuse partly submitted Bidi activity
+                elif self._state in {"candidate","review"}:
+                    self._revision+=1
+                    self._clear_final()
+                    self._state="idle"
+
+    def _reply_current(self):
+        return self._follow_up_intent is None or (
+            self._follow_up_deadline is not None and self._clock()<self._follow_up_deadline)
+
+    def wire_current(self,event):
+        with self._lock:
+            if self._state=="draining" and not self._reply_current():
+                self.close()
+            return (self._state not in {"closed","failed"} and self._inflight is event
+                    and event.revision==self._revision)
+
+    def wire_follow_up(self,event):
+        with self._lock:
+            return self.wire_current(event) and self._follow_up_intent is not None
+
     def begin_handsfree_candidate(self, observed_marker):
         """Local VAD onset revokes old authority but does not upload audio."""
         with self._lock:
             if (type(observed_marker) is not tuple or observed_marker!=self.handsfree_capture_marker
                     or not self.handsfree_capture_ready()):
                 return None
+            ready=self.follow_up_deadline
+            reply_deadline=ready if self.follow_up_post_ack_ready else None
             self._revision += 1
             self._clear_final()
+            self._follow_up_candidate_deadline=reply_deadline
             self._state = "candidate"
             self._last_fragment = None
             self._claimed = True
@@ -166,13 +324,21 @@ class CommandTurn:
             self._state = "idle"
             return True
 
-    def confirm_handsfree_candidate(self, revision, pcm, wake):
+    def confirm_handsfree_candidate(self, revision, pcm, wake, *, local_intent=None):
         """Only trusted local offline wake recognizer may release this clip."""
         with self._lock:
             if (not self.pending_handsfree_candidate(revision) or type(pcm) is not bytes
-                    or not MIN_FINAL_PCM<=len(pcm)<MAX_WAKE_PCM or len(pcm)%PCM_BYTES
-                    or type(wake) is not str or wake not in {"cloudy","aero"}):
+                    or not MIN_FINAL_PCM<=len(pcm)<MAX_WAKE_PCM or len(pcm)%PCM_BYTES):
                 return False
+            if wake is None:
+                if (not self.pending_follow_up_candidate(revision) or type(local_intent) is not str
+                        or local_intent not in FOLLOW_UP_PHRASES):
+                    return False
+                self._follow_up_intent=local_intent
+                self._follow_up_deadline=self._follow_up_candidate_deadline
+            elif type(wake) is not str or wake not in {"cloudy","aero"} or local_intent is not None:
+                return False
+            self._follow_up_candidate_deadline=None
             self._wake = wake
             self._final_pcm.extend(pcm)
             self._captured_samples = len(pcm)//2
@@ -208,6 +374,10 @@ class CommandTurn:
             return True
 
     def _clear_final(self):
+        self._follow_up_arm=None
+        self._follow_up_candidate_deadline=None
+        self._follow_up_intent=None
+        self._follow_up_deadline=None
         self._wake = None
         self._final_pcm.clear()
         self._sealed = None
@@ -284,6 +454,8 @@ class CommandTurn:
                     return False
             elif local:
                 return False
+            if self.follow_up_deadline is not None:
+                self._follow_up_arm=None
             self._last_playback = self._clock()
             self._playback_epoch += 1
             return True
@@ -291,6 +463,8 @@ class CommandTurn:
     def note_playback(self):
         """Called only when the audio callback actually emits model PCM."""
         with self._lock:
+            if self.follow_up_deadline is not None:
+                self._follow_up_arm=None
             self._last_playback = self._clock()
             self._playback_epoch += 1
             if self._state in {"held", "candidate", "draining"}:
@@ -316,6 +490,8 @@ class CommandTurn:
     def next_wire(self):
         """Retrieve one held capture event; never overlap transport delivery."""
         with self._lock:
+            if self._state=="draining" and not self._reply_current():
+                self.close()
             if self._state == "held" and self._clock() - self._captured_at > MAX_HOLD_SECONDS:
                 self._fail()
             if self._state in {"failed", "closed"} or self._inflight is not None or not self._queue:
@@ -326,6 +502,8 @@ class CommandTurn:
     def sent(self, event):
         """Record exact successfully submitted event. Any unexpected order fails."""
         with self._lock:
+            if self._state=="draining" and not self._reply_current():
+                self.close()
             if self._state in {"failed", "closed"}:
                 return False
             if event is not self._inflight or event.revision != self._revision:
@@ -347,7 +525,7 @@ class CommandTurn:
                             and MIN_FINAL_PCM <= len(self._final_pcm) <= PCM_RATE * 2 * MAX_HOLD_SECONDS):
                         self._final_token = object()
                         self._sealed = SealedCommandAudio(
-                            self._revision, self._final_token, bytes(self._final_pcm), self._wake)
+                            self._revision, self._final_token, bytes(self._final_pcm), self._wake,self._follow_up_intent,self._follow_up_deadline)
                     self._final_pcm.clear()
             else:
                 self._fail()
@@ -369,7 +547,7 @@ class CommandTurn:
         """Every new local press/Stop invalidates any old in-flight result."""
         with self._lock:
             return (type(sealed) is SealedCommandAudio and self._final_capture
-                    and self._state == "review" and sealed.revision == self._revision
+                    and self._state == "review" and self._reply_current() and sealed.revision == self._revision
                     and self._active_sealed is sealed and self._final_token is sealed.token and self._final_text is None
                     and self._sealed is None)
 
@@ -378,7 +556,8 @@ class CommandTurn:
         with self._lock:
             if (not self.pending_final(sealed) or type(transcript) is not str
                     or not transcript or transcript != transcript.strip()
-                    or len(transcript) > MAX_TEXT or not transcript.isprintable()):
+                    or len(transcript) > MAX_TEXT or not transcript.isprintable()
+                    or (self._follow_up_intent is not None and canonical_follow_up(transcript)!=self._follow_up_intent)):
                 return False
             self._active_sealed = None
             self._final_token = None
@@ -404,11 +583,16 @@ class CommandTurn:
     def valid_final(self, revision, transcript=None):
         """Current recognized turn evidence, NOT an app/scope authorization."""
         with self._lock:
-            return (self._final_capture and self._state == "review"
+            return (self._final_capture and self._state == "review" and self._reply_current()
                     and type(revision) is int and revision == self._revision
                     and self._final_text is not None
                     and (transcript is None or (
                         type(transcript) is str and transcript == self._final_text)))
+
+    def valid_follow_up(self,revision,transcript,local_intent):
+        with self._lock:
+            return (self.valid_final(revision,transcript) and type(local_intent) is str
+                    and self._follow_up_intent == local_intent and canonical_follow_up(transcript)==local_intent)
 
     def review_fragment(self, item):
         """Accept bounded provider input text ONLY inside a released sent turn.

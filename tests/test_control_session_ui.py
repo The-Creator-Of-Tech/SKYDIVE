@@ -117,6 +117,20 @@ class LocalChoicesTests(unittest.TestCase):
         self.assertFalse(choice.allow_hands_free)
         self.assertIsNone(choice.hands_free_model_path)
 
+    def test_read_only_followup_requires_separate_hands_free_and_frame_consent(self):
+        opts=dict(allow_hands_free=True,hands_free_model_path=r"C:\Test\model",
+                  model_check=lambda _:True)
+        self.assertFalse(self.choices(**opts).allow_followup_reply)
+        self.assertTrue(self.choices(**opts,allow_followup_reply=True).allow_followup_reply)
+        for change in ({"allow_hands_free":False},{"frames":False},
+                       {"chrome":False,"notepad":True},
+                       {"chrome":False,"notepad":False,"selected_structural":True,
+                        "selected_structural_label":"Reviewed Settings"}):
+            with self.subTest(change=change), self.assertRaises(Rejected):
+                self.choices(**dict(opts,**change),allow_followup_reply=True)
+        with self.assertRaises(Rejected):
+            self.choices(**opts,allow_followup_reply="yes")
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",

@@ -1,6 +1,6 @@
 import hashlib
 import unittest
-from skydive_assist.control_session import ControlSession, ActionEvidence, VisibleLink
+from skydive_assist.control_session import ControlSession, ActionEvidence, VisibleLink, BackEvidence
 from skydive_assist.session import Rejected
 
 
@@ -254,6 +254,91 @@ class ControlSessionTests(unittest.TestCase):
         s.close()
         self.assertIsNone(s.idle_frame_epoch())
         self.assertIsNone(s.current_target_identity("chrome"))
+
+    def test_addressed_return_only_exact_previous_verified_url_and_fresh_source(self):
+        self.session=ControlSession(authorized=True,allow_provider_frames=True,max_commands=20,clock=self.clock)
+        c=self.command("Chrome kholo");self.launch(c)
+        with self.assertRaises(Rejected):self.command("Go back")
+        c=self.command("Search lunar observation");old=self.search(c,"lunar observation")
+        with self.assertRaises(Rejected):self.command("Go back")  # blank is never eligible
+        c=self.command("Search meteor showers");current=self.search(c,"meteor showers")
+        c=self.command("Go back")
+        self.assertTrue(c.back_only)
+        self.assertEqual(self.session.back_destination(c),old)
+        for evidence,dest in ((BackEvidence("wrong","rev",current,self.clock.now),old),
+                              (BackEvidence("native-chrome","rev",current,self.clock.now-11),old),
+                              (BackEvidence("native-chrome","rev",old,self.clock.now),old),
+                              (BackEvidence("native-chrome","rev",current,self.clock.now),"https://example.net")):
+            with self.subTest(evidence=evidence,dest=dest),self.assertRaises(Rejected):self.session.authorize(c,"back","chrome",url=dest,evidence=evidence,target_verified=True)
+        with self.assertRaises(Rejected):self.session.authorize(c,"launch","notepad")
+        evidence=BackEvidence("native-chrome","rev-fresh",current,self.clock.now)
+        self.action(c,"back","chrome",ActionEvidence("back","chrome","native-chrome",True,url=old,source_url=current),url=old,evidence=evidence,target_verified=True)
+        c=self.command("Wapas jao")
+        self.assertEqual(self.session.back_destination(c),current)
+        evidence=BackEvidence("native-chrome","new-rev",old,self.clock.now)
+        p=self.session.authorize(c,"back","chrome",url=current,evidence=evidence,target_verified=True)
+        self.session.claim(p)
+        self.session.fail(p)
+        self.assertEqual(self.session.current_browser_url,"")
+        with self.assertRaises(Rejected):self.command("Go back")
+
+    def _reply_ready(self):
+        self.session=ControlSession(authorized=True,allow_provider_frames=True,hands_free_consent=True,
+                                    allow_reply_slot=True,clock=self.clock)
+        self.rev=0
+        c=self.command("Chrome kholo");self.launch(c)
+        self.assertIsNone(self.session.end_addressed_turn(c,offer_reply=True))  # blank isn't context
+        c=self.command("Search lunar observation");source=self.search(c,"lunar observation")
+        offer=self.session.end_addressed_turn(c,offer_reply=True)
+        self.assertIsNotNone(offer);self.assertTrue(self.session.reply_offer_current(offer))
+        return offer,source
+
+    def _reply(self,offer,text,local):
+        self.rev+=1
+        return self.session.begin_command(text,self.rev,self.rev,voice_current=lambda:self.live,
+                                          follow_up=True,followup_offer=offer,local_intent=local)
+
+    def test_reply_slot_exact_readonly_phrase_one_use_no_recursive_or_native_action(self):
+        offer,source=self._reply_ready()
+        c=self._reply(offer,"What is visible?","what is visible")
+        self.assertTrue(c.follow_up and c.read_only)
+        self.assertFalse(self.session.reply_offer_current(offer))
+        for kind,app in (("launch","notepad"),("search","chrome"),("open_link","chrome"),("back","chrome"),("draft","notepad"),("save","notepad"),("structural","chrome"),("switch","chrome")):
+            with self.subTest(kind=kind),self.assertRaises(Rejected):self.session.authorize(c,kind,app,target_verified=True)
+        text="Visible search page context"
+        self.action(c,"summarize","chrome",ActionEvidence("summarize","chrome","native-chrome",True,text=text,sha256=digest(text),source_url=source),target_verified=True)
+        self.assertIsNone(self.session.summary_text)
+        self.assertIsNone(self.session.end_addressed_turn(c,offer_reply=True))
+        with self.assertRaises(Rejected):self._reply(offer,"what is visible","what is visible")
+
+    def test_reply_requires_exact_local_provider_agreement_no_background_mutation_or_late_reply(self):
+        for text,local in (("Go back","go back"),("Open Chrome","open chrome"),
+                           ("Explain this page and save it","explain this page"),
+                           ("Describe this page","what is visible")):
+            with self.subTest(text=text):
+                offer,_=self._reply_ready()
+                with self.assertRaises(Rejected):self._reply(offer,text,local)
+                self.assertFalse(self.session.reply_offer_current(offer))
+                with self.assertRaises(Rejected):self._reply(offer,"what is visible","what is visible")
+        offer,_=self._reply_ready();self.clock.now+=10.01
+        with self.assertRaises(Rejected):self._reply(offer,"What do you see?","what do you see")
+
+    def test_reply_offer_requires_optin_actual_new_receipt_and_exact_current_offer(self):
+        with self.assertRaises(Rejected):ControlSession(authorized=True,allow_reply_slot=True,allow_provider_frames=True)
+        c=self.command("Chrome kholo");self.launch(c)
+        c=self.command("Search python");self.search(c,"python")
+        self.assertIsNone(self.session.end_addressed_turn(c,offer_reply=True))
+        offer,_=self._reply_ready()
+        self.session.cancel_reply_offer(object())
+        self.assertTrue(self.session.reply_offer_current(offer))
+        with self.assertRaises(Rejected):self._reply(object(),"what is visible","what is visible")
+        self.assertTrue(self.session.reply_offer_current(offer))  # stale source cannot erase real current offer
+        self.session.cancel_reply_offer(offer)
+        self.assertFalse(self.session.reply_offer_current(offer))
+        offer,_=self._reply_ready()
+        c=self.command("Search java")
+        self.assertFalse(self.session.reply_offer_current(offer))
+        self.assertIsNone(self.session.end_addressed_turn(c,offer_reply=True))  # no newly verified receipt
 
     def test_explicit_search_only_query_not_action_authority(self):
         cmd=self.command("Search how to send email")

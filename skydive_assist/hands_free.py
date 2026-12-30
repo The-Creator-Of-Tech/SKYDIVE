@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import threading
 from .audio_meter import pcm_level
-from .command_turn import PCM_BYTES, MAX_WAKE_PCM
+from .command_turn import PCM_BYTES, MAX_WAKE_PCM, canonical_follow_up
 from .session import Rejected
 from .vendor_freefall_audio.vad import EnergyVAD
 
@@ -26,14 +26,53 @@ def strip_wake(transcript,wake):
     return command if command and command.isprintable() else None
 
 
+def _validate_local_model_tree(path):
+    """Bounded ordinary local tree; never follow user-selected reparse links."""
+    import sys
+    import stat
+    from .installed_wake_model import _safe_stat
+    if sys.platform=="win32":
+        import ctypes
+        drive_type=ctypes.windll.kernel32.GetDriveTypeW
+        drive_type.argtypes=[ctypes.c_wchar_p]
+        drive_type.restype=ctypes.c_uint
+        if not re.fullmatch(r"[A-Za-z]:",path.drive) or int(drive_type(path.drive+"\\")) not in {2,3}:
+            raise Rejected("Offline Vosk model must be on a local fixed or removable drive.")
+    try:
+        for directory in (*reversed(path.parents),path):
+            _safe_stat(directory,directory=True)
+        stack=[(path,0)]
+        count=0;total=0
+        while stack:
+            directory,depth=stack.pop()
+            if depth>16:raise Rejected("Offline model directory depth exceeds bounds.")
+            _safe_stat(directory,directory=True)
+            for child in directory.iterdir():
+                count+=1
+                if count>1024:raise Rejected("Offline model file count exceeds bounds.")
+                info=child.lstat()
+                if stat.S_ISDIR(info.st_mode):
+                    _safe_stat(child,directory=True)
+                    stack.append((child,depth+1))
+                else:
+                    info=_safe_stat(child)
+                    total+=info.st_size
+                    if total>4*1024*1024*1024:
+                        raise Rejected("Offline model size exceeds its local bound.")
+    except OSError:
+        raise Rejected("Offline model must be an ordinary local file tree.") from None
+
 def load_wake_model(directory):
     if (type(directory) is not str or not directory or directory.startswith(("\\\\","//"))
             or "\0" in directory):
         raise Rejected("Hands-free requires an explicitly selected offline local Vosk model.")
     path=Path(directory)
     from .installed_wake_model import verify_selected_bundled_path
+    if not path.is_absolute():
+        raise Rejected("Select an extracted offline local Vosk model directory.")
+    _validate_local_model_tree(path)
     verify_selected_bundled_path(directory)
-    if not path.is_absolute() or not path.is_dir() or not (path/"am").is_dir():
+    if not (path/"am").is_dir():
         raise Rejected("Select an extracted offline local Vosk model directory.")
     try:
         from vosk import Model,SetLogLevel
@@ -75,10 +114,55 @@ def recognize_wake(model,pcm,cancel):
     except Exception:
         return None
 
+def recognize_follow_up(model,pcm,cancel):
+    """Entire finite reply must be one exact high-confidence read-only phrase.
+
+    This is a separate narrow local reject gate, not speaker authentication.
+    No grammar bias, partial text, missing word timing/confidence or mixed
+    action is accepted. No data leaves this function.
+    """
+    try:
+        from vosk import KaldiRecognizer
+        if cancel.is_set():return None
+        recognizer=KaldiRecognizer(model,16000)
+        recognizer.SetWords(True)
+        words=[]
+        previous_end=0.
+        def collect(raw):
+            nonlocal previous_end
+            result=json.loads(raw)
+            entries=result.get("result",[])
+            text=result.get("text")
+            if type(entries) is not list or type(text) is not str or len(entries)>16:return False
+            segment=[]
+            for item in entries:
+                if type(item) is not dict:return False
+                word=item.get("word");start=item.get("start");end=item.get("end");conf=item.get("conf")
+                if (type(word) is not str or re.fullmatch(r"[a-z]+",word) is None
+                        or type(start) not in (int,float) or type(end) not in (int,float)
+                        or not previous_end<=start<end<=len(pcm)/32000+.1
+                        or type(conf) not in (int,float) or not .85<=conf<=1.
+                        or (not words and not segment and start>.65)):
+                    return False
+                previous_end=end
+                segment.append(word)
+            if " ".join(segment)!=text.strip():return False
+            words.extend(segment)
+            return len(words)<=16
+        for i in range(0,len(pcm),PCM_BYTES*5):
+            if cancel.is_set():return None
+            if recognizer.AcceptWaveform(pcm[i:i+PCM_BYTES*5]) and not collect(recognizer.Result()):
+                return None
+        if not collect(recognizer.FinalResult()) or cancel.is_set():return None
+        return canonical_follow_up(" ".join(words))
+    except Exception:
+        return None
+
 @dataclass(frozen=True,repr=False)
 class WakeCandidate:
     revision:int
     pcm:bytes
+    was_follow_up:bool=False
 
 class LocalWakeCapture:
     """Audio callback only local VAD. One completed bounded candidate at once."""
@@ -89,8 +173,12 @@ class LocalWakeCapture:
         self.revision=None
         self.pending=None
         self.onset=None
+        self.onset_follow_up=False
+        self.rejected_reply=None
         self.closed=False
         self.marker=gate.handsfree_capture_marker
+        self.reply_revision=gate.follow_up_pending_revision
+        self.reply_ack_marker=gate.follow_up_ack_marker
         # Upstream VAD can emit an end on its maximum duration or steady
         # noise escape. That is a truncated/ambiguous boundary, not a fresh
         # utterance. Require a genuine post-boundary quiet interval before
@@ -103,6 +191,8 @@ class LocalWakeCapture:
         self.revision=None
         self.pending=None
         self.onset=None
+        self.onset_follow_up=False
+        self.rejected_reply=None
         # Reset/disable/external epoch changes cannot silently turn a
         # continuing utterance into a new "first word". Quiet observed
         # before the interruption does not count toward this new boundary.
@@ -114,9 +204,13 @@ class LocalWakeCapture:
         with self.lock:
             if self.closed:return
             observed=self.gate.handsfree_capture_marker
-            if observed!=self.marker:
+            reply=self.gate.follow_up_pending_revision
+            ack=self.gate.follow_up_ack_marker
+            if observed!=self.marker or reply!=self.reply_revision or ack!=self.reply_ack_marker:
                 self._reset()
                 self.marker=observed
+                self.reply_revision=reply
+                self.reply_ack_marker=ack
             if not self.gate.handsfree_capture_ready():
                 self._reset();return
             if self.quiet_rearm:
@@ -126,6 +220,11 @@ class LocalWakeCapture:
                         self.quiet_rearm=False
                         self.quiet_blocks=0
                         self.vad=None
+                        # Initial quiet may only expose countdown. A distinct
+                        # visible-ack epoch resets VAD and requires another
+                        # full 500ms actual quiet before wake-free capture.
+                        if not self.gate.mark_follow_up_post_ack_quiet(self.marker,self.reply_ack_marker):
+                            self.gate.mark_follow_up_ready(self.marker,self.reply_ack_marker)
                 else:
                     self.quiet_blocks=0
                 return
@@ -141,7 +240,9 @@ class LocalWakeCapture:
                     # Exact known own VAD transition. Do not adopt a
                     # later external pause/playback marker as our own.
                     self.marker=(self.revision,"candidate",self.marker[2])
+                    self.reply_revision=None # our own begin consumed the slot
                     self.onset=self.revision
+                    self.onset_follow_up=self.gate.candidate_was_follow_up(self.revision)
                 elif event.kind=="end":
                     rev=self.revision;self.revision=None
                     if (rev is not None and self.gate.pending_handsfree_candidate(rev)
@@ -150,17 +251,26 @@ class LocalWakeCapture:
                             # End-on-cap or steady loud-noise escape is not a
                             # clear end of command; require actual quiet tail.
                             and pcm_level(event.pcm[-PCM_BYTES*15:])<.006):
-                        self.pending=WakeCandidate(rev,event.pcm)
+                        self.pending=WakeCandidate(rev,event.pcm,self.gate.candidate_was_follow_up(rev))
                     else:
+                        if rev is not None and self.gate.candidate_was_follow_up(rev):
+                            self.rejected_reply=rev
                         if rev is not None and self.gate.reject_handsfree_candidate(rev):
                             self.marker=(rev,"idle",self.marker[2])
                         self.pending=None
                         self.vad=None
                         self.quiet_rearm=True
                         self.quiet_blocks=0
-    def take_onset(self):
+    def take_onset_info(self):
         with self.lock:
-            value=self.onset;self.onset=None;return value
+            value=(self.onset,self.onset_follow_up)
+            self.onset=None;self.onset_follow_up=False
+            return value
+    def take_onset(self):
+        return self.take_onset_info()[0]
+    def take_rejected_reply(self):
+        with self.lock:
+            value=self.rejected_reply;self.rejected_reply=None;return value
     def take_candidate(self):
         with self.lock:
             value=self.pending;self.pending=None;return value

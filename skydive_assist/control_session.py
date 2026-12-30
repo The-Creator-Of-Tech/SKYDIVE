@@ -25,7 +25,7 @@ from .session import Rejected
 from .workspace_output import validate_parts
 
 APPS = frozenset({"chrome", "notepad"})
-KINDS = frozenset({"launch", "search", "open_link", "summarize", "draft", "save", "structural", "switch"})
+KINDS = frozenset({"launch", "search", "open_link", "back", "summarize", "draft", "save", "structural", "switch"})
 STRUCTURAL = frozenset({"scroll", "expand", "collapse", "focus", "wait"})
 # This extra operation is available only through the separate selected-app
 # semantic broker, never through the generic browser/document permit lane.
@@ -37,6 +37,9 @@ MAX_OBSERVATION_AGE = 10.0
 MAX_TEXT = 16_000
 MAX_TRANSCRIPT = 1000
 MAX_QUERY = 300
+REPLY_SECONDS = 10
+REPLY_PHRASES = frozenset({"what do you see", "what is visible", "explain this screen",
+                           "describe this screen", "explain this page", "describe this page"})
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,29 @@ class ControlCommand:
     ordinal_only: bool = False
     reference_only: bool = False
     teaching_only: bool = False
+    back_only: bool = False
+    follow_up: bool = False
+
+
+@dataclass(frozen=True)
+class ContinuationOffer:
+    """One exact local successful addressed-turn reply window, not authority."""
+    epoch: int
+    receipt_sequence: int
+    identity_key: str = field(repr=False)
+    source_url: str = field(repr=False)
+    issued_at: float
+    expires: float
+    token: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class BackEvidence:
+    """Fresh actual current browser observation, never a model URL."""
+    identity_key: str
+    revision: str
+    source_url: str = field(repr=False)
+    captured_at: float
 
 
 @dataclass(frozen=True)
@@ -128,6 +154,23 @@ def _norm(text):
     return " ".join(text.casefold().split())
 
 
+def _reply_phrase(text):
+    """Exact bounded wake-free read-only phrase; no open vocabulary."""
+    if type(text) is not str or not text.isprintable():return None
+    n=_norm(text)
+    if n.endswith(("?",".","!")):n=n[:-1].strip()
+    return n if n in REPLY_PHRASES else None
+
+
+def _back_request(text):
+    """Addressed exact return objective only, not a generic history shortcut."""
+    n=_norm(_addressed_text(text)).strip(" .!")
+    n=re.sub(r"^(?:(?:please|kindly|ab|now|कृपया|अब)\b[ ,:]+)+","",n)
+    return bool(re.fullmatch(r"(?:go back|return to (?:the )?previous page|open (?:the )?previous page|"
+        r"previous page|back|wapas jao|waapas jao|pichhe jao|peeche jao|previous page kholo|"
+        r"वापस जाओ|पीछे जाओ|पिछला पेज खोलो)",n))
+
+
 def _addressed_text(text):
     """Remove only bounded direct address/politeness, never mutate provenance."""
     return re.sub(r"^\s*(?:(?:hey\s+)?(?:cloudy|skydive|sky dive|aero|bro)\b[ ,:]+)+", "",text,flags=re.I)
@@ -140,7 +183,7 @@ def _word(text, words):
 def selected_structural_kinds(command):
     """Explicit operation vocabulary; local broker chooses actual controls."""
     if (type(command) is not ControlCommand or command.read_only or command.ordinal_only or
-            command.reference_only or command.search_query is not None):
+            command.reference_only or command.back_only or command.follow_up or command.search_query is not None):
         return ()
     heard=_norm(command.transcript)
     words={"scroll":("scroll","स्क्रॉल"),"expand":("expand","विस्तार"),
@@ -446,13 +489,14 @@ class ControlSession:
                  approved_hosts=("www.google.com",), output_path=None,
                  allow_provider_frames=False, ttl_seconds=600, max_commands=8,
                  max_actions=24, selected_structural=False, allow_live_frames=False,
-                 hands_free_consent=False, clock=time.monotonic):
+                 hands_free_consent=False, allow_reply_slot=False, clock=time.monotonic):
         if (authorized is not True or type(allow_provider_frames) is not bool or
                 type(selected_structural) is not bool or
-                type(allow_live_frames) is not bool or type(hands_free_consent) is not bool or
+                type(allow_live_frames) is not bool or type(hands_free_consent) is not bool or type(allow_reply_slot) is not bool or
                 type(approved_apps) is not tuple or (not approved_apps and not selected_structural) or
                 (allow_live_frames and (not allow_provider_frames or not hands_free_consent or
                                         (not selected_structural and "chrome" not in approved_apps))) or
+                (allow_reply_slot and (not allow_provider_frames or not hands_free_consent or "chrome" not in approved_apps)) or
                 (selected_structural and (approved_apps or approved_hosts or output_path is not None or not allow_provider_frames)) or
                 any(type(x) is not str or x not in APPS for x in approved_apps) or len(set(approved_apps))!=len(approved_apps) or
                 type(approved_hosts) is not tuple or len(approved_hosts)>16 or
@@ -479,6 +523,7 @@ class ControlSession:
         self._allow_provider_frames=allow_provider_frames
         self._allow_live_frames=allow_live_frames
         self._hands_free_consent=hands_free_consent
+        self._allow_reply_slot=allow_reply_slot
         self._selected_structural=selected_structural
         self._max_actions=max_actions
         self._max_commands=max_commands
@@ -499,11 +544,14 @@ class ControlSession:
         self._observation_reserved=False
         self._identities={}
         self._browser_url=""
+        self._previous_browser_url=""
         self._last_search=False
         self._summary=None
         self._draft=None
         self._save_used=False
         self._receipts=[]
+        self._last_receipt_command=None
+        self._reply_offer=None
 
     @property
     def deadline(self): return self._expires
@@ -521,6 +569,8 @@ class ControlSession:
     def allow_live_frames(self): return self._allow_live_frames
     @property
     def hands_free_consent(self): return self._hands_free_consent
+    @property
+    def allow_reply_slot(self): return self._allow_reply_slot
     @property
     def selected_structural(self): return self._selected_structural
     @property
@@ -579,11 +629,13 @@ class ControlSession:
     def _revoke_locked(self):
         if self._command is not None:
             self._command.cancel.set()
-        if self._claimed and self._pending is not None and self._pending.kind in {"search","open_link","launch"}:
+        if self._claimed and self._pending is not None and self._pending.kind in {"search","open_link","back","launch"}:
             # State may have changed during an uncertain native dispatch. Do
             # not authorize new page-derived data from a stale prior summary.
             if self._pending.app=="chrome":
                 self._browser_url=""
+                self._previous_browser_url=""
+                self._last_search=False
                 self._summary=None
             if self._pending.app=="notepad":
                 self._draft=None
@@ -593,6 +645,8 @@ class ControlSession:
         self._pending=None
         self._claimed=False
         self._observation_reserved=False
+        self._last_receipt_command=None
+        self._reply_offer=None
 
     def revoke_command(self):
         """Local new speech/physical takeover/provider loss revokes pending work."""
@@ -607,6 +661,7 @@ class ControlSession:
             self._draft=None
             self._identities.clear()
             self._browser_url=""
+            self._previous_browser_url=""
 
     def _current_locked(self, command):
         if (not self._live() or self._command is not command or
@@ -624,6 +679,86 @@ class ControlSession:
             if self._command is command:
                 self._revoke_locked()
             return False
+
+    def end_addressed_turn(self, command, *, offer_reply=False):
+        """End exact command; optional one-use source from its verified receipt.
+
+        This does not start a microphone or grant execution. The local voice
+        gate must independently arm/consume its bounded addressed-reply slot.
+        A reply never chains another offer.
+        """
+        with self._lock:
+            if self._command is not command:
+                return None
+            receipt=self._receipts[-1] if self._receipts else None
+            eligible=(offer_reply is True and self.allow_reply_slot and self.hands_free_consent
+                      and self.allow_provider_frames and self._current_locked(command) and
+                      not command.follow_up and self._pending is None and
+                      self._last_receipt_command is command and receipt is not None and receipt.verified is True and
+                      self._commands<self.max_commands and self._actions<self.max_actions and
+                      receipt.app=="chrome" and receipt.kind in {"search","open_link","back","summarize"} and
+                      bool(self._identities.get("chrome")) and self._browser_url not in ("","about:blank"))
+            source=self._browser_url;identity=self._identities.get("chrome","")
+            self._revoke_locked()
+            if not eligible:return None
+            now=self._clock()
+            offer=ContinuationOffer(self._epoch,receipt.sequence,identity,source,now,
+                                    min(now+REPLY_SECONDS,self.deadline),secrets.token_hex(24))
+            self._reply_offer=offer
+            return offer
+
+    def _reply_current_locked(self,offer):
+        now=self._clock()
+        return (type(offer) is ContinuationOffer and self._reply_offer is offer and self._live() and
+                self.allow_reply_slot and self.allow_provider_frames and self.hands_free_consent and
+                self._commands<self.max_commands and self._actions<self.max_actions and
+                self._command is None and self._pending is None and offer.epoch==self._epoch and
+                offer.issued_at<=now<=offer.expires and offer.source_url==self._browser_url and
+                offer.identity_key==self._identities.get("chrome"))
+
+    def reply_offer_current(self,offer):
+        with self._lock:
+            return self._reply_current_locked(offer)
+
+    def cancel_reply_offer(self,offer=None):
+        """Cancel only an unused reply offer; stale callbacks cannot cancel a newer one."""
+        with self._lock:
+            if offer is None or self._reply_offer is offer:
+                self._reply_offer=None
+
+    def begin_followup(self, offer, transcript, voice_revision, command_revision, *, voice_current, local_intent):
+        """Consume a current one-use slot and admit only exact read-only intent."""
+        with self._lock:
+            valid_offer=self._reply_current_locked(offer)
+            if self._reply_offer is offer:self._reply_offer=None
+            if not valid_offer:
+                raise Rejected("No current one-use read-only reply offer.")
+            # Never replay after a rejected local/provider agreement or stale
+            # sealed capture; both independent sources must match entire text.
+            phrase=_reply_phrase(transcript)
+            if (phrase is None or phrase!=_reply_phrase(local_intent) or not callable(voice_current) or
+                    self._commands>=self.max_commands or self._actions>=self.max_actions or
+                    type(voice_revision) is not int or voice_revision<=self._last_voice or
+                    type(command_revision) is not int or command_revision<=self._last_turn):
+                raise Rejected("Reply is not a current exact read-only phrase.")
+            self._last_voice=voice_revision;self._last_turn=command_revision;self._commands+=1
+            try:valid=voice_current() is True
+            except Exception:valid=False
+            if not valid:raise Rejected("Sealed local read-only reply is stale.")
+            self._revoke_locked()
+            command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,self._clock(),
+                                   secrets.token_hex(24),threading.Event(),read_only=True,follow_up=True)
+            self._command=command;self._voice_current=voice_current
+            return command
+
+    def back_destination(self,command):
+        """Trusted local destination from previous distinct verified URL only."""
+        with self._lock:
+            if (not self._current_locked(command) or not command.back_only or command.follow_up or
+                    not self._identities.get("chrome") or self._browser_url in ("","about:blank") or
+                    self._previous_browser_url in ("","about:blank",self._browser_url)):
+                return None
+            return self._previous_browser_url
 
     def reserve_structural(self, command, steps=1, *, kind:str, role:str, label:str=""):
         """Trusted selected-target broker reserves independently bounded steps."""
@@ -666,13 +801,19 @@ class ControlSession:
             self._observation_reserved=True
             return command.cancel
 
-    def begin_command(self, transcript, voice_revision, command_revision, *, voice_current):
+    def begin_command(self, transcript, voice_revision, command_revision, *, voice_current,
+                      follow_up=False, followup_offer=None, local_intent=None):
         """Admit a one-shot deliberate final local user turn, never model text.
 
         voice_current binds the exact trusted local capture revision AND text;
         it is checked on admission, each proposal, claim and completion. A new
         deliberate command immediately invalidates old work before checking it.
         """
+        if follow_up is True:
+            return self.begin_followup(followup_offer,transcript,voice_revision,command_revision,
+                                       voice_current=voice_current,local_intent=local_intent)
+        if follow_up is not False or followup_offer is not None or local_intent is not None:
+            raise Rejected("Malformed read-only follow-up provenance.")
         with self._lock:
             self._revoke_locked()
             if (not self._live() or self._commands>=self.max_commands or self._actions>=self.max_actions or
@@ -692,6 +833,7 @@ class ControlSession:
             interpreted=_addressed_text(transcript)
             teaching_only=_teaching_request(interpreted)
             read_only=teaching_only or _read_only_request(interpreted)
+            back_only=_back_request(interpreted)
             direct_query=_direct_search_query(interpreted)
             correction_query=_correction_query(interpreted)
             verified_correction=(correction_query is not None and self._last_search and bool(self._browser_url))
@@ -702,16 +844,19 @@ class ControlSession:
                           _word(_norm(transcript),("first","second","third","fourth","fifth","1st","2nd","3rd","4th","5th","1","2","3","4","5","pehla","pehli","dusra","doosra","teesra","पहला","पहली","दूसरा","दूसरी","तीसरा","चौथा","पाँचवाँ")))
             reference_only=(not read_only and direct_query is None and not ordinal_only and _reference_request(interpreted))
             candidate=_search_candidate(interpreted)
-            if (not valid or _private_text(transcript) or _mixed_read_only(interpreted) or _mixed_reference(interpreted) or (read_only and not self.allow_provider_frames) or
-                    (not read_only and not reference_only and not verified_correction and not _imperative(interpreted)) or
+            mixed_back=any(interpreted[m.end():].strip() and _back_request(interpreted[:m.start()]) for m in
+                           re.finditer(r"\s+(?:and(?:\s+then)?|then|aur|और|phir|फिर)\s+|[;,.!?]",interpreted,re.I))
+            if (not valid or _private_text(transcript) or _mixed_read_only(interpreted) or _mixed_reference(interpreted) or mixed_back or (read_only and not self.allow_provider_frames) or
+                    (back_only and ("chrome" not in self.approved_apps or self._previous_browser_url in ("","about:blank",self._browser_url))) or
+                    (not read_only and not back_only and not reference_only and not verified_correction and not _imperative(interpreted)) or
                     (not read_only and _indirect(interpreted)) or
                     (not read_only and "?" in transcript) or
                     (correction_query is not None and direct_query!=correction_query) or
                     (candidate is not None and not _public_query(candidate[0])) or
-                    (not read_only and not reference_only and direct_query is None and not _positive(interpreted))):
+                    (not read_only and not back_only and not reference_only and direct_query is None and not _positive(interpreted))):
                 raise Rejected("Command is not an exact deliberate authorized ordinary task.")
             command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,
-                self._clock(),secrets.token_hex(24),threading.Event(),direct_query,read_only,ordinal_only,reference_only,teaching_only)
+                self._clock(),secrets.token_hex(24),threading.Event(),direct_query,read_only,ordinal_only,reference_only,teaching_only,back_only)
             self._command=command
             self._voice_current=voice_current
             return command
@@ -747,6 +892,8 @@ class ControlSession:
                     not _plain(title,500,empty=True) or type(ordinal) is not int or not 0<=ordinal<=20):
                 raise Rejected("Invalid or exhausted scoped operation.")
             heard=_norm(command.transcript)
+            if command.back_only and (command.follow_up or app!="chrome" or kind!="back"):
+                raise Rejected("Addressed return only grants the exact previous public page operation.")
             if command.ordinal_only or command.reference_only:
                 raise Rejected("Ambiguous visible result request needs local title clarification; exact target is not verified.")
             if command.read_only and (app!="chrome" or kind!="summarize"):
@@ -783,6 +930,15 @@ class ControlSession:
                     _public_url(url,self.approved_hosts,result=True) and url!=expected_source and
                     _word(heard,("open","kholo","khol","खोलो","खोल","click")) and
                     ((evidence.result_rank_verified and self._ordinal_matches(heard,ordinal)) or _contains_literal(heard,title)))
+                if ok:observed_revision=evidence.revision
+            elif kind=="back":
+                expected_source=self._browser_url
+                destination=self.back_destination(command)
+                ok=(command.back_only and not command.follow_up and app=="chrome" and bool(destination) and url==destination and
+                    not value and not title and ordinal==0 and type(evidence) is BackEvidence and
+                    evidence.identity_key==current and evidence.source_url==expected_source and
+                    _plain(evidence.revision,128) and type(evidence.captured_at) in (int,float) and
+                    math.isfinite(evidence.captured_at) and 0<=self._clock()-evidence.captured_at<=MAX_OBSERVATION_AGE)
                 if ok:observed_revision=evidence.revision
             elif kind=="summarize":
                 expected_source=self._browser_url
@@ -872,6 +1028,7 @@ class ControlSession:
                 elif kind=="search":
                     valid=evidence.query==permit.value and _search_url(evidence.url,permit.value,self.approved_hosts)
                     if valid:
+                        if self._browser_url not in ("","about:blank",evidence.url):self._previous_browser_url=self._browser_url
                         self._browser_url=evidence.url
                         self._last_search=True
                         self._summary=None
@@ -879,7 +1036,17 @@ class ControlSession:
                     valid=(evidence.source_url==permit.expected_source and evidence.url==permit.url and
                            _public_url(evidence.url,self.approved_hosts,result=True))
                     if valid:
+                        if self._browser_url not in ("","about:blank",evidence.url):self._previous_browser_url=self._browser_url
                         self._browser_url=evidence.url
+                        self._summary=None
+                elif kind=="back":
+                    valid=(self._command.back_only and not self._command.follow_up and
+                           evidence.source_url==permit.expected_source==self._browser_url and
+                           evidence.url==permit.url==self._previous_browser_url and
+                           evidence.url not in ("","about:blank",evidence.source_url) and
+                           not any((evidence.query,evidence.text,evidence.sha256,evidence.path)))
+                    if valid:
+                        self._previous_browser_url,self._browser_url=self._browser_url,evidence.url
                         self._summary=None
                 elif kind=="summarize":
                     digest=_text_digest(evidence.text)
@@ -906,6 +1073,7 @@ class ControlSession:
                 raise Rejected("Native effect not independently verified. Stop; no automatic repeat.")
             receipt=ControlReceipt(permit.kind,permit.app,permit.sequence,True)
             self._receipts.append(receipt)
+            self._last_receipt_command=self._command
             self._pending=None
             self._claimed=False
             return receipt

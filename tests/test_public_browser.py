@@ -170,6 +170,37 @@ class PublicBrowserTests(unittest.TestCase):
                                         browser.native._search_url("Java tutorials")])
         self.assertEqual(h.target._actions, 3)
 
+    def test_return_to_previous_exact_verified_public_page_and_swap(self):
+        h=PublicBrowserHarness()
+        with h.patch_native():
+            initial=h.observation()
+            first=h.target.search("Python tutorial",initial,h.cancel,guard_ok=lambda:True)
+            for destination in ("about:blank",first.url,"https://docs.python.org/3/tutorial/index.html"):
+                with self.assertRaises(Rejected):h.target.return_to_previous(destination,first,h.cancel,guard_ok=lambda:True)
+            second=h.target.open_link(first.links[0].id,first,h.cancel,guard_ok=lambda:True)
+            with self.assertRaises(Rejected):h.target.return_to_previous(first.url,replace(second),h.cancel,guard_ok=lambda:True)
+            with self.assertRaises(Rejected):h.target.return_to_previous(first.url,second,h.cancel,guard_ok=lambda:False)
+            with self.assertRaises(Rejected):h.target.return_to_previous("https://evil.net/",second,h.cancel,guard_ok=lambda:True)
+            back=h.target.return_to_previous(first.url,second,h.cancel,guard_ok=lambda:True)
+            self.assertEqual(back.url,first.url)
+            again=h.target.return_to_previous(second.url,back,h.cancel,guard_ok=lambda:True)
+            self.assertEqual(again.url,second.url)
+        self.assertEqual(h.insertions,[first.url,second.url,first.url,second.url])
+        self.assertEqual(h.target._previous_page,(first.url,"Python tutorial"))
+
+    def test_return_rejects_same_search_with_different_committed_url(self):
+        h=PublicBrowserHarness()
+        with h.patch_native():
+            first=h.target.search("Python tutorial",h.observation(),h.cancel,guard_ok=lambda:True)
+            second=h.target.open_link(first.links[0].id,first,h.cancel,guard_ok=lambda:True)
+            def different_destination(events,cancelled,guard):
+                guard();h.insertions.append(h.value);h.value+="&source=changed";h.committed=h.value
+            with patch.object(h.target,"_send",side_effect=different_destination),patch.object(h.target,"release_inputs"):
+                with self.assertRaises(Rejected):h.target.return_to_previous(first.url,second,h.cancel,guard_ok=lambda:True)
+            self.assertTrue(h.target._closed)
+            self.assertIsNone(h.target._previous_page)
+            self.assertIsNone(h.target._pending)
+
     def test_stale_guard_unknown_host_no_input_or_query_payload(self):
         h = PublicBrowserHarness()
         observed = h.observation()
@@ -236,6 +267,7 @@ class PublicBrowserHarness:
         self.target._browser_lane = threading.Lock()
         self.target._current_url = "about:blank"
         self.target._current_query = None
+        self.target._previous_page = None
         self.geometry = (0, 0, 800, 600)
         self.root = SimpleNamespace()
         self.editor = SimpleNamespace(CurrentName="Address and search bar")
