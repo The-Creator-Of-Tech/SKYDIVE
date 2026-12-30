@@ -31,10 +31,10 @@ def _test_directory(value):
     _selected_path(path/"verified.txt")
     return path
 
-def own_bar_png(controller):
+def own_window_png(widget):
     """Capture only this process's visible Tk client; never desktop pixels."""
     from . import win32 as native
-    hwnd=native.GetAncestor(controller.bar.window.winfo_id(),2)
+    hwnd=native.GetAncestor(widget.winfo_id(),2)
     rect=W.RECT()
     if (not hwnd or native.owner(hwnd)!=os.getpid() or not native.IsWindowVisible(hwnd)
             or not native.GetClientRect(hwnd,C.byref(rect))):
@@ -75,6 +75,9 @@ def own_bar_png(controller):
             native.DeleteDC(mem)
         if hdc:
             native.ReleaseDC(hwnd,hdc)
+
+def own_bar_png(controller):
+    return own_window_png(controller.bar.window)
 
 def run_selftest(directory_value):
     try:
@@ -133,14 +136,34 @@ def run_selftest(directory_value):
                 or agent.review_unknown.get() or agent.review_effects.get() or agent.draft_mode.get()
                 or not agent.draft_button.instate(["disabled"])):
             raise Rejected("Actual agent UI did not open in no-target/no-dispatch state.")
-        if not agent.workspace_button.winfo_viewable():
+        def agent_visible(widget):
+            canvas=agent.content_canvas
+            return (widget.winfo_viewable() and canvas.winfo_viewable()
+                    and widget.winfo_rooty()>=canvas.winfo_rooty()
+                    and widget.winfo_rooty()+widget.winfo_height()<=canvas.winfo_rooty()+canvas.winfo_height())
+        agent.content_canvas.yview_moveto(0.0)
+        root.update()
+        if not agent_visible(agent.workspace_button):
             raise Rejected("Actual reviewed local workspace output entry is not visible.")
+        agent.content_canvas.yview_moveto(1.0)
+        root.update()
+        if not agent_visible(agent.draft_button):
+            raise Rejected("Actual lower scoped task controls are not reachable by scrolling.")
+        agent.content_canvas.yview_moveto(0.0)
+        root.update()
         agent.workspace_button.invoke()
         root.update()
         output=agent.workspace_panel
         if (not output or not output.window.winfo_viewable() or output.root_path is not None
                 or not output.create_button.instate(["disabled"]) or controller._busy()):
             raise Rejected("Local workspace output opened with unexpected authority.")
+        try:
+            data=own_window_png(output.window)
+            with (directory/"workspace-output-evidence.png").open("xb") as stream:
+                stream.write(data)
+            report["workspace_output_image_sha256"]=hashlib.sha256(data).hexdigest()
+        except Rejected:
+            report["workspace_output_image_available"]=False
         output.close()
         report["checks"].append("actual reviewed local new-item panel visible; no root, no create authority, no upload")
         agent.close()

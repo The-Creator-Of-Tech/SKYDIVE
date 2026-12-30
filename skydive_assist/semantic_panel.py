@@ -31,7 +31,23 @@ class SemanticPanel:
         self.window.minsize(650,540)
         self.window.protocol("WM_DELETE_WINDOW",self.close)
         self.status=tk.StringVar(master=self.window,value="Select one ordinary non-sensitive application. No input or upload.")
-        shell=ttk.Frame(self.window,padding=12)
+        if getattr(self,"agent_mode",False):
+            # The scoped agent grows beyond a single monitor's height. One
+            # scrolling content surface ensures its local controls remain
+            # reachable instead of clipping late packed rows on Windows.
+            host=ttk.Frame(self.window); host.pack(fill="both",expand=True)
+            self.content_canvas=tk.Canvas(host,borderwidth=0,highlightthickness=0)
+            yscroll=ttk.Scrollbar(host,orient="vertical",command=self.content_canvas.yview)
+            self.content_canvas.configure(yscrollcommand=yscroll.set)
+            yscroll.pack(side="right",fill="y")
+            self.content_canvas.pack(side="left",fill="both",expand=True)
+            self.content=ttk.Frame(self.content_canvas)
+            canvas_window=self.content_canvas.create_window((0,0),window=self.content,anchor="nw")
+            self.content.bind("<Configure>",lambda _event:self.content_canvas.configure(scrollregion=self.content_canvas.bbox("all")))
+            self.content_canvas.bind("<Configure>",lambda event:self.content_canvas.itemconfigure(canvas_window,width=event.width))
+        else:
+            self.content=self.window
+        shell=ttk.Frame(self.content,padding=12)
         shell.pack(fill="both",expand=True)
         ttk.Label(shell,text="Scoped dynamic semantic agent" if getattr(self,"agent_mode",False) else "Explore an ordinary app",font=("Segoe UI",16,"bold")).pack(anchor="w")
         ttk.Label(shell,text=("Explicit locally reviewed ordinary app windows; one verified foreground app at a time. " if getattr(self,"agent_mode",False) else "Read-only selected foreground window. No model mouse/keyboard actions. ")

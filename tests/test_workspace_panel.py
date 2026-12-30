@@ -95,3 +95,36 @@ class WorkspacePanelTests(unittest.TestCase):
             self.assertFalse(p.create())
             p.review_exact.assert_not_called()
             p.controller._start.assert_not_called()
+
+
+@unittest.skipUnless(__import__('sys').platform == 'win32', 'Actual Windows Tk layout test')
+class ActualTkWorkspaceLayout(unittest.TestCase):
+    def test_output_and_lower_controls_reachable_in_short_window(self):
+        import tkinter as tk
+        from unittest.mock import patch
+        from skydive_assist.agent_panel import AgentPanel
+        root=tk.Tk(); self.addCleanup(root.destroy)
+        root.withdraw()
+        c=Mock(); c.root=root; c._busy.return_value=False
+        c.generation=1; c.cancel=threading.Event(); c.kind=None
+        # Actual widgets and geometry, no external app enumeration/input.
+        with patch.object(AgentPanel,'refresh',return_value=None):
+            agent=AgentPanel(c)
+        agent.window.geometry('780x700'); root.update()
+        self.addCleanup(lambda:agent.close(parent_closing=True))
+        def inside(widget):
+            viewport=agent.content_canvas
+            return (widget.winfo_viewable() and viewport.winfo_viewable()
+                    and widget.winfo_rooty() >= viewport.winfo_rooty()
+                    and widget.winfo_rooty()+widget.winfo_height() <= viewport.winfo_rooty()+viewport.winfo_height())
+        agent.content_canvas.yview_moveto(0); root.update()
+        self.assertTrue(inside(agent.workspace_button))
+        agent.content_canvas.yview_moveto(1); root.update()
+        self.assertTrue(inside(agent.draft_button))
+        agent.content_canvas.yview_moveto(0); root.update()
+        agent.workspace_button.invoke(); root.update()
+        output=agent.workspace_panel
+        self.assertTrue(output.window.winfo_viewable())
+        self.assertIsNone(output.root_path)
+        self.assertTrue(output.create_button.instate(['disabled']))
+        output.close()
