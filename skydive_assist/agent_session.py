@@ -3,8 +3,10 @@
 The user/controller creates an immutable session after exact selected-app
 scope review. A planner proposes one semantic action; this broker owns fresh
 observations, local policy, dispatch, Stop, and actual postcondition checks.
-No arbitrary pointer, input text, shell, file, network, or unknown button
-invocation is provided by this navigation lane.
+Finite budgets and explicit target/action grants are enforced locally.
+Effectful semantic state changes need a separate exact local review, with
+new evidence after approval. No arbitrary pointer, input text, shell, file,
+network, or unknown button invocation is authorized by this lane.
 """
 from dataclasses import dataclass
 from io import BytesIO
@@ -20,17 +22,28 @@ from PIL import Image
 from .semantic_window import SemanticWindow
 from .session import Rejected
 
-MAX_ACTIONS = 8
+DEFAULT_ACTIONS = 8
+DEFAULT_TTL = 120
+MAX_ACTIONS = 64
 MAX_AGE = 10.0
-MAX_TTL = 120
+# Only a human local approval may use this longer review interval. The
+# dispatch snapshot always retains the normal short native action age.
+MAX_APPROVAL_AGE = 45.0
+MAX_TTL = 1800
 MAX_CONTROLS = 96
-MAX_OBSERVATIONS = 32
-OPS = frozenset({"scroll", "expand", "collapse", "select", "edit"})
+MAX_OBSERVATIONS = 6 * MAX_ACTIONS + 8
+OPS = frozenset({"scroll", "expand", "collapse", "select", "edit", "focus", "toggle", "move", "wait", "click"})
 EMPTY_HASH = sha256(b"").hexdigest()
-EXPECTED = {"scroll": "scroll_changed", "expand": "expanded", "collapse": "collapsed", "select": "selected", "edit": "literal_verified"}
+EXPECTED = {"scroll": "scroll_changed", "expand": "expanded", "collapse": "collapsed", "select": "selected", "edit": "literal_verified", "focus": "focused", "toggle": "toggled", "move": "pointer_here", "wait": "state_changed", "click": "clicked_verified"}
 SCROLL_ROLES = frozenset({"pane", "document", "list", "tree", "group", "table", "scrollbar"})
 EXPAND_ROLES = frozenset({"tree-item", "group"})
-SELECT_ROLES = frozenset({"tab-item"})
+SELECT_ROLES = frozenset({"tab-item", "list-item", "radio-button"})
+FOCUS_ROLES = frozenset({"pane", "document", "list", "tree", "group", "table",
+                         "scrollbar", "tree-item", "tab-item", "tab", "editor",
+                         "button", "checkbox", "combobox", "radio-button",
+                         "list-item", "slider", "spinner", "text"})
+TOGGLE_ROLES = frozenset({"checkbox"})
+CLICK_ROLES = frozenset({"checkbox", "list-item", "radio-button"})
 ROLES = SCROLL_ROLES | EXPAND_ROLES | SELECT_ROLES | frozenset({
     "button", "checkbox", "combobox", "editor", "hyperlink", "menu-item",
     "radio-button", "slider", "spinner", "tab", "list-item", "text"})
@@ -49,6 +62,9 @@ class AgentControl:
     scroll_horizontal: float | None = None
     text_length: int | None = None
     text_sha256: str | None = None
+    focused: bool | None = None
+    toggled: bool | None = None
+    pointer_here: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -77,12 +93,18 @@ class AgentSession:
     objective: str
     epoch: int
     authorized_at: float
-    ttl_seconds: int = MAX_TTL
-    max_actions: int = MAX_ACTIONS
+    ttl_seconds: int = DEFAULT_TTL
+    max_actions: int = DEFAULT_ACTIONS
     allowed_ops: tuple[str, ...] = ("scroll", "expand", "collapse", "select")
     goal: GoalCheck | None = None
     literal_text: str | None = None
     literal_control_id: str | None = None
+    # None permits currently observed eligible controls in the exact app; a
+    # tuple further restricts the session to controller-reviewed control IDs.
+    allowed_control_ids: tuple[str,...] | None = None
+    # Unknown ordinary app mutation is possible only in an explicitly local
+    # review-every-action scope. This flag is never a planner field.
+    review_all_actions: bool = False
 
 
 @dataclass(frozen=True)
@@ -96,6 +118,24 @@ class NextAction:
 
 
 @dataclass(frozen=True)
+class ActionReview:
+    """Local UI consent input, not a planner-generated authorization token.
+
+    One approval is consumed in the broker call that requested it. The
+    revision/action/control are immutable and are checked against new local
+    evidence before any consequential native dispatch.
+    """
+    identity: SemanticWindow
+    epoch: int
+    action: NextAction
+    control: AgentControl
+    observation_revision: str
+    # Exact reviewed local snapshot for the human; never serialized to the
+    # planner as an approval.
+    observation: Observation
+
+
+@dataclass(frozen=True)
 class AgentReceipt:
     observation: Observation
     action: NextAction
@@ -104,6 +144,7 @@ class AgentReceipt:
     needs_review: bool
     action_count: int
     elapsed: float
+    native_dispatched: bool = True
 
 
 class NavigationTarget(Protocol):
@@ -157,7 +198,7 @@ def _literal_identity(identity):
 def _validate_goal(goal):
     if type(goal) is not GoalCheck or not _cid(goal.control_id) or type(goal.field) is not str:
         raise Rejected("Invalid explicit navigation goal.")
-    if goal.field in {"expanded", "selected"}:
+    if goal.field in {"expanded", "selected", "focused", "toggled", "pointer_here"}:
         if type(goal.value) is not bool:
             raise Rejected("Invalid explicit navigation goal.")
     elif goal.field in {"scroll_vertical", "scroll_horizontal"}:
@@ -176,12 +217,20 @@ def validate_scope(scope, now=None):
             or not 0 <= now - scope.authorized_at <= scope.ttl_seconds
             or type(scope.max_actions) is not int or not 1 <= scope.max_actions <= MAX_ACTIONS
             or type(scope.allowed_ops) is not tuple or any(type(v) is not str or v not in OPS for v in scope.allowed_ops)
-            or len(set(scope.allowed_ops)) != len(scope.allowed_ops) or not scope.allowed_ops):
+            or type(scope.review_all_actions) is not bool
+            or len(set(scope.allowed_ops)) != len(scope.allowed_ops) or not scope.allowed_ops
+            or (scope.allowed_control_ids is not None and
+                (type(scope.allowed_control_ids) is not tuple or not scope.allowed_control_ids
+                 or len(scope.allowed_control_ids) > MAX_CONTROLS
+                 or any(not _cid(v) for v in scope.allowed_control_ids)
+                 or len(set(scope.allowed_control_ids)) != len(scope.allowed_control_ids)))):
         raise Rejected("A valid current explicit selected-app navigation session is required.")
     if "edit" in scope.allowed_ops:
         if (scope.allowed_ops != ("edit",) or scope.goal is not None
                 or not _literal_identity(scope.identity) or not _literal_valid(scope.literal_text)
-                or not _cid(scope.literal_control_id)):
+                or not _cid(scope.literal_control_id)
+                or (scope.allowed_control_ids is not None and
+                    scope.literal_control_id not in scope.allowed_control_ids)):
             raise Rejected("Literal edit needs separate exact fresh Notepad and text review.")
     elif scope.literal_text is not None or scope.literal_control_id is not None:
         raise Rejected("Navigation scope cannot authorize a literal edit.")
@@ -189,14 +238,15 @@ def validate_scope(scope, now=None):
         _validate_goal(scope.goal)
 
 
-def validate_observation(obs, scope_or_identity, now=None):
+def validate_observation(obs, scope_or_identity, now=None, *, max_age=MAX_AGE):
     """Strict local validation of immutable, bounded, fresh native evidence."""
     identity = scope_or_identity.identity if type(scope_or_identity) is AgentSession else scope_or_identity
     now = time.monotonic() if now is None else now
-    if (type(obs) is not Observation or not _identity(identity) or obs.identity != identity
+    if (max_age not in (MAX_AGE,MAX_APPROVAL_AGE) or
+            type(obs) is not Observation or not _identity(identity) or obs.identity != identity
             or type(obs.revision) is not str or re.fullmatch(r"[0-9a-f]{32}", obs.revision) is None
             or type(obs.state_digest) is not str or re.fullmatch(r"[0-9a-f]{64}", obs.state_digest) is None
-            or not _number(obs.captured_at) or not 0 <= now-obs.captured_at <= MAX_AGE
+            or not _number(obs.captured_at) or not 0 <= now-obs.captured_at <= max_age
             or type(obs.width) is not int or type(obs.height) is not int
             or not 1 <= obs.width <= 3840 or not 1 <= obs.height <= 2160 or obs.width*obs.height > 8_400_000
             or type(obs.png) is not bytes or not 1 <= len(obs.png) <= 4_000_000
@@ -220,6 +270,15 @@ def validate_observation(obs, scope_or_identity, now=None):
                 or len(set(c.capabilities)) != len(c.capabilities)
                 or (c.expanded is not None and type(c.expanded) is not bool)
                 or (c.selected is not None and type(c.selected) is not bool)
+                or (c.focused is not None and type(c.focused) is not bool)
+                or (c.toggled is not None and (type(c.toggled) is not bool or c.role not in TOGGLE_ROLES))
+                or (c.pointer_here is not None and type(c.pointer_here) is not bool)
+                or ("move" in c.capabilities and c.pointer_here is None)
+                or ("click" in c.capabilities and (c.role not in CLICK_ROLES or c.pointer_here is None
+                    or (c.role == "checkbox" and type(c.toggled) is not bool)
+                    or (c.role != "checkbox" and type(c.selected) is not bool)))
+                or ("focus" in c.capabilities and (c.role not in FOCUS_ROLES or c.focused is None))
+                or ("toggle" in c.capabilities and (c.role not in TOGGLE_ROLES or c.toggled is None))
                 or not _percent(c.scroll_vertical) or not _percent(c.scroll_horizontal)
                 or ((c.text_length is None) != (c.text_sha256 is None))
                 or (c.text_length is not None and
@@ -247,6 +306,13 @@ def same_observation(a, b):
 same_observation_state = same_observation
 
 
+_WAIT_FIELDS = ("expanded", "selected", "toggled", "scroll_vertical", "scroll_horizontal")
+
+
+def _waitable(control):
+    return any(getattr(control,field) is not None for field in _WAIT_FIELDS)
+
+
 def permitted_actions(scope, observation):
     """Local conservative roles and trusted discovered pattern/state intersection."""
     if type(scope) is not AgentSession or type(observation) is not Observation or observation.identity != scope.identity:
@@ -254,6 +320,8 @@ def permitted_actions(scope, observation):
     allowed = set(scope.allowed_ops)
     out = {}
     for c in observation.controls:
+        if scope.allowed_control_ids is not None and c.id not in scope.allowed_control_ids:
+            continue
         ops = []
         caps = set(c.capabilities) & allowed
         if "scroll" in caps and c.role in SCROLL_ROLES and (c.scroll_vertical is not None or c.scroll_horizontal is not None):
@@ -264,6 +332,19 @@ def permitted_actions(scope, observation):
             ops.append("collapse")
         if "select" in caps and c.role in SELECT_ROLES and c.selected is False:
             ops.append("select")
+        if "focus" in caps and c.role in FOCUS_ROLES and c.focused is False:
+            ops.append("focus")
+        if "toggle" in caps and c.role in TOGGLE_ROLES and type(c.toggled) is bool:
+            ops.append("toggle")
+        if "move" in caps and c.pointer_here is False:
+            ops.append("move")
+        if ("click" in caps and c.role in CLICK_ROLES and type(c.pointer_here) is bool
+                and (type(c.toggled) is bool if c.role == "checkbox" else c.selected is False)):
+            ops.append("click")
+        if "wait" in allowed and _waitable(c):
+            # Wait is a broker-local observation, not a native mutation
+            # capability. The model cannot invent a delay or execute code.
+            ops.append("wait")
         if ("edit" in caps and scope.allowed_ops == ("edit",)
                 and c.id == scope.literal_control_id and c.role == "editor"
                 and _literal_identity(scope.identity) and _literal_valid(scope.literal_text)
@@ -305,6 +386,20 @@ def validate_action(action, scope, observation):
         raise Rejected("Only scrolling accepts a direction.")
 
 
+def needs_action_review(action, observation, scope=None):
+    """Classify effects locally; model cannot select its own risk level.
+
+    Checkbox and non-tab selection can alter app/document state; pointer
+    movement can trigger hover actions. A generic UIA pattern or hit target
+    alone cannot establish harmless effects.
+    """
+    c = _control(observation, action.control_id)
+    return ((type(scope) is AgentSession and scope.review_all_actions is True
+             and action.kind in OPS and action.kind != "wait") or
+            action.kind in {"toggle", "move", "click"} or
+            (action.kind == "select" and (c is None or c.role != "tab-item")))
+
+
 def goal_satisfied(scope, observation):
     goal = scope.goal
     if goal is None:
@@ -313,7 +408,7 @@ def goal_satisfied(scope, observation):
     if c is None:
         return False
     actual = getattr(c,goal.field,None)
-    if goal.field in {"expanded","selected"}:
+    if goal.field in {"expanded","selected","focused","toggled","pointer_here"}:
         return type(actual) is bool and actual is goal.value
     return actual is not None and abs(actual-goal.value) <= .01
 
@@ -337,6 +432,29 @@ def verify_transition(action, before, after, scope=None):
         return old.expanded is True and new.expanded is False
     if action.kind == "select":
         return old.selected is False and new.selected is True
+    if action.kind == "focus":
+        return old.focused is False and new.focused is True
+    if action.kind == "toggle":
+        return type(old.toggled) is bool and type(new.toggled) is bool and new.toggled is not old.toggled
+    if action.kind == "move":
+        return old.pointer_here is False and new.pointer_here is True
+    if action.kind == "click":
+        # Only physical left-click on an explicitly reviewed stateful control
+        # can be verified. Raw button invokes and arbitrary click targets are
+        # intentionally not accepted. Pointer motion/readback alone does not
+        # prove the intended click effect.
+        if old.role == "checkbox":
+            return type(old.toggled) is bool and type(new.toggled) is bool and new.toggled is not old.toggled
+        if old.role in {"list-item", "radio-button"}:
+            return old.selected is False and new.selected is True
+        return False
+    if action.kind == "wait":
+        # Wait reports an actual trusted control-state change, not a model
+        # completion declaration or a screenshot/name-only change. Neither
+        # cursor movement nor focused-state changes count as app transitions.
+        return any((a := getattr(old,field)) is not None and
+                   (b := getattr(new,field)) is not None and a != b
+                   for field in _WAIT_FIELDS)
     if action.kind == "scroll":
         field = "scroll_vertical" if action.direction in {"up","down"} else "scroll_horizontal"
         a,b = getattr(old,field),getattr(new,field)
@@ -347,11 +465,21 @@ def verify_transition(action, before, after, scope=None):
 
 class PolicyBroker:
     """One scoped native lane, no queued calls, independent Stop and verification."""
-    def __init__(self, scope, target, *, guard_ok, clock=time.monotonic, cancel=None):
+    def __init__(self, scope, target, *, guard_ok, clock=time.monotonic, cancel=None, approval=None):
         validate_scope(scope, clock())
         if target.identity != scope.identity or not callable(guard_ok):
             raise Rejected("Exact selected target and independent activity guard required.")
         self.scope, self.target, self.guard_ok, self.clock = scope,target,guard_ok,clock
+        # Trusted local native target marks unknown installed-app mutation. A
+        # mere model assertion or UI label cannot downgrade this requirement.
+        review_required=getattr(target,"requires_action_review",False)
+        if type(review_required) is not bool or (review_required and scope.review_all_actions is not True):
+            raise Rejected("Selected app needs explicit local review of every native action.")
+        self._review_required=review_required
+        if approval is not None and not callable(approval):
+            raise Rejected("Action review must be a local approval callback.")
+        self._approval = approval
+        self._observation_budget = min(MAX_OBSERVATIONS, 6 * scope.max_actions + 8)
         if cancel is not None and not isinstance(cancel,threading.Event):
             raise Rejected("Navigation cancellation token is invalid.")
         self._cancel=cancel if cancel is not None else threading.Event()
@@ -398,7 +526,11 @@ class PolicyBroker:
             raise Rejected("Navigation stopped. No further action authorized.")
         try:
             validate_scope(self.scope,self.clock())
-            if self.target.identity != self.scope.identity or self.guard_ok() is not True:
+            review_required=getattr(self.target,"requires_action_review",False)
+            if (self.target.identity != self.scope.identity or type(review_required) is not bool
+                    or review_required is not self._review_required
+                    or (review_required and self.scope.review_all_actions is not True)
+                    or self.guard_ok() is not True):
                 raise Rejected("Navigation scope or activity guard changed.")
         except Rejected:
             self.stop()
@@ -409,7 +541,7 @@ class PolicyBroker:
 
     def _capture(self):
         self._check()
-        if len(self._seen) >= MAX_OBSERVATIONS:
+        if len(self._seen) >= self._observation_budget:
             self.stop()
             raise Rejected("Navigation observation limit reached.")
         try:
@@ -462,10 +594,53 @@ class PolicyBroker:
                 self._completed=done
                 # Closing after a final/guide review avoids fresh authority.
                 self._finish()
-                return AgentReceipt(fresh,action,done,done,not done,self._actions,self.clock()-self.scope.authorized_at)
+                return AgentReceipt(fresh,action,done,done,not done,self._actions,self.clock()-self.scope.authorized_at,False)
             if self._actions >= self.scope.max_actions:
                 raise Rejected("Navigation action limit reached.")
+            if needs_action_review(action, fresh, self.scope):
+                # Revalidate after the local human review; even a confirmed
+                # action may NOT be redirected to another control/state. A
+                # modal that loses foreground or trips manual takeover safely
+                # invalidates this scope. No approval callback means no input.
+                if self._approval is None:
+                    raise Rejected("This operation requires a fresh local action review. No input sent.")
+                review = ActionReview(self.scope.identity, self.scope.epoch, action,
+                                      _control(fresh,action.control_id),fresh.revision,fresh)
+                if self._approval(review) is not True:
+                    raise Rejected("Local action review declined. No input sent.")
+                self._check()
+                # Explicit approval expires with the reviewed observation; a
+                # newly captured revision does not extend consent to old state.
+                validate_observation(fresh,self.scope,self.clock(),max_age=MAX_APPROVAL_AGE)
+                approved = self._capture()
+                if not same_observation(fresh,approved) or fresh.png != approved.png:
+                    raise Rejected("Reviewed action target or appearance changed. No input sent.")
+                validate_action(action,self.scope,approved)
+                fresh = approved
+                self._check()
             self._actions+=1
+            if action.kind == "wait":
+                # One bounded, cancellable, read-only polling step, with no
+                # native execute call and no untrusted delay specification.
+                result=fresh
+                for _ in range(4):
+                    if self._cancel.wait(.25):
+                        raise Rejected("Navigation stopped during app-state observation.")
+                    self._check()
+                    result=self._capture()
+                    if verify_transition(action,fresh,result,self.scope):
+                        self._check()
+                        self._completed=goal_satisfied(self.scope,result)
+                        self._current=result
+                        receipt=AgentReceipt(result,action,True,self._completed,False,self._actions,
+                                             self.clock()-self.scope.authorized_at,False)
+                        if self._completed:
+                            self._finish()
+                        return receipt
+                self._check()
+                self._finish()
+                return AgentReceipt(result,action,False,False,True,self._actions,
+                                    self.clock()-self.scope.authorized_at,False)
             dispatched=True
             # Native adapter must check same exact scope/foreground/semantic
             # action state and this cancel token immediately before UIA call.

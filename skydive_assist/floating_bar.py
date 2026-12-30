@@ -28,6 +28,8 @@ MAX_HISTORY_LINE = 400
 MAX_PROPOSAL = 20_000
 MAX_PREVIEW_BYTES = 4_000_000
 METER_FRESH_SECONDS = 0.6
+DETAILS_TRANSITION_STEPS = 6
+DETAILS_TRANSITION_INTERVAL_MS = 18
 PHASES = {
     "idle": ("Ready", TEAL),
     "capturing": ("Capturing", BLUE),
@@ -85,6 +87,18 @@ def _position(x, y, width, height, screen_width, screen_height):
     return (max(0, min(int(x), max(0, screen_width - width))),
             max(0, min(int(y), max(0, screen_height - height))))
 
+def _meter_half_height(level):
+    """Perceptual display scaling of one measured RMS sample, not new audio."""
+    return 0.5 + 8.5 * math.sqrt(level)
+
+
+def _transition_heights(start, target):
+    """Short ease-out resize sequence, including the exact requested height."""
+    if start == target:
+        return (target,)
+    return tuple(round(start + (target - start) * (1 - (1 - i / DETAILS_TRANSITION_STEPS) ** 3))
+                 for i in range(1, DETAILS_TRANSITION_STEPS + 1))
+
 
 class _BarState:
     """Testable UI state; microphone meter samples must come from caller."""
@@ -96,7 +110,17 @@ class _BarState:
         self.status = "Select a target to start."
         self.privacy = "App-only · consent required"
         self._levels = deque(maxlen=14)
-        self.media_phase=None
+        self.media_phase = None
+
+    def media_caption(self):
+        """Separate observed audio lane from the concurrent desktop-task phase."""
+        if self.media_phase in VOICE_PHASES and self.media_phase != self.phase:
+            return "Mic" if self.media_phase == "listening" else "Voice"
+        return ""
+
+    def active(self):
+        """Conservative visibility latch: don't hide a live audio lane."""
+        return self.phase in BUSY_PHASES or self.media_phase in VOICE_PHASES
 
     def status_update(self, text, phase):
         if phase not in PHASES:
@@ -108,12 +132,14 @@ class _BarState:
         self.phase = phase
         self.status = _single_line(text, 240)
 
-    def set_media_phase(self,phase):
+    def set_media_phase(self, phase):
         if phase is not None and phase not in VOICE_PHASES:
             raise ValueError("Unknown voice activity phase.")
-        if phase!=self.media_phase:
-            self._levels.clear()
-        self.media_phase=phase
+        if phase == self.media_phase:
+            return False
+        self._levels.clear()
+        self.media_phase = phase
+        return True
 
     def add_level(self, level):
         if level is None:
@@ -166,6 +192,7 @@ class FloatingBar:
         self._tab = "history"
         self._drag = None
         self._timer = None
+        self._resize_timer = None
         self._buttons = {}
         self.width = max(460, min(680, root.winfo_screenwidth() - 24))
         self.height = COMPACT_HEIGHT
@@ -238,13 +265,18 @@ class FloatingBar:
         self.elapsed_label = tk.Label(header, text="", bg=SHELL, fg=MUTED,
                                       font=("Segoe UI", 9), cursor="fleur")
         self.elapsed_label.pack(side="left")
+        self.media_label = tk.Label(header, text="", bg=SHELL, fg=BLUE,
+                                    font=("Segoe UI", 8, "bold"), cursor="fleur")
 
         self._button(header, "−", command=self.hide).pack(side="right", padx=(3,0))
         self._button(header, "Open", key="restore", command=self.hide).pack(side="right", padx=(3,0))
         self._button(header, "Settings", key="settings").pack(side="right", padx=(3,0))
         self.expand_button = self._button(header, "Details ▾", command=self.toggle_details)
         self.expand_button.pack(side="right", padx=(3,0))
-        for widget in (header, brand, self.indicator, self.phase_label, self.elapsed_label):
+        # Optional media feedback must not displace compact control buttons.
+        self.media_label.pack(side="left", padx=(5, 0))
+        for widget in (header, brand, self.indicator, self.phase_label,
+                       self.elapsed_label, self.media_label):
             widget.bind("<ButtonPress-1>", self._drag_start)
             widget.bind("<B1-Motion>", self._drag_move)
             widget.bind("<ButtonRelease-1>", self._drag_end)
@@ -273,7 +305,7 @@ class FloatingBar:
         stop_button.bind("<Enter>", lambda _: stop_button.configure(bg="#834951"))
         stop_button.pack(side="right", fill="y", padx=(3,0))
         self._button(row, "Live", key="live").pack(side="right", fill="y", padx=(3,0))
-        self._button(row, "Mic", key="mic").pack(side="right", fill="y", padx=(3,0))
+        self._button(row, "Dictate", key="mic").pack(side="right", fill="y", padx=(3,0))
         self.submit_button = self._button(row, "Send", key="submit",
                                           command=self._submit, accent=True)
         self.submit_button.pack(side="right", fill="y", padx=(3,0))
@@ -460,31 +492,67 @@ class FloatingBar:
         self.history_tab.configure(fg=TEAL if tab == "history" else TEXT)
         self.review_tab.configure(fg=TEAL if tab == "review" else TEXT)
 
-    def expand(self):
+    def _cancel_resize(self):
+        if self._resize_timer is not None:
+            try:
+                self.window.after_cancel(self._resize_timer)
+            except tk.TclError:
+                pass
+        self._resize_timer = None
+
+    def _resize_details(self, height, animate=False):
+        self._cancel_resize()
+        # Only user-initiated idle toggles animate. Fresh consent/preview,
+        # activity, and emergency controls must never wait on a transition.
+        if not animate or self._state.active() or self._proposal_present or self._heard_available:
+            self._resize(height)
+            return
+        heights = iter(_transition_heights(self.height, height))
+
+        def step():
+            self._resize_timer = None
+            if self._closed:
+                return
+            if self._state.active() or self._proposal_present or self._heard_available:
+                self._resize(height)
+                return
+            try:
+                next_height = next(heights)
+            except StopIteration:
+                return
+            self._resize(next_height)
+            if next_height != height:
+                self._resize_timer = self.window.after(DETAILS_TRANSITION_INTERVAL_MS, step)
+
+        step()
+
+    def expand(self, *, animate=False):
         if self._closed:
             return
         self._expanded = True
         self.panel.pack(fill="both", expand=True, pady=(7,0))
         self._set_tab(self._tab)
         self.expand_button.configure(text="Details ▴")
-        self._resize(EXPANDED_HEIGHT)
+        self._resize_details(EXPANDED_HEIGHT, animate)
 
-    def collapse(self):
+    def collapse(self, *, animate=False):
         if self._closed:
             return
         self._expanded = False
         self.panel.pack_forget()
         self.expand_button.configure(text="Details ▾")
-        self._resize(COMPACT_HEIGHT)
+        self._resize_details(COMPACT_HEIGHT, animate)
 
     def toggle_details(self):
         if self._expanded:
-            self.collapse()
+            self.collapse(animate=True)
         else:
-            self.expand()
+            self.expand(animate=True)
 
     def set_current_status(self,live,task):
         """Current state is separate from timestamped historical activity."""
+        if self._closed:
+            return
         self.current_live_label.configure(text="Current Live: "+_single_line(live,180))
         self.current_task_label.configure(text="Current task: "+_single_line(task,180))
 
@@ -501,6 +569,8 @@ class FloatingBar:
             self.show_activity()
 
     def set_interaction_allowed(self,allowed=None):
+        if self._closed:
+            return
         self._interaction_override=None if allowed is None else dict(allowed)
         self._render_state()
 
@@ -511,9 +581,14 @@ class FloatingBar:
             return bool(self._interaction_override[key])
         return self._state.phase not in BUSY_PHASES
 
-    def set_media_activity(self,phase,level):
-        self._state.set_media_phase(phase)
-        self.set_audio_level(level)
+    def set_media_activity(self, phase, level):
+        if self._closed:
+            return
+        changed = self._state.set_media_phase(phase)
+        self.set_audio_level(level if phase in VOICE_PHASES else None)
+        if changed:
+            self._render_state()
+            self._finish_pending_if_inactive()
 
     def show_activity(self):
         """Reveal full sanitized activity/diagnostics without changing consent."""
@@ -601,7 +676,10 @@ class FloatingBar:
             return
         self._state.status_update(text, phase)
         self._render_state()
-        if phase not in BUSY_PHASES:
+        self._finish_pending_if_inactive()
+
+    def _finish_pending_if_inactive(self):
+        if not self._state.active():
             if self._close_pending:
                 self._destroy()
             elif self._hide_pending:
@@ -616,6 +694,11 @@ class FloatingBar:
         title, color = PHASES[self._state.phase]
         self.phase_label.configure(text=title, fg=color)
         self.elapsed_label.configure(text=self._state.elapsed())
+        caption = self._state.media_caption()
+        self.media_label.configure(text=("• " + caption) if caption else "",
+                                   fg=PHASES[self._state.media_phase][1] if caption else MUTED)
+        if self._resize_timer is not None and (self._state.active() or self._proposal_present or self._heard_available):
+            self._resize_details(EXPANDED_HEIGHT if self._expanded else COMPACT_HEIGHT)
         # Labels remain visible regardless of whether Details is collapsed.
         self.status_label.configure(text=self._state.status)
         self.privacy_label.configure(text=self._state.privacy,
@@ -646,7 +729,7 @@ class FloatingBar:
             # movement or fabricated amplitudes; stale samples disappear.
             for index, level in enumerate(levels[-8:]):
                 x = 3 + index * 4
-                half = max(0.5, level * 9)
+                half = _meter_half_height(level)
                 self.indicator.create_line(x, 11-half, x, 11+half,
                                            fill=color, width=2, capstyle="round")
         elif voice_phase in VOICE_PHASES:
@@ -694,7 +777,7 @@ class FloatingBar:
         # Never turn off the visible privacy indicator while work/media is
         # still active. Stop is delegated to the controller; only a subsequent
         # real terminal state causes the requested hide.
-        if self._state.phase in BUSY_PHASES:
+        if self._state.active():
             if not self._hide_pending:
                 self._hide_pending = True
                 if self._state.phase != "stopping":
@@ -704,6 +787,7 @@ class FloatingBar:
 
     def _hide_now(self):
         self._hide_pending = False
+        self._resize_details(EXPANDED_HEIGHT if self._expanded else COMPACT_HEIGHT)
         if self._restoring or self.window.state() == "withdrawn":
             return
         # The floating surface may be the only visible controller. Restore
@@ -718,7 +802,7 @@ class FloatingBar:
     def close(self):
         if self._closed:
             return
-        if self._state.phase in BUSY_PHASES:
+        if self._state.active():
             if not self._close_pending:
                 self._close_pending = True
                 if not self._hide_pending and self._state.phase != "stopping":
@@ -728,6 +812,7 @@ class FloatingBar:
 
     def _destroy(self):
         self._closed = True
+        self._cancel_resize()
         if self._timer is not None:
             try:
                 self.window.after_cancel(self._timer)

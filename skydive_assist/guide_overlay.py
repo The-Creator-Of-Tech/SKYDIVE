@@ -16,6 +16,7 @@ import threading
 import time
 
 from . import win32 as native
+from . import native_popup as popup
 from .session import Rejected
 
 TTL_SECONDS = 4.5
@@ -278,6 +279,7 @@ class GuideOverlay:
         self._ready = None
         self._success = False
         self._closed = False
+        self._failure_stage = "WORKER-START"
 
     @property
     def visible(self):
@@ -319,56 +321,61 @@ class GuideOverlay:
             return _DefProc(window, message, wp, lp)
 
         try:
+            self._failure_stage = "SNAPSHOT"
             if stop.is_set() or _snapshot(self.target, self.controller) != approved:
                 return
+            self._failure_stage = "PRE-CREATE-Z-ORDER"
             _clear_z_order(approved[0], placement.bounds)
+            self._failure_stage = "REGISTER"
             instance = _GetModuleHandle(None)
             wc = _WNDCLASS(0, proc, 0, 0, instance, None, None, None, None, window_class)
             if not instance or not _RegisterClass(C.byref(wc)):
                 return
             registered = True
+            self._failure_stage = "CREATE"
             left, top, right, bottom = placement.bounds
             hwnd = _CreateWindow(EX_STYLES, window_class, "Aero visual guide",
                                  0x80000000, left, top, right - left, bottom - top,
-                                 None, None, instance, None)  # hidden WS_POPUP
+                                 None, None, instance, None)
             if not hwnd:
                 return
             self._hwnd = hwnd
-            if not _Layered(hwnd, TRANSPARENT_KEY, 255, 1):  # LWA_COLORKEY
+            self._failure_stage = "LAYERED"
+            if not _Layered(hwnd, TRANSPARENT_KEY, 255, 1):
                 return
+            self._failure_stage = "PRE-SHOW-SNAPSHOT"
             if stop.is_set() or _snapshot(self.target, self.controller) != approved:
                 return
+            self._failure_stage = "PRE-SHOW-Z-ORDER"
             _clear_z_order(approved[0], placement.bounds, hwnd)
             foreground = native.GetForegroundWindow()
-            # Declare the topmost style at creation and establish its actual
-            # Z-order while still hidden. SetWindowPos with HWND_TOPMOST is
-            # the supported API for adding this style. A successful call
-            # alone is insufficient: check the resulting native style.
-            if (not _SetWindowPos(hwnd, native.HWND(-1), left, top, right - left,
-                                  bottom - top, SWP_NOACTIVATE)
-                    or _GetWindowLong(hwnd, -20) & EX_STYLES != EX_STYLES
-                    or native.GetForegroundWindow() != foreground):
-                return
+            expiry = time.monotonic() + TTL_SECONDS
+            # Use the same nonactivating topmost reveal/readback as the
+            # actual owned native popup primitive; avoid requiring the
+            # final visible Z-order invariant while still hidden.
+            self._failure_stage = "SHOW-TOPMOST"
+            popup._show_verified_topmost(hwnd, placement.bounds, foreground)
+            self._failure_stage = "POST-SHOW-SNAPSHOT"
             if stop.is_set() or _snapshot(self.target, self.controller) != approved:
                 return
+            self._failure_stage = "POST-SHOW-Z-ORDER"
             _clear_z_order(approved[0], placement.bounds, hwnd)
-            expiry = time.monotonic() + TTL_SECONDS
-            # Reveal the already-verified topmost popup without changing the
-            # Z-order again or activating it.
-            if (not _SetWindowPos(hwnd, None, left, top, right - left,
-                                  bottom - top,
-                                  SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW)
-                    or not native.IsWindowVisible(hwnd)
-                    or _rect(hwnd) != placement.bounds
-                    or _GetWindowLong(hwnd, -20) & EX_STYLES != EX_STYLES
-                    or native.GetForegroundWindow() != foreground):
-                return
+            self._failure_stage = "PAINT"
             _InvalidateRect(hwnd, None, True)
             _UpdateWindow(hwnd)
             if (paint_failed or not painted or stop.is_set()
                     or _GetWindowLong(hwnd, -20) & EX_STYLES != EX_STYLES
                     or native.GetForegroundWindow() != foreground):
                 return
+            # Verify actual own-HWND hit-test before ready; no input event.
+            self._failure_stage = "HIT-TEST"
+            if (not popup._hit_transparent(hwnd, placement.center)
+                    or native.GetForegroundWindow() != foreground):
+                return
+            self._failure_stage = "FINAL-SNAPSHOT"
+            if stop.is_set() or _snapshot(self.target, self.controller) != approved:
+                return
+            _clear_z_order(approved[0], placement.bounds, hwnd)
             self._success = True
             ready.set()
             msg = _MSG()
@@ -386,6 +393,8 @@ class GuideOverlay:
                     break
                 _clear_z_order(approved[0], placement.bounds, hwnd)
                 stop.wait(POLL_SECONDS)
+        except popup.PopupRevealRejected as exc:
+            self._failure_stage = exc.stage
         except Exception:
             pass  # No raw OS details or target information are retained.
         finally:
@@ -409,6 +418,7 @@ class GuideOverlay:
             raise Rejected("Another guide is still closing.")
         stop, ready = threading.Event(), threading.Event()
         self._stop, self._ready, self._success = stop, ready, False
+        self._failure_stage = "WORKER-START"
         try:
             worker = threading.Thread(target=self._run,
                                       args=(approved, placement, text, stop, ready),
@@ -420,7 +430,10 @@ class GuideOverlay:
             raise
         if not ready.wait(0.8) or not self._success or not self.visible:
             self.hide()
-            raise Rejected("Desktop guide could not be safely displayed.")
+            # Fixed stage identifiers only; never log HWNDs, titles, text,
+            # raw OS/provider exceptions or arbitrary application metadata.
+            raise Rejected("Desktop guide could not be safely displayed. Stage: " +
+                           ("VISIBILITY-LOST" if self._success else self._failure_stage))
 
     def hide(self):
         if self._stop:

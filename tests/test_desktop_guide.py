@@ -83,6 +83,27 @@ class GuideBoundaryTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             guide._placement((0,0,300,300),(0.5,0.5),"unsafe\x00label")
 
+    def test_popup_shared_show_rejects_focus_style_or_geometry_failure(self):
+        bounds=(1,2,30,40)
+        with patch.object(popup,"_SetWindowPos",return_value=True,create=True) as pos, patch.object(
+                native,"HWND",side_effect=lambda x:x,create=True), patch.object(
+                native,"IsWindowVisible",return_value=True,create=True), patch.object(
+                popup,"_rect",return_value=bounds), patch.object(
+                popup,"_GetWindowLong",return_value=popup.EX_STYLES,create=True) as style, patch.object(
+                native,"GetForegroundWindow",return_value=9,create=True) as focus:
+            popup._show_verified_topmost(5,bounds,9)
+            pos.assert_called_once_with(5,-1,1,2,29,38,popup.SWP_NOACTIVATE|popup.SWP_SHOWWINDOW)
+            style.return_value=0
+            with self.assertRaisesRegex(Rejected,"GUIDE-SHOW-READBACK"):
+                popup._show_verified_topmost(5,bounds,9)
+            style.return_value=popup.EX_STYLES
+            focus.return_value=10
+            with self.assertRaisesRegex(Rejected,"GUIDE-SHOW-READBACK"):
+                popup._show_verified_topmost(5,bounds,9)
+            pos.return_value=False
+            with self.assertRaisesRegex(Rejected,"GUIDE-SHOW-API"):
+                popup._show_verified_topmost(5,bounds,9)
+
     def test_metadata_checker_detects_change_and_releases_single_slot(self):
         frame = approved_frame()
         instance = guide.DesktopGuide.__new__(guide.DesktopGuide)
@@ -151,8 +172,7 @@ class NativePopupPrimitiveTests(unittest.TestCase):
                                        0x80000000,l,t,r-l,b-t,None,None,instance,None)
             self.assertTrue(hwnd)
             self.assertTrue(popup._Layered(hwnd,popup.TRANSPARENT_KEY,255,1))
-            self.assertTrue(popup._SetWindowPos(hwnd,native.HWND(-1),l,t,r-l,b-t,
-                                                popup.SWP_NOACTIVATE|popup.SWP_SHOWWINDOW))
+            popup._show_verified_topmost(hwnd, placement.bounds, foreground)
             self.assertTrue(native.IsWindowVisible(hwnd))
             self.assertEqual(popup._rect(hwnd),placement.bounds)
             self.assertEqual(popup._GetWindowLong(hwnd,-20)&popup.EX_STYLES,popup.EX_STYLES)

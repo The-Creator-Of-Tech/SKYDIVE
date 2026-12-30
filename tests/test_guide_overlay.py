@@ -105,6 +105,15 @@ class NativeGuideTests(unittest.TestCase):
             time.sleep(0.025)
         self.assertFalse(self.overlay.visible)
 
+    def test_real_worker_layered_failure_reports_fixed_stage_and_cleans_up(self):
+        from unittest.mock import patch
+        with patch.object(guide,"_Layered",return_value=False):
+            with self.assertRaisesRegex(Rejected,"Stage: LAYERED"):
+                self.overlay.show((0.52,0.70))
+        self.wait_hidden()
+        self.assertFalse(self.overlay.visible)
+        self.assertFalse(guide._OVERLAY_SLOT.locked())
+
     def test_actual_styles_position_transparency_and_no_activation(self):
         before = native.GetForegroundWindow()
         client = guide._client_bounds(self.window)

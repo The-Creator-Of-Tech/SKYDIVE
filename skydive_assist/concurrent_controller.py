@@ -20,6 +20,8 @@ from .task_voice_review import PendingVoiceTask,match_task_to_transcript
 
 class ConcurrentDesktopController(DesktopController):
     def __init__(self, root):
+        self.command_turn=None
+        self.command_revision=None
         self.coordinator=ConcurrentSessionCoordinator()
         self.action_lease=None
         self.media_lease=None
@@ -43,6 +45,7 @@ class ConcurrentDesktopController(DesktopController):
         self.voice_revision=0
         self.scope_voice_revision=None
         self.scope_task_call=None
+        self.active_task_call=None
         self.proposal_lock=threading.RLock()
         self.proposal=None
         self.displayed_proposal=None
@@ -182,9 +185,20 @@ class ConcurrentDesktopController(DesktopController):
             return False
         if self._busy() or self.closing:
             return False
-        if ((self.scope_voice_revision is not None and self.scope_voice_revision!=self.voice_revision)
-                or getattr(self,"scope_task_call",None) in self.cancelled_proposals):
-            self._display("paused","Voice input changed while authorizing. Review the heard text and authorize again.")
+        approved_proposal=getattr(self,"scope_outcome",None)
+        approved_call=getattr(self,"scope_task_call",None)
+        approved_voice=self.scope_voice_revision
+        if approved_proposal is not None:
+            approved_call=approved_proposal.request.call_id
+            approved_voice=approved_proposal.voice_revision
+        def proposal_valid():
+            return ((approved_voice is None or approved_voice==self.voice_revision)
+                    and (approved_call is None or approved_call not in self.cancelled_proposals)
+                    and (approved_proposal is None or self._proposal_current(approved_proposal)))
+        with self.proposal_lock:
+            valid=proposal_valid()
+        if not valid:
+            self._display("paused","Voice input or exact provider proposal changed while authorizing. Review again.")
             return False
         if self.vision:
             self.vision.stop()
@@ -205,19 +219,25 @@ class ConcurrentDesktopController(DesktopController):
                 self._renew_screen(task=True)
         if not self._review_valid(review_generation):
             return False
-        lease=self.coordinator.start("action")
-        self.action_lease=lease
-        if ((self.scope_voice_revision is not None and self.scope_voice_revision!=self.voice_revision)
-                or getattr(self,"scope_task_call",None) in self.cancelled_proposals):
-            self.coordinator.cancel_action()
-            self._revoke_screen()
-        approved_proposal=getattr(self,"scope_outcome",None)
+        # Bind exact voice proposal and action lease under the same lock as
+        # provider cancellation. This also covers the race after final local
+        # review but before worker creation. The call stays bound through the
+        # accepted worker; clearing the modal's temporary field cannot lose it.
+        with self.proposal_lock:
+            if not proposal_valid():
+                self._revoke_screen()
+                return False
+            lease=self.coordinator.start("action")
+            self.action_lease=lease
+            self.active_task_call=approved_call
         def wrapped(cancel,generation):
             # Only actual verified worker completion returns True. Neither a
             # model proposal nor task launch/queue alone reports success.
             status="failed"
             try:
-                if lease.cancel.is_set():
+                with self.proposal_lock:
+                    accepted_scope=proposal_valid()
+                if lease.cancel.is_set() or not accepted_scope:
                     status="cancelled"
                     return
                 result=fn(cancel,generation)
@@ -229,10 +249,16 @@ class ConcurrentDesktopController(DesktopController):
                 if approved_proposal is not None:
                     self._queue_task_outcome(approved_proposal,status)
                 self.coordinator.finish(lease)
+                with self.proposal_lock:
+                    if self.active_task_call==approved_call:
+                        self.active_task_call=None
                 self._revoke_screen()
         accepted=super()._start(kind,wrapped,phase,message,privacy,review_generation=review_generation)
         if not accepted:
             self.coordinator.finish(lease)
+            with self.proposal_lock:
+                if self.active_task_call==approved_call:
+                    self.active_task_call=None
             self._revoke_screen()
         return accepted
 
@@ -265,6 +291,10 @@ class ConcurrentDesktopController(DesktopController):
             self._invalidate_action()
 
     def emergency_stop(self):
+        gate=getattr(self,"command_turn",None)
+        if gate is not None:
+            gate.close()
+        self.command_revision=None
         # Invalidate modal generation before stopping lanes; no old review can restart.
         super().emergency_stop()
         self.coordinator.stop_all()
@@ -272,6 +302,54 @@ class ConcurrentDesktopController(DesktopController):
             self.proposal=None
             self.pending_voice_task=None
         self._revoke_screen()
+
+    def _command_press(self):
+        """Trusted local button interaction, never reachable from model tools.
+
+        Deliberate input revokes old objective even if new audio cannot start.
+        Exact input recognition remains a review, not desktop authority.
+        """
+        from .live_guidance import LiveUserEvent
+        gate=getattr(self,"command_turn",None)
+        lease=getattr(self,"media_lease",None)
+        if (gate is None or gate.closed or not self.coordinator.current(lease)
+                or getattr(self,"command_revision",None) is not None):
+            return "break"
+        self._on_user_event(lease,LiveUserEvent("reset_review"))
+        self._on_user_event(lease,LiveUserEvent("onset"))
+        self.heard=None
+        self.displayed_proposal=None
+        self._show_heard(None)
+        self.command_revision=gate.press()
+        if hasattr(self,"panel_command_button"):
+            self.panel_command_button.configure(text="Hold • speaking" if self.command_revision is not None else "Hold again after playback stops")
+        return "break"
+
+    def _command_release(self):
+        gate=getattr(self,"command_turn",None)
+        revision=getattr(self,"command_revision",None)
+        self.command_revision=None
+        if gate is not None and revision is not None:
+            gate.release(revision)
+        if hasattr(self,"panel_command_button"):
+            self.panel_command_button.configure(text="Hold to command • review heard goal")
+        return "break"
+
+    def _command_abort(self):
+        # Losing the deliberate local hold cannot leave an open mic turn.
+        if getattr(self,"command_revision",None) is not None:
+            self.command_revision=None
+            gate=getattr(self,"command_turn",None)
+            if gate is not None:
+                gate.close()
+            self.coordinator.cancel_media()
+            self._revoke_screen()
+        return "break"
+
+    def _command_current(self,request):
+        gate=getattr(self,"command_turn",None)
+        revision=getattr(request,"command_revision",None)
+        return (revision is None if gate is None else gate.valid_review(revision))
 
     def _on_user_event(self,lease,event):
         from .live_guidance import LiveUserEvent
@@ -297,12 +375,13 @@ class ConcurrentDesktopController(DesktopController):
     def _proposal_current(self,proposal):
         return (proposal.lease is self.media_lease and self.coordinator.current(proposal.lease)
                 and proposal.voice_revision==self.voice_revision
-                and proposal.request.call_id not in self.cancelled_proposals)
+                and proposal.request.call_id not in self.cancelled_proposals
+                and self._command_current(proposal.request))
 
     def _on_task_request(self,lease,request):
         """Provider tool proposes review only; never launches or executes."""
         from .live_guidance import LiveTaskRequest
-        if type(request) is not LiveTaskRequest or not self.coordinator.current(lease):
+        if type(request) is not LiveTaskRequest or not self.coordinator.current(lease) or not self._command_current(request):
             return False
         review=self.coordinator.current_review(lease)
         revision=self.voice_revision
@@ -347,7 +426,7 @@ class ConcurrentDesktopController(DesktopController):
                 self.proposal=None
             if self.pending_voice_task and self.pending_voice_task[0].request.call_id==call_id:
                 self.pending_voice_task=None
-            authorizing=self.scope_task_call==call_id
+            authorizing=self.scope_task_call==call_id or getattr(self,"active_task_call",None)==call_id
         if authorizing and self.coordinator.cancel_action():
             self._invalidate_action()
         self.media_events.put((lease,"proposal_clear",None))
@@ -403,7 +482,7 @@ class ConcurrentDesktopController(DesktopController):
         # the user's independent final local review. Any new speech still
         # changes this revision and disarms pending/active native work.
         self.scope_voice_revision=proposal.voice_revision
-        self.scope_task_call=None
+        self.scope_task_call=req.call_id
         self.scope_outcome=proposal
         accepted=False
         try:
@@ -453,6 +532,9 @@ class ConcurrentDesktopController(DesktopController):
                 if self.proposal is not proposed:
                     return False
                 self.proposal=None
+        if getattr(self,"command_turn",None) is not None and proposed is None:
+            self._display("paused","COMMAND: No current deliberate-turn proposal to review. Hold again or enter an explicit typed request.")
+            return False
         if proposed:
             current=self.coordinator.current_review(self.media_lease)
             if (not self._proposal_current(proposed) or current is None
@@ -524,6 +606,10 @@ class ConcurrentDesktopController(DesktopController):
     def live(self):
         review_generation=self._review_generation()
         if self._media_busy():
+            gate=getattr(self,"command_turn",None)
+            if gate is not None:
+                gate.close()
+            self.command_revision=None
             self.coordinator.cancel_media()
             self._revoke_screen()
             return False
@@ -540,9 +626,10 @@ class ConcurrentDesktopController(DesktopController):
             return False
         mode,seconds=choice
         attached=mode=="screen"
-        transcript=mode in {"transcript","audio","screen"}
-        task_mode=mode in {"audio","screen"}
-        if (mode not in {"compat","transcript","audio","screen"} or type(seconds) is not int
+        deliberate=mode=="command"
+        transcript=mode in {"transcript","audio","screen","command"}
+        task_mode=mode in {"audio","screen","command"}
+        if (mode not in {"compat","transcript","audio","screen","command"} or type(seconds) is not int
                 or not 1<=seconds<=(120 if attached else 300) or attached and not available):
             self._show_error("LIVE-SESSION: Invalid session duration or sharing mode.")
             return False
@@ -550,6 +637,7 @@ class ConcurrentDesktopController(DesktopController):
         if transcript and not messagebox.askyesno("Consent to reviewed voice corrections?",
             ("Gemini can propose supported exact desktop tasks or a dynamic selected-app navigation goal for your review. Proposals are held only in memory and never grant task authority. "
              "You must review and authorize actual work. Only bounded verified completed/failed/cancelled status is returned to Live, never file paths or document text. " if task_mode else "Input transcription only; no model task requests are enabled. ")
+            +("Deliberate mode only sends microphone PCM while the local hold button is pressed; unsupported provider offsets or overlapping playback reject the candidate. " if deliberate else "")
             +"Actual input speech fragments may stop an active task. If a screen is attached, later separately authorized tasks in that exact app "
             "may share their verified current frames. Voice remains active if screen sharing pauses. Continue?",
             parent=self._dialog_parent()):
@@ -558,6 +646,10 @@ class ConcurrentDesktopController(DesktopController):
             if self.stop_requested or review_generation!=self.generation:
                 return False
             lease=self.coordinator.start("media")
+        from .command_turn import CommandTurn
+        command_gate=CommandTurn() if deliberate else None
+        self.command_turn=command_gate
+        self.command_revision=None
         self.media_lease=lease
         self.media_target=self.target if attached else None
         snapshot=self.preview_frame if attached else None
@@ -617,7 +709,8 @@ class ConcurrentDesktopController(DesktopController):
                          screen_guard=(lambda png:self._screen_delivery(lease,png)) if attached else None,
                          task_request=(lambda req:self._on_task_request(lease,req)) if task_mode else None,
                          task_cancel=(lambda cid:self._on_task_cancel(lease,cid)) if task_mode else None,
-                         task_outcome=(lambda:self._next_task_outcome(lease)) if task_mode else None)
+                         task_outcome=(lambda:self._next_task_outcome(lease)) if task_mode else None,
+                         command_turn=command_gate)
             except Exception as exc:
                 if not lease.cancel.is_set():
                     detail=(f"LIVE-{exc.stage.upper()}/{exc.category.upper()}"
@@ -626,17 +719,25 @@ class ConcurrentDesktopController(DesktopController):
                             else "LIVE-INTERNAL: unexpected local Live failure.")
                     self.media_events.put((lease,"error",detail))
             finally:
+                if command_gate is not None:
+                    command_gate.close()
                 self._revoke_screen()
                 meter.close()
                 self.coordinator.finish(lease)
         self.media_worker=threading.Thread(target=run,name="aero-independent-live",daemon=True)
         self.media_worker.start()
+        if deliberate:
+            self.show_panel()
         self._compose()
         return True
 
     def _compose(self):
         self._current_labels()
         busy=self._media_busy()
+        gate=getattr(self,"command_turn",None)
+        if hasattr(self,"panel_command_button"):
+            self.panel_command_button.configure(state="normal" if busy and gate is not None and not gate.closed
+                                               and self.media_phase!="connecting" else "disabled")
         if not busy:
             if self.kind!="dictation":
                 self.bar.set_media_activity(None,0.)
@@ -654,6 +755,7 @@ class ConcurrentDesktopController(DesktopController):
             media_phase=self.media_phase if self.media_phase in {"listening","speaking","connecting"} else "stopping"
             self.bar.set_status(self.media_message,media_phase)
         self.bar.set_privacy("Live cleanup • no new input" if canceled else
+                             "Explicit hold only → Gemini" if gate is not None else
                              "Mic + app → Gemini" if not self.screen_revoked else
                              "Mic → Gemini • screen paused" if self.media_target else "Mic only → Gemini")
         actual_phase=phase if not canceled and phase in {"listening","speaking"} else None
@@ -712,6 +814,11 @@ class ConcurrentDesktopController(DesktopController):
                 self.media_phase,self.media_message=kind,value
                 self.live_current=f"#{self.live_session_number} {value}"
         if self.media_worker and not self._media_busy():
+            gate=getattr(self,"command_turn",None)
+            if gate is not None:
+                gate.close()
+            self.command_turn=None
+            self.command_revision=None
             self.media_worker=None
             self.heard=None
             with self.proposal_lock:

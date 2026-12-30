@@ -66,6 +66,48 @@ class FloatingStateTests(unittest.TestCase):
         self.assertEqual(f._position(150, 20, 680, 120, 1280, 720), (150, 20))
 
 
+    def test_concurrent_media_caption_and_privacy_latch(self):
+        state = f._BarState(lambda: 0.0)
+        self.assertFalse(state.active())
+        state.status_update("Applying", "acting")
+        self.assertTrue(state.active())
+        self.assertEqual(state.media_caption(), "")
+        self.assertTrue(state.set_media_phase("listening"))
+        self.assertEqual(state.media_caption(), "Mic")
+        state.add_level(.2)
+        self.assertFalse(state.set_media_phase("listening"))
+        self.assertEqual(state.levels(), (.2,))
+        state.status_update("Stopped task", "stopped")
+        self.assertTrue(state.active())  # Independent media still sharing.
+        self.assertTrue(state.set_media_phase("speaking"))
+        self.assertEqual(state.media_caption(), "Voice")
+        self.assertEqual(state.levels(), ())
+        state.status_update("Voice reply", "speaking")
+        self.assertEqual(state.media_caption(), "")
+        state.set_media_phase(None)
+        state.status_update("All stopped", "stopped")
+        self.assertFalse(state.active())
+
+    def test_waveform_display_is_monotonic_scaling_of_real_samples(self):
+        levels = [0, .002, .02, .1, .5, 1]
+        heights = [f._meter_half_height(level) for level in levels]
+        self.assertEqual(heights, sorted(heights))
+        self.assertEqual(heights[0], .5)
+        self.assertEqual(heights[-1], 9)
+        self.assertGreater(heights[2], .5 + .02 * 8.5)
+
+    def test_details_transition_eases_and_terminates_at_exact_geometry(self):
+        opening = f._transition_heights(f.COMPACT_HEIGHT, f.EXPANDED_HEIGHT)
+        closing = f._transition_heights(f.EXPANDED_HEIGHT, f.COMPACT_HEIGHT)
+        self.assertEqual(len(opening), f.DETAILS_TRANSITION_STEPS)
+        self.assertEqual(opening, tuple(sorted(opening)))
+        self.assertEqual(closing, tuple(sorted(closing, reverse=True)))
+        self.assertEqual(opening[-1], f.EXPANDED_HEIGHT)
+        self.assertEqual(closing[-1], f.COMPACT_HEIGHT)
+        self.assertGreater(opening[0]-f.COMPACT_HEIGHT, opening[-1]-opening[-2])
+        self.assertEqual(f._transition_heights(200, 200), (200,))
+
+
 @unittest.skipUnless(sys.platform == "win32", "Native Tk window tested on hosted Windows")
 class NativeFloatingTests(unittest.TestCase):
     def setUp(self):
@@ -178,6 +220,54 @@ class NativeFloatingTests(unittest.TestCase):
         self.bar.set_status("Stopped", "stopped")
         self.assertTrue(self.bar._closed)
         self.assertFalse(self.bar.visible)
+
+
+    def test_native_concurrent_media_remains_visible_until_media_acknowledged(self):
+        self.bar.set_status("Applying verified task", "acting")
+        self.bar.set_media_activity("listening", .25)
+        self.assertEqual(self.bar.media_label.cget("text"), "• Mic")
+        self.assertEqual(self.bar.phase_label.cget("text"), "Applying")
+        self.assertEqual(self.bar._state.levels(), (.25,))
+        self.bar.set_status("Action completed, media still active", "idle")
+        self.bar.hide()
+        self.root.update()
+        self.assertTrue(self.bar.visible)
+        self.assertEqual(self.events, [("stop", ())])
+        self.bar.set_status("Action stopped", "stopped")
+        self.root.update()
+        self.assertTrue(self.bar.visible)
+        self.bar.set_media_activity(None, None)
+        self.root.update()
+        self.assertFalse(self.bar.visible)
+        self.assertEqual(self.events, [("stop", ()), ("restore", ())])
+        self.assertEqual(self.bar.media_label.cget("text"), "")
+        self.assertEqual(self.bar._state.levels(), ())
+
+    def test_native_close_also_waits_for_independent_media(self):
+        self.bar.set_status("Current task stopped", "idle")
+        self.bar.set_media_activity("speaking", .3)
+        self.bar.close()
+        self.assertFalse(self.bar._closed)
+        self.assertTrue(self.bar.visible)
+        self.assertEqual(self.events, [("stop", ())])
+        self.bar.set_status("All tasks stopped", "stopped")
+        self.assertFalse(self.bar._closed)
+        self.bar.set_media_activity(None, None)
+        self.assertTrue(self.bar._closed)
+        self.assertEqual(self.events, [("stop", ())])
+
+    def test_native_idle_resize_does_not_delay_urgent_exact_review(self):
+        self.bar.toggle_details()
+        self.assertTrue(self.bar._expanded)
+        self.assertIsNotNone(self.bar._resize_timer)
+        self.assertGreater(self.bar.height, f.COMPACT_HEIGHT)
+        self.assertLess(self.bar.height, f.EXPANDED_HEIGHT)
+        self.bar.set_proposal("Explicitly reviewed action")
+        self.assertEqual(self.bar.height, f.EXPANDED_HEIGHT)
+        self.assertIsNone(self.bar._resize_timer)
+        self.assertEqual(self.bar.proposal_text.get("1.0", "end-1c"),
+                         "Explicitly reviewed action")
+        self.assertEqual(str(self.bar.approve_button.cget("state")), "normal")
 
 
 if __name__ == "__main__":

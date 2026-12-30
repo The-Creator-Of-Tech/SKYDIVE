@@ -34,7 +34,7 @@ class SemanticPanel:
         shell=ttk.Frame(self.window,padding=12)
         shell.pack(fill="both",expand=True)
         ttk.Label(shell,text="Scoped dynamic semantic agent" if getattr(self,"agent_mode",False) else "Explore an ordinary app",font=("Segoe UI",16,"bold")).pack(anchor="w")
-        ttk.Label(shell,text=("One selected foreground ordinary app; verified semantic navigation only. " if getattr(self,"agent_mode",False) else "Read-only selected foreground window. No model mouse/keyboard actions. ")
+        ttk.Label(shell,text=("Explicit locally reviewed ordinary app windows; one verified foreground app at a time. " if getattr(self,"agent_mode",False) else "Read-only selected foreground window. No model mouse/keyboard actions. ")
                   +"Close private material and review the exact local preview before consenting to Gemini.",
                   wraplength=730).pack(anchor="w",pady=4)
         row=ttk.Frame(shell)

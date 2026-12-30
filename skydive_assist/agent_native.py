@@ -1,10 +1,12 @@
-"""Bounded native UIA view navigation, not arbitrary input.
+"""Bounded native UIA view navigation and reviewed control-center motion, not arbitrary input.
 
 UIA pattern contract:
 https://learn.microsoft.com/windows/win32/winauto/uiauto-control-pattern-availability-propids
 https://learn.microsoft.com/windows/win32/api/uiautomationclient/nn-uiautomationclient-iuiautomationscrollpattern
 """
 from hashlib import sha256
+import ctypes as C
+from ctypes import wintypes as W
 import math
 import ntpath
 import secrets
@@ -17,7 +19,7 @@ from .agent_session import AgentControl, Observation, NextAction, MAX_AGE, EXPEC
 from .session import Rejected
 
 _ROLES = {**sem._CONTROL_TYPES, 50008: "list", 50023: "tree",
-          50024: "tree-item", 50026: "group", 50033: "pane"}
+          50024: "tree-item", 50026: "group", 50033: "pane", 50007: "list-item"}
 # Mutation is restricted further than read-only discovery. Names alone are
 # not proof: semantic identity verifies the canonical installed executable.
 _NAVIGATION_APPS = frozenset({"mspaint.exe", "calc.exe", "notepad.exe", "calculatorapp.exe"})
@@ -89,11 +91,11 @@ def _percent(pattern, axis):
     return float(value)
 
 
-def _capabilities(element, module, role, allow):
+def _capabilities(element, module, role, allow, *, structural_only=False):
     if not allow:
-        return (), None, None, None, None, {}
+        return (), None, None, None, None, None, None, {}
     caps, patterns = [], {}
-    expanded = selected = vertical = horizontal = None
+    expanded = selected = vertical = horizontal = focused = toggled = None
     if role in {"tree-item", "group"}:
         pattern = _pattern(element, module, 30028, 10005, "IUIAutomationExpandCollapsePattern")
         if pattern is not None:
@@ -102,7 +104,7 @@ def _capabilities(element, module, role, allow):
                 expanded = bool(state)
                 caps.extend(("expand", "collapse"))
                 patterns.update(expand=pattern, collapse=pattern)
-    if role == "tab-item":
+    if role == "tab-item" or (not structural_only and role in {"list-item", "radio-button"}):
         pattern = _pattern(element, module, 30036, 10010, "IUIAutomationSelectionItemPattern")
         if pattern is not None:
             selected = sem._uia_bool(pattern.CurrentIsSelected)
@@ -116,7 +118,174 @@ def _capabilities(element, module, role, allow):
             if vertical is not None or horizontal is not None:
                 caps.append("scroll")
                 patterns["scroll"] = pattern
-    return tuple(caps), expanded, selected, vertical, horizontal, patterns
+    # These are documented UIA patterns/properties, not generic
+    # clicks. The exact native app identity and control scope must still pass.
+    focus_roles = {"tab-item","tree-item","group","pane","document"}
+    if not structural_only:
+        focus_roles |= {"checkbox","radio-button","list-item"}
+    if role in focus_roles:
+        if sem._uia_bool(element.CurrentIsKeyboardFocusable):
+            focused = sem._uia_bool(element.CurrentHasKeyboardFocus)
+            caps.append("focus")
+            patterns["focus"] = element
+    if role == "checkbox" and not structural_only:
+        pattern = _pattern(element, module, 30041, 10015, "IUIAutomationTogglePattern")
+        if pattern is not None:
+            state = pattern.CurrentToggleState
+            if type(state) is int and state in (0, 1):
+                toggled = bool(state)
+                caps.append("toggle")
+                patterns["toggle"] = pattern
+    return tuple(caps), expanded, selected, vertical, horizontal, focused, toggled, patterns
+
+
+def _control_center(bounds, geometry):
+    l, t, r, b = bounds
+    x, y, w, h = geometry
+    if not (0 <= l < r <= w and 0 <= t < b <= h):
+        raise Rejected("Native pointer control has invalid client bounds.")
+    return x+(l+r-1)//2, y+(t+b-1)//2
+
+
+def _cursor_position():
+    point = W.POINT()
+    if not native._GetCursorPos(C.byref(point)):
+        raise Rejected("Native cursor position could not be verified.")
+    return point.x, point.y
+
+
+def _control_hit(uia, module, element, hwnd, pid, xy):
+    """Require visible native root AND exact UIA control or proven child."""
+    if native._Foreground() != hwnd:
+        raise Rejected("Native pointer target lost foreground.")
+    x, y = xy
+    window = native._WindowFromPoint(W.POINT(x, y))
+    if not window or native._Ancestor(window, 2) != hwnd:
+        raise Rejected("Native pointer target is covered or outside the approved window.")
+    hit = uia.ElementFromPoint(module.tagPOINT(x, y))
+    expected = native._runtime(element)
+    seen = set()
+    for _ in range(12):
+        if not hit or hit.CurrentProcessId != pid or sem._uia_bool(hit.CurrentIsPassword):
+            raise Rejected("Native pointer hit crossed the approved non-password application.")
+        runtime = native._runtime(hit)
+        if runtime == expected:
+            return
+        if runtime in seen:
+            break
+        seen.add(runtime)
+        hit = uia.RawViewWalker.GetParentElement(hit)
+    raise Rejected("Native pointer position does not hit the exact observed control.")
+
+
+def _virtual_desktop():
+    return tuple(native._SystemMetrics(metric) for metric in (76,77,78,79))
+
+
+def _insert_move(dx, dy):
+    # One absolute virtual-desktop MOVE only: never a button/key event.
+    event = native._mouse(0x0001 | 0x4000 | 0x8000, dx, dy)
+    array = (native._Input * 1)(event)
+    if native._SendInput(1, array, C.sizeof(native._Input)) != 1:
+        raise Rejected("Windows refused the scoped pointer movement.")
+
+
+def _move_control(uia, module, element, control, hwnd, pid, geometry, guard):
+    xy = _control_center(control.bounds, geometry)
+    desktop = _virtual_desktop()
+    dx, dy = native._absolute_point(*xy, desktop)
+    guard()
+    if _cursor_position() == xy or _virtual_desktop() != desktop:
+        raise Rejected("Native cursor or virtual desktop changed before movement.")
+    native._modifiers_released()
+    _control_hit(uia, module, element, hwnd, pid, xy)
+    guard()
+    if _virtual_desktop() != desktop:
+        raise Rejected("Native virtual desktop changed before movement.")
+    native._modifiers_released()
+    _control_hit(uia,module,element,hwnd,pid,xy)
+    guard()
+    _insert_move(dx,dy)
+    # A successful SendInput merely queues movement. The independent
+    # next native observation must verify position and exact control hit.
+    guard()
+
+
+def _click_state(control, pattern):
+    if control.role == "checkbox" and type(control.toggled) is bool:
+        actual=pattern.CurrentToggleState
+        if type(actual) is int and actual in (0,1) and bool(actual) is control.toggled:
+            return
+    elif control.role in {"list-item","radio-button"} and control.selected is False:
+        if not sem._uia_bool(pattern.CurrentIsSelected):
+            return
+    raise Rejected("Native click target state changed or has no independently verifiable effect.")
+
+
+def _insert_left_click():
+    """One paired LEFTDOWN/LEFTUP input sequence; never retries a click."""
+    events = (native._Input*2)(native._mouse(0x0002),native._mouse(0x0004))
+    inserted = native._SendInput(2, events, C.sizeof(native._Input))
+    if inserted == 1:
+        # Only our inserted down is released, even if cancellation or
+        # foreground changed. The OS may refuse a release: stop and report.
+        release = (native._Input*1)(native._mouse(0x0004))
+        if native._SendInput(1,release,C.sizeof(native._Input)) != 1:
+            raise Rejected("Windows inserted part of a click and refused release. Release the mouse and inspect the app.")
+        raise Rejected("Windows inserted only part of the scoped click; input released, inspect the app. No retry.")
+    if inserted != 2:
+        raise Rejected("Windows refused the scoped left click.")
+
+
+def _click_control(uia,module,element,control,state_pattern,hwnd,pid,geometry,guard):
+    """Reviewed click on exact checkbox/list/radio pre-state. No arbitrary button.
+
+    Native SendInput is not atomically HWND-targeted. Recheck identity,
+    foreground, geometry, cursor and exact UIA state immediately before
+    one paired input. Cancellation once input is dispatched cannot undo it.
+    """
+    xy=_control_center(control.bounds,geometry)
+    guard()
+    _click_state(control,state_pattern)
+    _control_hit(uia,module,element,hwnd,pid,xy)
+    if _cursor_position()!=xy:
+        _move_control(uia,module,element,control,hwnd,pid,geometry,guard)
+        deadline=time.monotonic()+.25
+        while _cursor_position()!=xy:
+            guard()
+            if time.monotonic()>=deadline:
+                raise Rejected("Native pointer did not reach the approved control; no click sent.")
+            time.sleep(.01)
+    # Hover may have changed this control, opened other UI or selected
+    # another state. Do not click unless exact observed state still holds.
+    guard()
+    _click_state(control,state_pattern)
+    _control_hit(uia,module,element,hwnd,pid,xy)
+    native._modifiers_released()
+    guard()
+    if _cursor_position()!=xy:
+        raise Rejected("Native cursor moved away from the approved control; no click sent.")
+    _click_state(control,state_pattern)
+    native._modifiers_released()
+    _control_hit(uia,module,element,hwnd,pid,xy)
+    if _cursor_position()!=xy:
+        raise Rejected("Native cursor moved away from the approved control; no click sent.")
+    guard()
+    _insert_left_click()
+    guard()
+    # Independently observed native control transition is required by
+    # the broker after dispatch; input insertion alone is not success.
+
+
+def _pointer_here(uia, module, element, hwnd, pid, bounds, geometry, cursor):
+    center = _control_center(bounds, geometry)
+    try:
+        _control_hit(uia, module, element, hwnd, pid, center)
+    except Rejected:
+        # Unknown/covered is not an actionable capability. This is a
+        # fresh observation even when the cursor is not at the center.
+        return None
+    return cursor == center
 
 
 def _perform(action, control, patterns, guard):
@@ -136,10 +305,34 @@ def _perform(action, control, patterns, guard):
         guard()
         (pattern.Expand if desired else pattern.Collapse)()
     elif action.kind == "select":
-        if control.selected is not False or sem._uia_bool(pattern.CurrentIsSelected):
+        if control.role not in {"tab-item", "list-item", "radio-button"} or control.selected is not False or sem._uia_bool(pattern.CurrentIsSelected):
             raise Rejected("Native selection changed or already present.")
         guard()
         pattern.Select()
+    elif action.kind == "focus":
+        if (control.focused is not False or not sem._uia_bool(pattern.CurrentIsKeyboardFocusable)
+                or sem._uia_bool(pattern.CurrentHasKeyboardFocus)):
+            raise Rejected("Native keyboard focus changed or is already present.")
+        guard()
+        pattern.SetFocus()
+    elif action.kind == "toggle":
+        state = pattern.CurrentToggleState
+        if control.role != "checkbox" or control.toggled is None or type(state) is not int or state not in (0, 1) or bool(state) != control.toggled:
+            raise Rejected("Native checkbox toggle state changed or is ambiguous.")
+        guard()
+        pattern.Toggle()
+    elif action.kind == "click":
+        if (type(control.pointer_here) is not bool
+                or not ((control.role == "checkbox" and type(control.toggled) is bool)
+                        or (control.role in {"list-item","radio-button"} and control.selected is False))):
+            raise Rejected("Physical click requires a verified stateful control.")
+        guard()
+        pattern(guard)
+    elif action.kind == "move":
+        if control.pointer_here is not False:
+            raise Rejected("Native cursor is already on the target or unknown.")
+        guard()
+        pattern(guard)
     elif action.kind == "scroll":
         directions = {"up": ("Vertical", 1), "down": ("Vertical", 4),
                       "left": ("Horizontal", 1), "right": ("Horizontal", 4)}
@@ -157,14 +350,40 @@ def _perform(action, control, patterns, guard):
 
 
 class AgentNativeTarget(sem.SemanticWindowTarget):
-    """Explicitly selected window. No launch, typing, arbitrary invoke or pointer input."""
+    """Exact ordinary selected app; no arbitrary typing/click or launch.
+
+    Known ordinary apps use bounded structural patterns, plus separately
+    reviewed stateful/center-only pointer operations. Unknown compatible
+    canonical ordinary apps are read-only by default. Explicit local
+    reviewed_navigation opt-in exposes only structural operations with
+    mandatory individual broker action review; never generic pointer or
+    mutating checkbox/list/radio authority.
+    """
+    def __init__(self, descriptor, *, reviewed_navigation=False):
+        if type(reviewed_navigation) is not bool:
+            raise Rejected("Unknown app navigation opt-in must be an explicit local choice.")
+        super().__init__(descriptor)
+        # Pin the authority class. A transient package metadata change
+        # can revoke known capabilities, never expand an unknown grant.
+        self._known_navigation = _navigation_app(self.identity)
+        self._requires_action_review = reviewed_navigation and not self._known_navigation
+
+    @property
+    def requires_action_review(self):
+        # Controller/broker pin this read-only capability at session start.
+        # No model-selected app can change it.
+        return self._requires_action_review
+
     def _agent_observe(self, uia, module, cancelled, execute=None):
         hwnd = self._foreground()
         geometry, base_digest, _ = self._observe(uia, cancelled)
         root = uia.ElementFromHandle(hwnd)
         walker = uia.RawViewWalker
         seen, controls, resolved = set(), [], {}
-        allow = _navigation_app(self.identity)
+        known = self._known_navigation and _navigation_app(self.identity)
+        structural_only = not known and self.requires_action_review
+        allow = known or structural_only
+        cursor = _cursor_position() if known else None
 
         def guard():
             if cancelled() or self._closed or native._Foreground() != hwnd:
@@ -193,8 +412,32 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
                 bounds = native._bounds(element, geometry)
                 name = sem._label(element, kind)
                 uid = "ui-" + sha256(repr(runtime).encode("ascii")).hexdigest()[:24]
-                caps, expanded, selected, vertical, horizontal, patterns = _capabilities(element, module, role, allow)
-                control = AgentControl(uid, role, name, bounds, caps, expanded, selected, vertical, horizontal)
+                caps, expanded, selected, vertical, horizontal, focused, toggled, patterns = _capabilities(element, module, role, allow, structural_only=structural_only)
+                pointer = None
+                # Expose a center-only move for observed ordinary controls.
+                # Actual occlusion/exact UIA hit is rechecked immediately
+                # before the one input; no model-supplied coordinates.
+                if known and role in {"button","checkbox","radio-button","tab-item","list-item","tree-item",
+                                       "group","pane","editor","combobox","scrollbar","slider","spinner","document"}:
+                    pointer = _pointer_here(uia,module,element,hwnd,self.identity.pid,bounds,geometry,cursor)
+                    if pointer is not None:
+                        caps += ("move",)
+                state_pattern = None
+                if pointer is not None:
+                    if role == "checkbox" and type(toggled) is bool:
+                        state_pattern=patterns.get("toggle")
+                    elif role in {"list-item","radio-button"} and selected is False:
+                        state_pattern=patterns.get("select")
+                    if state_pattern is not None:
+                        caps += ("click",)
+                control = AgentControl(uid, role, name, bounds, caps, expanded, selected, vertical, horizontal,
+                                       focused=focused, toggled=toggled, pointer_here=pointer)
+                if pointer is not None:
+                    patterns["move"] = (lambda final_guard, e=element, c=control:
+                                        _move_control(uia,module,e,c,hwnd,self.identity.pid,geometry,final_guard))
+                if state_pattern is not None:
+                    patterns["click"] = (lambda final_guard,e=element,c=control,p=state_pattern:
+                                         _click_control(uia,module,e,c,p,hwnd,self.identity.pid,geometry,final_guard))
                 controls.append(control)
                 if uid in resolved:
                     raise Rejected("Ambiguous native control identity.")
@@ -224,8 +467,15 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
                     raise Rejected("Native navigation target changed.")
                 if (native._runtime(element) != runtime or element.CurrentProcessId != self.identity.pid
                     or sem._uia_bool(element.CurrentIsPassword) or sem._uia_bool(element.CurrentIsOffscreen)
-                    or not sem._uia_bool(element.CurrentIsEnabled) or native._bounds(element, geometry) != control.bounds):
+                    or not sem._uia_bool(element.CurrentIsEnabled) or native._bounds(element, geometry) != control.bounds
+                    or _ROLES.get(element.CurrentControlType) != control.role
+                    or sem._label(element, element.CurrentControlType) != control.name):
                     raise Rejected("Native navigation control changed.")
+                native_handle = element.CurrentNativeWindowHandle
+                if type(native_handle) is not int or native_handle < 0 or (native_handle and (
+                    not native.native.IsWindow(native_handle) or sem.checks._owner_pid(native_handle) != self.identity.pid
+                    or native._Ancestor(native_handle,2) != hwnd)):
+                    raise Rejected("Native navigation control window changed.")
                 if not 0 <= time.monotonic() - observed.captured_at <= MAX_AGE:
                     raise Rejected("Native navigation observation expired before action.")
                 guard()
@@ -254,7 +504,9 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
         if (type(action) is not NextAction or type(observed) is not Observation or
                 observed is not self._last or observed.identity != self.identity or
                 not 0 <= time.monotonic() - observed.captured_at <= MAX_AGE or
-                cancel.is_set() or self._closed or not _navigation_app(self.identity)):
+                cancel.is_set() or self._closed or
+                (not (self._known_navigation and _navigation_app(self.identity)) and not (
+                    self.requires_action_review and action.kind in {"scroll","expand","collapse","focus","select"}))):
             raise Rejected("Native navigation authorization expired or unsupported.")
         self._last = None
         native._run_uia(lambda uia, module, cancelled: self._agent_observe(

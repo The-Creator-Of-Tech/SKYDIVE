@@ -46,6 +46,33 @@ def _request_selected_activation(target,cancel,foreground,owner,activate,control
     activate(hwnd)
     return foreground()==hwnd
 
+
+def _request_scoped_activation(old,new,cancel,foreground,activate,guard_ok,*,clock=time.monotonic):
+    """One normal Windows activation across two explicit local task grants.
+
+    No focus bypass, injected ALT, arbitrary process launch or OS security
+    changes. If Windows denies activation or a third window takes foreground,
+    fail safely. Guard/cancel remains active for the entire switch.
+    """
+    previous,requested=old.identity.hwnd,new.identity.hwnd
+    if previous==requested or cancel.is_set() or guard_ok() is not True or foreground()!=previous:
+        return False
+    if old._window()!=previous or new._window()!=requested:
+        raise Rejected("Exact approved app identity changed before switch.")
+    if cancel.is_set() or guard_ok() is not True or foreground()!=previous:
+        return False
+    activate(requested)
+    deadline=clock()+1.0
+    while clock()<=deadline and not cancel.is_set() and guard_ok() is True:
+        current=foreground()
+        if current==requested:
+            return new._window()==requested and foreground()==requested and not cancel.is_set() and guard_ok() is True
+        if current!=previous:
+            return False
+        cancel.wait(.025)
+    return False
+
+
 class DesktopController:
     def __init__(self,root):
         self.root=root
@@ -125,11 +152,19 @@ class DesktopController:
             self.panel_review_button=ttk.Button(controls,text="Review heard/proposed task",command=self.use_heard,state="disabled")
             self.panel_review_button.pack(side="left",padx=4)
             ttk.Label(pane,textvariable=self.panel_heard_status,wraplength=660).pack(anchor="w",pady=(0,8))
+        if hasattr(self,"_command_press"):
+            self.panel_command_button=ttk.Button(pane,text="Hold to command (optional Live mode)",state="disabled")
+            self.panel_command_button.pack(anchor="w",pady=(0,6))
+            self.panel_command_button.bind("<ButtonPress-1>",lambda _event:self._command_press())
+            self.panel_command_button.bind("<ButtonRelease-1>",lambda _event:self._command_release())
+            self.panel_command_button.bind("<KeyPress-space>",lambda _event:self._command_press())
+            self.panel_command_button.bind("<KeyRelease-space>",lambda _event:self._command_release())
+            self.panel_command_button.bind("<FocusOut>",lambda _event:self._command_abort())
         self.panel_native_button=ttk.Button(pane,text="Run local Notepad test (no AI)",command=self.native_check)
         self.panel_native_button.pack(anchor="w",pady=(0,8))
         self.panel_semantic_button=ttk.Button(pane,text="Explore ordinary app (read-only)",command=self.open_semantic)
         self.panel_semantic_button.pack(anchor="w",pady=(0,6))
-        self.panel_agent_button=ttk.Button(pane,text="Dynamic selected-app agent",command=self.open_agent)
+        self.panel_agent_button=ttk.Button(pane,text="Dynamic scoped desktop agent",command=self.open_agent)
         self.panel_agent_button.pack(anchor="w",pady=(0,6))
         ttk.Label(pane,text="One test: choose a compatible fresh Notepad or launch a new one, choose a new .txt file, "
                   "approve exact synthetic text, then wait for actual verified readback. No prior Target/View required.",
@@ -276,7 +311,7 @@ class DesktopController:
         def agent():
             picked.append("agent")
             dialog.destroy()
-        ttk.Button(dialog,text="Dynamic selected-app agent",command=agent).pack(pady=(0,6))
+        ttk.Button(dialog,text="Dynamic scoped desktop agent",command=agent).pack(pady=(0,6))
         ttk.Button(dialog,text="Cancel",command=dialog.destroy).pack(pady=(0,8))
         dialog.grab_set()
         self.root.wait_window(dialog)
@@ -386,6 +421,12 @@ class DesktopController:
                 return
             cancel.wait(.04)
         raise Rejected("Windows did not activate the selected app. Click its title bar or taskbar, release mouse/keys, then retry Capture. No input sent.")
+
+    def _switch_foreground(self,old,new,cancel,guard_ok):
+        from . import win32 as native
+        from ctypes import wintypes as W
+        activate=native.bind(native.u,"SetForegroundWindow",W.BOOL,W.HWND)
+        return _request_scoped_activation(old,new,cancel,native.GetForegroundWindow,activate,guard_ok)
 
     def _emit(self,generation,phase,message,frame=None):
         with self.lock:
@@ -977,6 +1018,10 @@ class DesktopController:
             ttk.Radiobutton(body,text="Voice + reviewed spoken tasks (Gemini task requests)",variable=mode,value="audio").pack(anchor="w",pady=3)
             ttk.Label(body,text="Gemini can propose selected-app navigation goals or exact Notepad/public Chrome tasks, not execute them directly. Review and authorize the actual work. No automatic retry or mode switching.",
                       wraplength=435).pack(anchor="w",pady=(0,5))
+            ttk.Radiobutton(body,text="Hold to command — deliberate microphone turn",variable=mode,value="command").pack(anchor="w",pady=3)
+            ttk.Label(body,text="Optional manual-VAD mode: microphone audio is sent only while you hold the visible command button. "
+                      "Uses strict provider offset checks; an absent or ambiguous transcript stays blocked. Review the exact heard objective before any action. No fallback or ambient command execution.",
+                      wraplength=435).pack(anchor="w",pady=(0,5))
             ttk.Radiobutton(body,text="Voice + transcript only (diagnostic, no task tool)",variable=mode,value="transcript").pack(anchor="w",pady=3)
         else:
             ttk.Radiobutton(body,text="Voice only • no screenshot or desktop action",variable=mode,value="audio").pack(anchor="w",pady=3)
@@ -1006,7 +1051,7 @@ class DesktopController:
         def accept():
             selected=mode.get()
             allowed=(selected=="screen" and screen_available or selected=="audio"
-                     or selected in {"compat","transcript"} and compatibility)
+                     or selected in {"compat","transcript","command"} and compatibility)
             limits=(30,60,120) if selected=="screen" else (30,60,120,180,300)
             if not allowed or int(duration.get()) not in limits:
                 return

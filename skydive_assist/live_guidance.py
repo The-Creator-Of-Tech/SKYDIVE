@@ -22,6 +22,7 @@ import time
 from typing import Callable
 
 from .session import Rejected
+from .command_turn import CommandTurn
 
 MODEL = "gemini-live-1"
 ENDPOINT = ("wss://generativelanguage.googleapis.com/ws/"
@@ -115,7 +116,7 @@ class LiveFailure(Rejected):
 class LiveUserEvent:
     """Untrusted provider input; no speaker authentication or task authority.
 
-    'onset' means conservative revoke signal, NOT measured speech onset.
+    'onset' means conservative revoke signal, NOT authenticated/measured speech onset.
     'transcript_partial' is review-only; no undocumented finality is inferred.
     'reset_review' clears prior consumed proposal text only on new valid input.
     """
@@ -132,6 +133,7 @@ class LiveTaskRequest:
     intent: str
     objective: str
     transcript: str
+    command_revision: int | None = None  # deliberate capture provenance, not authority
 
 
 @dataclass(frozen=True)
@@ -152,6 +154,7 @@ class _Progress:
     heard_transcript: str = ""
     transcript_at: float = 0.0
     reset_review_on_input: bool = False
+    command_revision: int | None = None
 
 
 def _failure(category, stage, message):
@@ -285,10 +288,11 @@ def _audio_module():
 class _Audio:
     """Bounded callback buffers; no blocking device reads in the async loop."""
 
-    def __init__(self, sd, stop, meter=None):
+    def __init__(self, sd, stop, meter=None, command_turn=None):
         self.sd = sd
         self.stop = stop
         self.meter = meter
+        self.command_turn = command_turn
         self.closed = threading.Event()
         self.failed = threading.Event()
         self.failure = "microphone_overflow"
@@ -306,7 +310,13 @@ class _Audio:
             return
         try:
             data=bytes(indata)
-            self.mic.put_nowait(data)
+            if self.command_turn is None:
+                self.mic.put_nowait(data)
+            else:
+                self.command_turn.capture(data)  # idle samples discarded locally
+                if self.command_turn.failed:
+                    self.failure = "command_capture"
+                    self.failed.set()
             if self.meter is not None:
                 self.meter.observe("mic",data)
         except queue.Full:
@@ -324,9 +334,14 @@ class _Audio:
         with self.lock:
             if self.closed.is_set() or self.stop.is_set():
                 return
+            if self.command_turn is not None and self.command_turn.blocks_playback():
+                self.output.clear()
+                return
             length = min(len(outdata), len(self.output))
             outdata[:length] = self.output[:length]
             del self.output[:length]
+            if length and self.command_turn is not None:
+                self.command_turn.note_playback()
             if self.meter is not None:
                 try:
                     self.meter.observe("speaker",bytes(outdata))
@@ -382,6 +397,8 @@ class _Audio:
         if len(pcm) % 2:
             raise Rejected("Live guidance received invalid audio.")
         with self.lock:
+            if self.command_turn is not None and self.command_turn.blocks_playback():
+                return
             if len(self.output) + len(pcm) > MAX_PLAYBACK_BYTES:
                 raise Rejected("Voice playback queue overflowed. Restart guidance.")
             self.output.extend(pcm)
@@ -572,14 +589,46 @@ async def _frames(ws, frame_source, stop, allow_paused_frames=False, screen_guar
         await _send_video(ws, frame, stop, screen_guard)
 
 
-async def _microphone(ws, audio, stop, progress, emit):
+async def _microphone(ws, audio, stop, progress, emit, user_event=None, command_turn=None):
     while not stop.is_set():
+        if command_turn is not None and (command_turn.failed or command_turn.closed):
+            raise _failure("command_capture", "audio", "Hold-to-command capture became unavailable. Session stopped; no command authorized.")
         if audio.failed.is_set():
+            if audio.failure == "command_capture":
+                raise _failure("command_capture", "audio", "Hold-to-command capture failed. Session stopped; no command authorized.")
             if audio.failure == "microphone_overflow":
                 raise _failure("microphone_overflow", "audio", "Microphone input overflowed. Restart guidance.")
             if audio.failure == "speaker_callback":
                 raise _failure("speaker_callback", "audio", "Speaker playback processing failed. Session stopped.")
             raise _failure("microphone_callback", "audio", "Microphone capture processing failed. Session stopped.")
+        if command_turn is not None:
+            event = command_turn.next_wire()
+            if event is None:
+                await asyncio.sleep(.01)
+                continue
+            if stop.is_set() or command_turn.failed or command_turn.closed:
+                break
+            if event.kind == "start":
+                # Local button handling independently disarms the controller;
+                # also invalidate any prior provider review before sending.
+                _revoke_early_input(stop, progress, user_event, command_turn)
+                progress.command_revision = None
+                payload = {"realtimeInput": {"activityStart": {}}}
+            elif event.kind == "end":
+                payload = {"realtimeInput": {"activityEnd": {}}}
+            elif event.kind == "audio":
+                payload = {"realtimeInput": {"audio": _blob(event.pcm, "audio/pcm;rate=16000")}}
+            else:
+                raise _failure("command_capture", "audio", "Invalid local command capture. Session stopped.")
+            if not stop.is_set() and not command_turn.failed and not command_turn.closed:
+                if await _send(ws, payload, stop):
+                    if not command_turn.sent(event):
+                        raise _failure("command_capture", "audio", "Hold-to-command capture changed. Session stopped.")
+                    if event.kind == "audio" and not progress.sent_pcm:
+                        progress.sent_pcm = True
+                        _emit(emit, "Live microphone PCM sent to Gemini.")
+            await asyncio.sleep(0)
+            continue
         try:
             pcm = audio.mic.get_nowait()
         except queue.Empty:
@@ -595,7 +644,7 @@ async def _microphone(ws, audio, stop, progress, emit):
         await asyncio.sleep(0)
 
 
-def _input_event(content, stop, progress, user_event):
+def _input_event(content, stop, progress, user_event, command_turn=None):
     """Use only documented inputTranscription, never model/output text.
 
     A provider transcript after mic PCM has been sent is a conservative
@@ -607,6 +656,12 @@ def _input_event(content, stop, progress, user_event):
     item = content.get("inputTranscription")
     if item is None:
         return
+    if command_turn is not None:
+        revision = command_turn.review_fragment(item)
+        if revision is None:
+            _revoke_early_input(stop, progress, user_event, command_turn)
+            return
+        progress.command_revision = revision
     if not isinstance(item, dict) or type(item.get("text")) is not str:
         return
     text = item["text"].strip()
@@ -660,6 +715,53 @@ def _input_event(content, stop, progress, user_event):
                        "Live input review failed. Session stopped.") from None
 
 
+def _revoke_early_input(stop, progress, user_event, command_turn=None):
+    """Documented VAD/interim/barge-in signals can revoke, never grant authority.
+
+    They may arrive out of order, contain ambient input, or be delayed. Drop
+    the prior review buffer even when a new full transcript has not arrived.
+    """
+    if user_event is None or stop.is_set() or not progress.sent_pcm:
+        return
+    if command_turn is not None:
+        command_turn.revoke_review()
+    progress.latest_transcript = progress.heard_transcript = ""
+    progress.command_revision = None
+    progress.transcript_at = 0.0
+    progress.reset_review_on_input = False
+    try:
+        user_event(LiveUserEvent("onset"))
+        if stop.is_set():
+            return
+        progress.transcript_events += 1
+        if progress.transcript_events > MAX_TRANSCRIPT_EVENTS:
+            raise _failure("transcript_limit", "stream",
+                           "Live input events exceeded the session review limit. Session stopped.")
+        user_event(LiveUserEvent("reset_review"))
+    except LiveFailure as exc:
+        if exc.category == "transcript_limit":
+            raise _failure("transcript_limit", "stream",
+                           "Live input events exceeded the session review limit. Session stopped.") from None
+        raise _failure("user_event_sink", "local", "Live input review failed. Session stopped.") from None
+    except Exception:
+        raise _failure("user_event_sink", "local", "Live input review failed. Session stopped.") from None
+
+
+def _early_input_event(obj, stop, progress, user_event, command_turn=None):
+    # Bidi reference: top-level voiceActivity, serverContent.interimInputTranscription
+    # and serverContent.interrupted are documented but not trusted task authority.
+    # ACTIVITY_END and model/output transcriptions never reveal an objective.
+    vad = obj.get("voiceActivity")
+    if isinstance(vad, dict) and vad.get("type") == "ACTIVITY_START":
+        _revoke_early_input(stop, progress, user_event, command_turn)
+    content = obj.get("serverContent")
+    if isinstance(content, dict):
+        interim = content.get("interimInputTranscription")
+        if ((isinstance(interim, dict) and type(interim.get("text")) is str
+                and interim["text"].strip()) or content.get("interrupted") is True):
+            _revoke_early_input(stop, progress, user_event, command_turn)
+
+
 def _valid_call_id(value):
     return type(value) is str and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value) is not None
 
@@ -673,6 +775,7 @@ class _TaskLane:
     pending: set[str] = field(default_factory=set)
     awaiting: set[str] = field(default_factory=set)
     wire_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    command_turn: CommandTurn | None = None
 
     def _cancel(self, call_id):
         self.awaiting.discard(call_id)
@@ -735,8 +838,10 @@ class _TaskLane:
             # One proposal per fresh, genuine input fragment, including
             # rejected proposals. Never reuse a transcript in another call.
             transcript = progress.latest_transcript
+            revision = progress.command_revision
             elapsed = time.monotonic() - progress.transcript_at
             progress.latest_transcript, progress.transcript_at = "", 0.0
+            progress.command_revision = None
             progress.reset_review_on_input = True
             if (progress.sent_pcm and transcript and 0 <= elapsed <= TASK_TRANSCRIPT_TTL
                     and isinstance(args, dict) and set(args) == {"intent", "objective"}):
@@ -744,8 +849,9 @@ class _TaskLane:
                 if (type(intent) is str and intent in TASK_INTENTS and type(objective) is str and
                         len(objective) <= MAX_TRANSCRIPT_CHARS and
                         ((intent in TASK_EMPTY_INTENTS and objective == "") or
-                         (intent not in TASK_EMPTY_INTENTS and objective.strip() and objective.isprintable()))):
-                    req = LiveTaskRequest(call_id, intent, objective, transcript)
+                         (intent not in TASK_EMPTY_INTENTS and objective.strip() and objective.isprintable()))
+                        and (self.command_turn is None or self.command_turn.claim_proposal(revision))):
+                    req = LiveTaskRequest(call_id, intent, objective, transcript, revision)
                     # Track before callback so a partially queued callback
                     # failure is still cancelled in session cleanup.
                     self.pending.add(call_id)
@@ -801,9 +907,12 @@ async def _outcomes(ws, stop, task_lane):
 
 
 
-async def _speaker(ws, audio, stop, emit, progress, user_event=None, task_lane=None):
+async def _speaker(ws, audio, stop, emit, progress, user_event=None, task_lane=None, command_turn=None):
     while not stop.is_set():
         obj = _message(await ws.recv())
+        if stop.is_set():
+            break
+        _early_input_event(obj, stop, progress, user_event, command_turn)
         if stop.is_set():
             break
         if "toolCall" in obj or "toolCallCancellation" in obj:
@@ -818,10 +927,10 @@ async def _speaker(ws, audio, stop, emit, progress, user_event=None, task_lane=N
             raise Rejected("Live guidance provider ended the connection.")
         content = obj.get("serverContent")
         if content is None:
-            continue  # e.g. usageMetadata, voiceActivity
+            continue  # e.g. usageMetadata, voiceActivity (revocation handled above)
         if not isinstance(content, dict):
             raise Rejected("Live guidance received invalid response.")
-        _input_event(content, stop, progress, user_event)
+        _input_event(content, stop, progress, user_event, command_turn)
         if stop.is_set():
             break
         if content.get("interrupted"):
@@ -856,13 +965,13 @@ async def _speaker(ws, audio, stop, emit, progress, user_event=None, task_lane=N
                     _emit(emit, "Gemini voice reply received.")
 
 
-def _setup_profile(frame, user_event, task_lane=None):
+def _setup_profile(frame, user_event, task_lane=None, command_turn=None):
     """Static local diagnostic only; never serialized to the provider."""
     return ("audio" if frame is None else "screen") + (
-        "+transcription" if user_event is not None else "") + ("+task-review" if task_lane is not None else "")
+        "+transcription" if user_event is not None else "") + ("+task-review" if task_lane is not None else "") + ("+hold-command" if command_turn is not None else "")
 
 
-async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None):
+async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None):
     if stop.is_set():
         return
     stage = "connect"
@@ -872,7 +981,7 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                 return
             stage = "setup"
             _emit(emit, "Gemini Live socket connected. Waiting for model setup.")
-            _emit(emit, "Gemini Live setup profile: " + _setup_profile(frame, user_event, task_lane) + ".")
+            _emit(emit, "Gemini Live setup profile: " + _setup_profile(frame, user_event, task_lane, command_turn) + ".")
             setup = {
                 "model": "models/" + model,
                 "generationConfig": {"responseModalities": ["AUDIO"]},
@@ -892,6 +1001,10 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                 # the provider's documented default activity detection.
                 setup["realtimeInputConfig"] = {
                     "turnCoverage": "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO"}
+            if command_turn is not None:
+                # Public Bidi manual VAD: bracket local deliberate hold;
+                # do not upload idle microphone or infer speaker authority.
+                setup.setdefault("realtimeInputConfig", {})["automaticActivityDetection"] = {"disabled": True}
             await _send(ws, {"setup": setup}, stop)
             async with asyncio.timeout(SETUP_TIMEOUT_SECONDS):
                 ack = _message(await ws.recv(), stage="setup")
@@ -904,7 +1017,7 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
             stage = "audio"
             # Open devices only after provider acknowledges setup. Do not send
             # an approved image if the actual audio devices cannot be opened.
-            audio = _Audio(sd, stop, meter)
+            audio = _Audio(sd, stop, meter, command_turn)
             workers = []
             try:
                 audio.open()
@@ -927,8 +1040,8 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                     _emit(emit, "Live guidance active: microphone opened; one approved app image sent.")
                 if stop.is_set():
                     return
-                workers = [asyncio.create_task(_microphone(ws, audio, stop, progress, emit)),
-                           asyncio.create_task(_speaker(ws, audio, stop, emit, progress, user_event, task_lane))]
+                workers = [asyncio.create_task(_microphone(ws, audio, stop, progress, emit, user_event, command_turn)),
+                           asyncio.create_task(_speaker(ws, audio, stop, emit, progress, user_event, task_lane, command_turn))]
                 if task_lane is not None and task_lane.outcome is not None:
                     workers.append(asyncio.create_task(_outcomes(ws, stop, task_lane)))
                 if frame_source is not None:
@@ -944,13 +1057,13 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                 if workers:
                     await asyncio.gather(*workers, return_exceptions=True)
     except LiveFailure as exc:
-        exc.profile = _setup_profile(frame, user_event, task_lane)
+        exc.profile = _setup_profile(frame, user_event, task_lane, command_turn)
         raise
     except Rejected:
         raise
     except Exception as exc:
         failure = _transport_failure(exc, stage)
-        failure.profile = _setup_profile(frame, user_event, task_lane)
+        failure.profile = _setup_profile(frame, user_event, task_lane, command_turn)
         raise failure from None
 
 
@@ -961,9 +1074,9 @@ async def _stopper(stop, seconds):
         await asyncio.sleep(0.02)
 
 
-async def _run(model, frame, key, stop, emit, seconds, sd, frame_source, meter=None, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None):
+async def _run(model, frame, key, stop, emit, seconds, sd, frame_source, meter=None, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None):
     progress = _Progress()
-    session = asyncio.create_task(_session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event, allow_paused_frames, screen_guard, task_lane))
+    session = asyncio.create_task(_session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event, allow_paused_frames, screen_guard, task_lane, command_turn))
     watcher = asyncio.create_task(_stopper(stop, seconds))
     try:
         done, _ = await asyncio.wait((session, watcher),
@@ -974,6 +1087,8 @@ async def _run(model, frame, key, stop, emit, seconds, sd, frame_source, meter=N
         session.cancel()
         watcher.cancel()
         await asyncio.gather(session, watcher, return_exceptions=True)
+        if command_turn is not None:
+            command_turn.close()
         if task_lane is not None:
             task_lane.close()
     if not stop.is_set():
@@ -1000,7 +1115,8 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
              screen_guard: Callable[[bytes], bool] | None = None,
              task_request: Callable[[LiveTaskRequest], bool] | None = None,
              task_cancel: Callable[[str], None] | None = None,
-             task_outcome: Callable[[], LiveTaskOutcome | None] | None = None) -> None:
+             task_outcome: Callable[[], LiveTaskOutcome | None] | None = None,
+             command_turn: CommandTurn | None = None) -> None:
     """Run on a worker thread, after explicit one-session remote/media consent.
 
     Optional user_event additionally requires explicit transcription consent.
@@ -1013,6 +1129,12 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
     These callbacks are nonblocking; request returns True only after queuing
     explicit human review. Cancellation invalidates pending review; it must not
     attempt to undo already completed actions. No native tools are exposed.
+    Optional command_turn is the explicitly locally initiated hold-to-command
+    capture profile. Only owner UI button callbacks may call press/release;
+    only held PCM is uploaded via manual VAD. Missing/mismatched provider audio
+    offsets cannot produce a task proposal. The transcript remains review-only:
+    no authenticated speaker/finality or authorization is inferred. Controller
+    must independently check command revision and obtain exact action scope.
     Optional task_outcome additionally requires explicit consent to share only
     the matching call id and bounded terminal status. Its nonblocking source
     is trusted controller output: completed only for verified native receipt.
@@ -1042,56 +1164,63 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
     stream opening may delay worker exit; an in-flight message cannot be
     recalled. Free-tier provider policies apply; no local recordings or logs.
     """
-    if stop.is_set():
+    try:
+        if stop.is_set():
+            _emit(emit, "Live guidance stopped.")
+            return
+        if user_event is not None and not callable(user_event):
+            raise _failure("user_event_sink", "local", "A valid input review callback is required.")
+        if task_request is not None or task_cancel is not None or task_outcome is not None:
+            if (not callable(task_request) or not callable(task_cancel) or not callable(user_event)
+                    or (task_outcome is not None and not callable(task_outcome))):
+                raise _failure("task_review_sink", "local", "Task review requires explicit input, review and cancellation callbacks.")
+        if command_turn is not None and (type(command_turn) is not CommandTurn or command_turn.closed
+                or not callable(task_request) or not callable(task_cancel) or not callable(user_event)):
+            raise _failure("command_capture", "local", "Hold-to-command requires the actual scoped local review callbacks.")
+        task_lane = _TaskLane(task_request, task_cancel, task_outcome, command_turn=command_turn) if task_request is not None else None
+        if screen_guard is not None and (frame is None or not callable(screen_guard)):
+            raise _failure("screen_scope", "local", "Screen authorization guard requires an approved image.")
+        if type(allow_paused_frames) is not bool or (allow_paused_frames and (frame is None or not callable(frame_source))):
+            raise _failure("screen_scope", "local", "Paused screen updates require an approved app image and source.")
+        cap = MAX_AUDIO_SECONDS if frame is None else MAX_SCREEN_SECONDS
+        if type(seconds) is not int or not 1 <= seconds <= cap:
+            raise _failure("duration", "local", f"Live guidance duration must be 1–{cap} seconds for this mode.")
+        if model != MODEL:
+            raise _failure("model_access", "local", "Live guidance supports only gemini-live-1.")
+        if frame_source is not None:
+            if frame is None or not callable(frame_source):
+                raise Rejected("Live screen updates require an approved initial app image; voice-only cannot share images.")
+            # Fast preflight prevents an unnecessary provider connection while a
+            # previous capture is blocked. _capture_frame additionally acquires
+            # the slot atomically to close a race between concurrent sessions.
+            if _FRAME_SLOT.locked() and not allow_paused_frames:
+                raise Rejected("A previous live screen capture is still running. Session stopped.")
+        if frame is not None:
+            _validate_png(frame)
+        key = os.environ.get("GEMINI_API_KEY")
+        if not key or not key.strip():
+            raise _failure("missing_key", "local", "Set GEMINI_API_KEY before using live guidance.")
+        if len(key) > 512 or not key.isascii() or any(ch.isspace() or not ch.isprintable() for ch in key):
+            raise _failure("key_format", "local", "Gemini API key contains invalid formatting. Re-enter it privately.")
+        try:
+            from websockets.asyncio.client import connect  # noqa: F401
+        except (ImportError, OSError):
+            raise _failure("transport_dependency", "local",
+                           "Live WebSocket dependency is missing. Reinstall the official Aero package.") from None
+        try:
+            sd = _audio_module()
+        except (ImportError, OSError):
+            raise _failure("audio_dependency", "local",
+                           "Live audio support is unavailable. Reinstall Aero and check Windows audio support.") from None
+        _emit(emit, "Connecting to Gemini Live. Stop cancels this session.")
+        try:
+            asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source, meter, user_event, allow_paused_frames, screen_guard, task_lane, command_turn))
+        except Rejected:
+            raise
+        except Exception:
+            # Never reveal raw provider error, URL, header, frame, mic or audio bytes.
+            raise _failure("internal", "local", "Live guidance failed locally. Session stopped.") from None
         _emit(emit, "Live guidance stopped.")
-        return
-    if user_event is not None and not callable(user_event):
-        raise _failure("user_event_sink", "local", "A valid input review callback is required.")
-    if task_request is not None or task_cancel is not None or task_outcome is not None:
-        if (not callable(task_request) or not callable(task_cancel) or not callable(user_event)
-                or (task_outcome is not None and not callable(task_outcome))):
-            raise _failure("task_review_sink", "local", "Task review requires explicit input, review and cancellation callbacks.")
-    task_lane = _TaskLane(task_request, task_cancel, task_outcome) if task_request is not None else None
-    if screen_guard is not None and (frame is None or not callable(screen_guard)):
-        raise _failure("screen_scope", "local", "Screen authorization guard requires an approved image.")
-    if type(allow_paused_frames) is not bool or (allow_paused_frames and (frame is None or not callable(frame_source))):
-        raise _failure("screen_scope", "local", "Paused screen updates require an approved app image and source.")
-    cap = MAX_AUDIO_SECONDS if frame is None else MAX_SCREEN_SECONDS
-    if type(seconds) is not int or not 1 <= seconds <= cap:
-        raise _failure("duration", "local", f"Live guidance duration must be 1–{cap} seconds for this mode.")
-    if model != MODEL:
-        raise _failure("model_access", "local", "Live guidance supports only gemini-live-1.")
-    if frame_source is not None:
-        if frame is None or not callable(frame_source):
-            raise Rejected("Live screen updates require an approved initial app image; voice-only cannot share images.")
-        # Fast preflight prevents an unnecessary provider connection while a
-        # previous capture is blocked. _capture_frame additionally acquires
-        # the slot atomically to close a race between concurrent sessions.
-        if _FRAME_SLOT.locked() and not allow_paused_frames:
-            raise Rejected("A previous live screen capture is still running. Session stopped.")
-    if frame is not None:
-        _validate_png(frame)
-    key = os.environ.get("GEMINI_API_KEY")
-    if not key or not key.strip():
-        raise _failure("missing_key", "local", "Set GEMINI_API_KEY before using live guidance.")
-    if len(key) > 512 or not key.isascii() or any(ch.isspace() or not ch.isprintable() for ch in key):
-        raise _failure("key_format", "local", "Gemini API key contains invalid formatting. Re-enter it privately.")
-    try:
-        from websockets.asyncio.client import connect  # noqa: F401
-    except (ImportError, OSError):
-        raise _failure("transport_dependency", "local",
-                       "Live WebSocket dependency is missing. Reinstall the official Aero package.") from None
-    try:
-        sd = _audio_module()
-    except (ImportError, OSError):
-        raise _failure("audio_dependency", "local",
-                       "Live audio support is unavailable. Reinstall Aero and check Windows audio support.") from None
-    _emit(emit, "Connecting to Gemini Live. Stop cancels this session.")
-    try:
-        asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source, meter, user_event, allow_paused_frames, screen_guard, task_lane))
-    except Rejected:
-        raise
-    except Exception:
-        # Never reveal raw provider error, URL, header, frame, mic or audio bytes.
-        raise _failure("internal", "local", "Live guidance failed locally. Session stopped.") from None
-    _emit(emit, "Live guidance stopped.")
+    finally:
+        if type(command_turn) is CommandTurn:
+            command_turn.close()

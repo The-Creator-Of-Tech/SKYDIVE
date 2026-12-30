@@ -5,12 +5,23 @@ from time import monotonic
 import sys
 import threading
 
+# Meter work is bounded independently of transport/audio playback. A large
+# valid chunk only contributes its freshest samples; no PCM is retained.
+MAX_METER_BYTES = 128 * 1024
+
+
 def pcm_level(pcm):
     """Actual signed little-endian PCM16 RMS, normalized to [0,1]."""
-    if not isinstance(pcm,(bytes,bytearray,memoryview)) or not pcm or len(pcm)%2:
+    if not isinstance(pcm, (bytes, bytearray, memoryview)):
         return 0.0
-    data=array("h")
-    data.frombytes(bytes(pcm))
+    try:
+        raw = memoryview(pcm).cast("B")
+        if not raw or len(raw) % 2:
+            return 0.0
+        data = array("h")
+        data.frombytes(raw[-MAX_METER_BYTES:])
+    except (TypeError, ValueError, BufferError):
+        return 0.0
     if sys.byteorder!="little":
         data.byteswap()
     return min(1.,sqrt(sum(float(sample)*sample for sample in data)/len(data))/32768)

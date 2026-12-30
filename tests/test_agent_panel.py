@@ -87,3 +87,12 @@ class AgentPanelTests(unittest.TestCase):
         args=c.agent_panel.ask.call_args.kwargs
         self.assertEqual(args["expected_voice_revision"],proposal.voice_revision)
         self.assertTrue(args["consent_guard"]())
+
+    def test_model_draft_only_copies_into_local_review_box(self):
+        from skydive_assist.agent_native import LiteralEditTarget
+        p=self.panel(); p.target=object.__new__(LiteralEditTarget)
+        p.pending_draft="Unverified model draft\nReview this exact body"
+        p.literal_input=Mock()
+        self.assertTrue(p.use_draft())
+        p.literal_input.insert.assert_called_once_with("1.0",p.pending_draft)
+        p.controller._start.assert_not_called()  # no model-text desktop input

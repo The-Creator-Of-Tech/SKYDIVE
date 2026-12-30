@@ -1,7 +1,7 @@
 import threading
 import unittest
 from unittest.mock import Mock
-from skydive_assist.desktop_app import _request_selected_activation
+from skydive_assist.desktop_app import _request_selected_activation,_request_scoped_activation
 from skydive_assist.session import Rejected
 
 class ActivationTests(unittest.TestCase):
@@ -41,3 +41,28 @@ class ActivationTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             _request_selected_activation(target,stop,lambda:10,lambda _:123,activate,123)
         activate.assert_not_called()
+
+class ScopedActivationTests(unittest.TestCase):
+    def pair(self):
+        a=Mock(); b=Mock(); a.identity.hwnd=41; b.identity.hwnd=42
+        a._window.return_value=41; b._window.return_value=42
+        return a,b
+    def test_exact_distinct_app_activation_verified(self):
+        a,b=self.pair(); fg=[41]; act=Mock(side_effect=lambda hwnd:fg.__setitem__(0,hwnd))
+        self.assertTrue(_request_scoped_activation(a,b,threading.Event(),lambda:fg[0],act,lambda:True))
+        act.assert_called_once_with(42)
+    def test_stop_or_third_window_never_requests_switch(self):
+        for cancelled in (False,True):
+            a,b=self.pair(); stop=threading.Event();act=Mock()
+            if cancelled: stop.set()
+            self.assertFalse(_request_scoped_activation(a,b,stop,lambda:41 if cancelled else 99,act,lambda:True))
+            act.assert_not_called()
+    def test_changed_target_rejects_without_activation(self):
+        a,b=self.pair(); b._window.return_value=99;act=Mock()
+        with self.assertRaises(Rejected):
+            _request_scoped_activation(a,b,threading.Event(),lambda:41,act,lambda:True)
+        act.assert_not_called()
+    def test_unrelated_foreground_after_request_never_success(self):
+        a,b=self.pair(); fg=[41];act=Mock(side_effect=lambda hwnd:fg.__setitem__(0,99))
+        self.assertFalse(_request_scoped_activation(a,b,threading.Event(),lambda:fg[0],act,lambda:True))
+        act.assert_called_once_with(42)

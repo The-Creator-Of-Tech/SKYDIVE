@@ -150,6 +150,32 @@ def _rect(hwnd):
     return (rect.left, rect.top, rect.right, rect.bottom)
 
 
+class PopupRevealRejected(Rejected):
+    """Fixed reveal stage, never raw window/provider data."""
+    def __init__(self, stage):
+        if stage not in ("SHOW-API", "SHOW-READBACK"):
+            raise ValueError("Unknown popup reveal stage.")
+        self.stage = stage
+        super().__init__("GUIDE-" + stage + ": Native nonactivating popup reveal could not be verified.")
+
+
+def _show_verified_topmost(hwnd, bounds, foreground):
+    """One native nonactivating reveal, followed by exact HWND readback.
+
+    Do not require final visible Z-order state of a still-hidden popup;
+    callers validate their selected-target identity/occlusion before and
+    immediately after this operation.
+    """
+    left, top, right, bottom = bounds
+    if not _SetWindowPos(hwnd, native.HWND(-1), left, top, right-left,
+                         bottom-top, SWP_NOACTIVATE | SWP_SHOWWINDOW):
+        raise PopupRevealRejected("SHOW-API")
+    if (not native.IsWindowVisible(hwnd) or _rect(hwnd) != bounds
+            or _GetWindowLong(hwnd, -20) & EX_STYLES != EX_STYLES
+            or native.GetForegroundWindow() != foreground):
+        raise PopupRevealRejected("SHOW-READBACK")
+
+
 def _clear_z_order(target_hwnd, bounds, popup=None):
     # Conservative check of only bounds of windows above the selected target.
     # Never inspect any other window's title, text, identity, or pixels.

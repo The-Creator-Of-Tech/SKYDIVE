@@ -159,7 +159,7 @@ review is required. Physical Windows acceptance and actual provider access
 are still separate gates; see [Stop/consent regression](docs/STOP-CONSENT-038.md).
 
 
-## General semantic agent development checkpoint
+## Historical general semantic agent development checkpoint (v0.4.0-dev)
 
 The isolated development branch introduces a different, dynamic architecture
 instead of another fixed task-command list. In regular Controls choose
@@ -188,3 +188,45 @@ not an autonomous arbitrary spoken task. See [architecture and acceptance
 scope](docs/GENERAL-AGENT-DEVELOPMENT.md). This branch is development only;
 separate production readiness, physical app and provider acceptance remain
 unverified.
+
+
+## Scoped desktop action engine development (v0.4.1-dev)
+
+The separate action-engine branch broadens the reusable native action and task
+contract without creating arbitrary model-controlled operating-system access.
+Choose **Dynamic scoped desktop agent** from regular Controls/Target. Inspect
+a local ordinary-window preview; optionally pin up to three more separately
+reviewed windows, then choose a finite shared task budget (up to 64 operations
+and 1800 seconds) and one explicit objective. Only the exact granted existing
+normal-integrity windows can be activated; never an arbitrary program or window.
+The first fresh image of each window must match its approved local preview.
+
+The independent planner/broker now supports verified UIA focus, selection,
+expand/collapse, scroll, and bounded read-only state wait. In verified ordinary
+contexts, separately reviewed toggle, pointer movement, and a physical single
+left-click are offered only for exact observed eligible controls and expected
+state transitions. Unfamiliar installed ordinary applications can opt in to
+structural operations only, with human review of **every** native action and a
+fresh exact image before dispatch. No generic unknown-effect button click,
+right/double click, drag, keyboard shortcuts, arbitrary typing, system command,
+sensitive/account or irreversible action authority is granted.
+
+Optional local draft mode permits bounded unverified model working notes across
+approved app observations and a local text preview. Review and edit a generated
+draft, select/capture a verified fresh blank Notepad, copy the draft into its
+local exact-literal box, and separately authorize the write. Independent native
+length/hash proof is required. Model notes are **not** verified facts and are
+never native input. No unrestricted general document editing or automatic Save
+As in this lane (previous exact Notepad save adapters remain separate).
+
+Optional **Hold to command** Live mode sends only local PCM captured while you
+explicitly hold its visible control. Idle microphone samples are discarded
+locally. Actual provider input offsets must match the deliberate capture and
+revision; overlapping playback, stale or ambiguous input, missing offsets, and
+late fragments reject. Local review of the exact spoken objective is still
+required before action. Continuous conversational Live remains separate. No
+provider credentials, audio hardware or real end-to-end voice acceptance was
+available in this development environment.
+
+See [scope, verification and native regression analysis](docs/SCOPED-ACTION-ENGINE.md).
+This is a development branch, **not a production release or a full parity claim**.

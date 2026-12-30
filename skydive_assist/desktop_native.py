@@ -513,6 +513,17 @@ def launch_fresh_app(app, cancel=None):
     _default_desktop()
     if app == "notepad":
         return _launch_notepad(cancel, require_launch)
+    # Direct Popen inherits the caller's token. We never lower privileges
+    # or manipulate security boundaries to force native eligibility.
+    # Reject an ineligible elevated caller before starting an isolated
+    # browser/profile rather than leaving an unusable child after timeout.
+    # Child token/session/path are still independently checked afterwards.
+    try:
+        checks._check_token(checks._GetCurrentProcess())
+    except Rejected:
+        raise Rejected("CHROME-LAUNCH-TOKEN: Start the assistant as the ordinary Windows user. "
+                       "Direct isolated Chrome launch cannot inherit an elevated or unsupported token.") from None
+    require_launch()
     candidates = [candidate for candidate in sorted(_chrome_paths()) if os.path.isfile(candidate)]
     if not candidates:
         raise Rejected("An ordinary installed Google Chrome executable was not found.")

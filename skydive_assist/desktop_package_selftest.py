@@ -108,6 +108,10 @@ def run_selftest(directory_value):
         if not root.winfo_viewable() or not controller.panel_native_button.winfo_viewable():
             raise Rejected("Regular accessible controls and local task test button did not become visible.")
         report["checks"].append("actual regular accessible controls and local diagnostic button visible")
+        if (not controller.panel_command_button.winfo_viewable() or not controller.panel_command_button.instate(["disabled"])
+                or controller.command_turn is not None):
+            raise Rejected("Optional command-turn control was not visible and disabled before explicit Live consent.")
+        report["checks"].append("actual optional hold-to-command button visible but disabled, no gate or microphone initialized")
         if not controller.panel_semantic_button.winfo_viewable():
             raise Rejected("Actual read-only explorer entry is not visible.")
         controller.panel_semantic_button.invoke()
@@ -124,11 +128,15 @@ def run_selftest(directory_value):
         root.update()
         agent=controller.agent_panel
         if (not agent or not agent.window.winfo_viewable() or agent.target is not None
-                or agent.frame is not None or not agent.ask_button.instate(["disabled"])):
+                or agent.frame is not None or not agent.ask_button.instate(["disabled"])
+                or agent.pinned or agent.budget_var.get()!="8" or agent.ttl_var.get()!="120"
+                or agent.review_unknown.get() or agent.review_effects.get() or agent.draft_mode.get()
+                or not agent.draft_button.instate(["disabled"])):
             raise Rejected("Actual agent UI did not open in no-target/no-dispatch state.")
         agent.close()
         root.update()
         report["checks"].append("actual dynamic navigation agent opens with no selected target and no action authority")
+        report["checks"].append("actual scoped multi-app agent defaults: no pinned apps, finite budget, conditional extra review/draft off")
 
         report["checks"].append("actual ordinary read-only explorer opens locally with no selected image and provider submission disabled")
         controller.show_bar()

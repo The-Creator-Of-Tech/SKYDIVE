@@ -5,6 +5,7 @@ on:
       - main
       - windows-live-concurrent-candidate-20261230
       - windows-general-agent-development-20261230
+      - windows-general-action-engine-20261230
   pull_request:
   workflow_dispatch:
 permissions:

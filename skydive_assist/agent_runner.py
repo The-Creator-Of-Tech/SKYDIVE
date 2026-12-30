@@ -11,7 +11,9 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
     The network call may be in flight at Stop; no later dispatch is allowed.
     """
     from .agent_session import PolicyBroker,NextAction,StaleObservation,same_observation,MAX_AGE
-    if type(broker) is not PolicyBroker:
+    from .agent_task import AgentTaskRouter
+    multi=type(broker) is AgentTaskRouter
+    if type(broker) is not PolicyBroker and not multi:
         raise Rejected("AGENT: A scoped policy broker is required.")
     def guard():
         try:
@@ -33,7 +35,11 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
             if time.monotonic()-broker.scope.authorized_at>broker.scope.ttl_seconds:
                 raise Rejected("AGENT: Session time elapsed.")
             emit("thinking","Planning one semantic operation on the reviewed app.",current)
-            proposal=planner(broker.scope,current,remote_consent=True,progress=tuple(progress),guard_ok=guard)
+            kwargs={"remote_consent":True,"progress":tuple(progress),"guard_ok":guard}
+            if multi:
+                kwargs.update(app_choices=broker.app_choices,active_app=broker.active_grant,remaining_actions=broker.remaining_actions,
+                              allow_draft=broker.allow_draft,working_notes=broker.working_notes)
+            proposal=planner(broker.scope,current,**kwargs)
             require()
             if time.monotonic()-current.captured_at>MAX_AGE:
                 stale+=1
@@ -54,22 +60,41 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True):
                 current=broker.observe()
                 emit("capturing","App changed before dispatch; replanning on current evidence.",current)
                 continue
-            if guard_ok() is not True:
-                raise Rejected("AGENT: Scope stopped before delivery of native receipt.")
+            require()  # cancellation also gates verified receipt delivery
             current=receipt.observation
+            if multi and proposal.kind=="note":
+                emit("capturing","Collected bounded unverified model working note for this task (no native input).",current)
+                if receipt.action_count>=broker.scope.max_actions:
+                    emit("paused","Task step budget reached; working notes were not verified as results.",current)
+                    return False
+                continue
+            if multi and proposal.kind=="draft":
+                require()
+                emit("draft",proposal.text,current)
+                return False  # a local untrusted text preview is never executed or verified completion
             if proposal.kind in ("done","guide"):
                 if receipt.completed:
                     emit("idle","Independent observable goal verified.",current)
+                    require()
                     return True
                 emit("paused","Review actual state: "+proposal.text,current)
+                return False
+            if receipt.needs_review and not receipt.verified:
+                emit("paused","No independently verified state change. Review the visible result; no further operation authorized.",current)
                 return False
             if not receipt.verified:
                 raise Rejected("AGENT: Native effect was not independently verified.")
             progress.append({"kind":proposal.kind,"control":proposal.control_id,
-                             "expected":proposal.expected,"verified":True})
-            emit("capturing","Native semantic operation independently verified: "+proposal.kind,current)
+                             "expected":proposal.expected,"verified":True,
+                             "native_dispatched":getattr(receipt,"native_dispatched",True)})
+            label=("Observed app-state transition (no native input): " if proposal.kind=="wait" else
+                   "Exact authorized app switch independently verified: " if proposal.kind=="switch" else
+                   "Native semantic operation independently verified: ")
+            emit("capturing",label+proposal.kind,current)
             if receipt.completed:
+                require()
                 emit("idle","Actual authorized literal readback verified; no post-edit image sent." if proposal.kind=="edit" else "Independently specified observable goal verified.",current)
+                require()
                 return True
             if receipt.action_count>=broker.scope.max_actions:
                 emit("paused","Bounded session used all steps; verified actions recorded. Review result.",current)

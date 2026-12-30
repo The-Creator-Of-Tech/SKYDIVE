@@ -71,6 +71,19 @@ class DesktopNativeBoundaryTests(unittest.TestCase):
             windows.assert_not_called()
             popen.assert_not_called()
 
+    def test_elevated_chrome_caller_rejected_before_profile_or_process(self):
+        with patch.object(adapter.native,"ensure_windows"), patch.object(adapter,"_default_desktop"), patch.object(
+                adapter.checks,"_GetCurrentProcess",return_value=99,create=True), patch.object(
+                adapter.checks,"_check_token",side_effect=Rejected("Elevated applications are not supported.")) as token, patch.object(
+                adapter.tempfile,"mkdtemp") as profile, patch.object(adapter.subprocess,"Popen") as popen, patch.object(
+                adapter,"_chrome_paths") as paths:
+            with self.assertRaisesRegex(Rejected,"CHROME-LAUNCH-TOKEN"):
+                launch_fresh_app("chrome")
+            token.assert_called_once_with(99)
+            paths.assert_not_called()
+            profile.assert_not_called()
+            popen.assert_not_called()
+
     def test_cancelled_notepad_launch_never_opens_app(self):
         cancel=threading.Event()
         cancel.set()

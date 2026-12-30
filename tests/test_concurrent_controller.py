@@ -63,6 +63,35 @@ class ConcurrentControllerTests(unittest.TestCase):
         c.submit.assert_called_once_with("new objective")
         self.assertFalse(c.use_heard())
         self.assertTrue(c.action_lease.cancel.is_set())
+    def test_deliberate_hold_revokes_even_when_recent_playback_refuses_capture(self):
+        from skydive_assist.command_turn import CommandTurn
+        c=self.controller(); c.command_turn=CommandTurn(); c.command_turn.note_playback()
+        c._command_press()
+        self.assertTrue(c.action_lease.cancel.is_set())
+        self.assertFalse(c.media_lease.cancel.is_set())
+        self.assertIsNone(c.command_revision)
+        c.submit.assert_not_called()
+
+    def test_deliberate_turn_requires_matching_locally_claimed_revision_and_human_review(self):
+        from skydive_assist.command_turn import CommandTurn
+        from skydive_assist.live_guidance import LiveTaskRequest
+        c=self.controller(); c.command_turn=CommandTurn()
+        c._command_press(); rev=c.command_revision; self.assertIsInstance(rev,int)
+        c.command_turn.capture(bytes(640))
+        c._command_release()
+        while (event:=c.command_turn.next_wire()) is not None:
+            self.assertTrue(c.command_turn.sent(event))
+        self.assertEqual(c.command_turn.review_fragment({"text":"Open Chrome","startOffset":"0s","endOffset":"0.02s"}),rev)
+        self.assertTrue(c.command_turn.claim_proposal(rev))
+        c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial","Open Chrome"))
+        self.assertFalse(c._on_task_request(c.media_lease,LiveTaskRequest("wrong","open_chrome","","Open Chrome")))
+        req=LiveTaskRequest("actual","open_chrome","","Open Chrome",rev)
+        self.assertTrue(c._on_task_request(c.media_lease,req)); proposal=c.proposal
+        c.submit.assert_not_called()
+        self.assertTrue(c._proposal_current(proposal))
+        c._command_press() # exact old command review revoked by local redirection
+        self.assertFalse(c._proposal_current(proposal)); c.submit.assert_not_called()
+
     def test_tool_proposal_requires_actual_transcript_and_user_click(self):
         from skydive_assist.live_guidance import LiveTaskRequest
         c=self.controller()
@@ -82,6 +111,52 @@ class ConcurrentControllerTests(unittest.TestCase):
         c._begin_proposed_task.assert_called_once()
         self.assertEqual(c._begin_proposed_task.call_args.args[0].request,req)
         c.submit.assert_not_called()
+    def test_provider_cancel_between_final_review_and_start_never_dispatches(self):
+        from unittest.mock import patch
+        from skydive_assist.live_guidance import LiveTaskRequest
+        c=self.controller();c.closing=False;c.media_target=None;c._revoke_screen=Mock()
+        c.coordinator.finish(c.action_lease)
+        req=LiveTaskRequest("cancel-race","open_chrome","","Open Chrome")
+        c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial",req.transcript))
+        self.assertTrue(c._on_task_request(c.media_lease,req)); proposal=c.proposal
+        dispatched=[]
+        def launch(*,consent_guard):
+            self.assertTrue(consent_guard())
+            c._on_task_cancel(c.media_lease,req.call_id)
+            self.assertFalse(consent_guard())
+            return c._start("launch",lambda *_:dispatched.append(True),"acting","test","local")
+        c._confirm_launch_chrome=launch
+        with patch("skydive_assist.desktop_app.DesktopController._start") as base:
+            self.assertFalse(c._begin_proposed_task(proposal))
+            base.assert_not_called()
+        self.assertEqual(dispatched,[])
+
+    def test_provider_cancel_after_lease_binding_before_worker_never_dispatches(self):
+        from unittest.mock import patch
+        from skydive_assist.live_guidance import LiveTaskRequest
+        c=self.controller();c.closing=False;c.media_target=None;c._revoke_screen=Mock()
+        c.coordinator.finish(c.action_lease)
+        req=LiveTaskRequest("lease-race","open_chrome","","Open Chrome")
+        c._on_user_event(c.media_lease,LiveUserEvent("transcript_partial",req.transcript))
+        self.assertTrue(c._on_task_request(c.media_lease,req)); proposal=c.proposal
+        dispatched=[]; queued=[]
+        def launch(*,consent_guard):
+            self.assertTrue(consent_guard())
+            return c._start("launch",lambda *_:dispatched.append(True),"acting","test","local")
+        c._confirm_launch_chrome=launch
+        def delayed_start(self,kind,fn,phase,message,privacy,**kw):
+            queued.append(fn)
+            return True
+        with patch("skydive_assist.desktop_app.DesktopController._start",delayed_start):
+            self.assertTrue(c._begin_proposed_task(proposal))
+        self.assertIsNone(c.scope_task_call)
+        self.assertEqual(c.active_task_call,req.call_id)
+        c._on_task_cancel(c.media_lease,req.call_id)
+        self.assertTrue(c.action_lease.cancel.is_set())
+        queued[0](c.action_lease.cancel,c.generation)
+        self.assertEqual(dispatched,[])
+        self.assertIsNone(c.active_task_call)
+
     def test_stale_cancelled_proposal_cannot_authorize(self):
         from skydive_assist.live_guidance import LiveTaskRequest
         c=self.controller()

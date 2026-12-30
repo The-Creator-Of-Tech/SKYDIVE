@@ -115,14 +115,15 @@ class Transport:
 
 
 class LiveGuidanceTests(unittest.TestCase):
-    def invoke(self, transport, sd, stop, emit, seconds=1, frame_source=None, frame=FRAME, user_event=None, allow_paused_frames=False, screen_guard=None, task_request=None, task_cancel=None, task_outcome=None):
+    def invoke(self, transport, sd, stop, emit, seconds=1, frame_source=None, frame=FRAME, user_event=None, allow_paused_frames=False, screen_guard=None, task_request=None, task_cancel=None, task_outcome=None, command_turn=None):
         with patch.dict("os.environ", {"GEMINI_API_KEY": KEY}, clear=True), \
                 patch.object(live, "_audio_module", return_value=sd), \
                 patch.object(live, "_connect", return_value=transport) as connect:
             live.run_live(live.MODEL, frame, stop, emit.append, seconds=seconds,
                           frame_source=frame_source, user_event=user_event,
                           allow_paused_frames=allow_paused_frames, screen_guard=screen_guard,
-                          task_request=task_request, task_cancel=task_cancel, task_outcome=task_outcome)
+                          task_request=task_request, task_cancel=task_cancel, task_outcome=task_outcome,
+                          command_turn=command_turn)
         connect.assert_called_once_with(KEY)
 
     def test_success_uses_one_approved_png_real_pcm_protocol_and_closes(self):
@@ -223,6 +224,63 @@ class LiveGuidanceTests(unittest.TestCase):
         stop.set()
         live._input_event(valid, stop, progress, user.append)
         self.assertEqual(len(user), 2)
+
+    def test_documented_early_voice_signals_revoke_prior_review_only(self):
+        stop, user = threading.Event(), []
+        progress = live._Progress(sent_pcm=True, latest_transcript="old task",
+                                  heard_transcript="old task", transcript_at=time.monotonic())
+        for obj in (
+            {"voiceActivity": {"type": "ACTIVITY_START"}},
+            {"serverContent": {"interimInputTranscription": {"text": "new task"}}},
+            {"serverContent": {"interrupted": True}},
+        ):
+            live._early_input_event(obj, stop, progress, user.append)
+            self.assertEqual(progress.latest_transcript, "")
+            self.assertEqual(progress.heard_transcript, "")
+            self.assertEqual(progress.transcript_at, 0.0)
+        self.assertEqual(user, [live.LiveUserEvent("onset"), live.LiveUserEvent("reset_review")] * 3)
+        before = list(user)
+        for obj in (
+            {"voiceActivity": {"type": "ACTIVITY_END"}},
+            {"serverContent": {"outputTranscription": {"text": "open chrome"}}},
+            {"serverContent": {"interrupted": "true"}},
+        ):
+            live._early_input_event(obj, stop, progress, user.append)
+        self.assertEqual(user, before)
+        live._input_event({"inputTranscription": {"text": "new request"}}, stop, progress, user.append)
+        self.assertEqual(progress.latest_transcript, "new request")
+
+    def test_correction_signal_invalidates_stale_tool_before_next_transcript(self):
+        stop, sd, events, user, proposals, cancelled = threading.Event(), FakeSD(), [], [], [], []
+        class Corrected(Transport):
+            n = 0
+            async def recv(self):
+                if not self.ack_sent:
+                    return await super().recv()
+                while not any("audio" in m.get("realtimeInput", {}) for m in self.sent):
+                    await asyncio.sleep(.005)
+                messages = [
+                    {"serverContent": {"inputTranscription": {"text": "Open Chrome"}}},
+                    {"voiceActivity": {"type": "ACTIVITY_START"}},
+                    {"serverContent": {"interimInputTranscription": {"text": "Stop"}}},
+                    {"toolCall": {"functionCalls": [{"id": "stale", "name": live.TASK_NAME,
+                        "args": {"intent": "open_chrome", "objective": ""}}]}},
+                    {"serverContent": {"inputTranscription": {"text": "Open Notepad"}}},
+                    {"toolCall": {"functionCalls": [{"id": "current", "name": live.TASK_NAME,
+                        "args": {"intent": "open_notepad", "objective": ""}}]}},
+                ]
+                if self.n < len(messages):
+                    value = messages[self.n]; self.n += 1
+                    return json.dumps(value)
+                return await super().recv()
+        transport = Corrected(stop, sd)
+        self.invoke(transport, sd, stop, events, frame=None, user_event=user.append,
+                    task_request=lambda req: proposals.append(req) or True,
+                    task_cancel=cancelled.append)
+        self.assertEqual([p.call_id for p in proposals], ["current"])
+        responses = [m["toolResponse"]["functionResponses"][0] for m in transport.sent if "toolResponse" in m]
+        self.assertEqual([r["response"]["status"] for r in responses], ["rejected", "awaiting_user_review"])
+        self.assertFalse(any(e.text=="Stop" for e in user))  # interim never becomes objective
 
     def test_input_revoke_may_stop_before_publishing_transcript(self):
         user, stop = [], threading.Event()
@@ -508,6 +566,113 @@ class LiveGuidanceTests(unittest.TestCase):
             self.assertEqual(len(proposals), 1)
             self.assertEqual(len(ws.sent), 1)
         asyncio.run(probe())
+
+    def test_hold_command_mode_uploads_only_local_held_pcm_and_reviews_matching_offsets(self):
+        from skydive_assist.command_turn import CommandTurn
+        stop, sd, events, user, proposals, cancelled = threading.Event(), FakeSD(), [], [], [], []
+        gate=CommandTurn()
+        class HoldTransport(Transport):
+            n=0
+            capture_started=False
+            async def recv(self):
+                if not self.ack_sent:
+                    return await super().recv()
+                if not self.capture_started:
+                    # FakeSD already supplied one idle microphone block; it must not be sent.
+                    assert not any("audio" in m.get("realtimeInput", {}) for m in self.sent)
+                    self.capture_started=True
+                    rev=gate.press()  # synthetic trusted local button gesture
+                    assert rev is not None
+                    self.sd.streams[1].kwargs["callback"](MIC,320,None,SimpleNamespace(input_overflow=False))
+                    assert gate.release(rev)
+                    self.sd.streams[1].kwargs["callback"](MIC,320,None,SimpleNamespace(input_overflow=False))
+                while not any("activityEnd" in m.get("realtimeInput",{}) for m in self.sent):
+                    await asyncio.sleep(.005)
+                # Missing offsets and model/output transcripts cannot queue any action.
+                messages=[
+                    {"serverContent":{"inputTranscription":{"text":"Open Chrome"}}},
+                    {"serverContent":{"outputTranscription":{"text":"Open Chrome"}}},
+                    {"toolCall":{"functionCalls":[{"id":"unbound","name":live.TASK_NAME,
+                        "args":{"intent":"open_chrome","objective":""}}]}},
+                    {"serverContent":{"inputTranscription":{"text":"Open Notepad",
+                        "startOffset":"0s","endOffset":"0.020s"}}},
+                    {"toolCall":{"functionCalls":[{"id":"bound","name":live.TASK_NAME,
+                        "args":{"intent":"open_notepad","objective":""}}]}},
+                    {"toolCall":{"functionCalls":[{"id":"duplicate","name":live.TASK_NAME,
+                        "args":{"intent":"open_notepad","objective":""}}]}},
+                ]
+                if self.n<len(messages):
+                    value=messages[self.n];self.n+=1;return json.dumps(value)
+                return await super().recv()
+        def review(req):
+            self.assertTrue(gate.valid_review(req.command_revision))
+            proposals.append(req)
+            return True
+        transport=HoldTransport(stop,sd)
+        self.invoke(transport,sd,stop,events,frame=None,user_event=user.append,
+                    task_request=review,task_cancel=cancelled.append,command_turn=gate)
+        setup=transport.sent[0]["setup"]
+        self.assertEqual(setup["realtimeInputConfig"],{"automaticActivityDetection":{"disabled":True}})
+        inputs=[x["realtimeInput"] for x in transport.sent if "realtimeInput" in x]
+        self.assertEqual(inputs,[{"activityStart":{}},{"audio":{"mimeType":"audio/pcm;rate=16000",
+            "data":base64.b64encode(MIC).decode("ascii")}},{"activityEnd":{}}])
+        self.assertEqual([(p.call_id,p.transcript,p.command_revision) for p in proposals],
+                         [("bound","Open Notepad",1)])
+        responses=[m["toolResponse"]["functionResponses"][0] for m in transport.sent if "toolResponse" in m]
+        self.assertEqual([r["response"]["status"] for r in responses],
+                         ["rejected","awaiting_user_review","rejected"])
+        self.assertTrue(gate.closed)
+        self.assertFalse(gate.valid_review(1))
+        self.assertFalse(any(e.text=="Open Chrome" for e in user))
+
+    def test_hold_command_idle_never_sends_microphone_or_starts_vad(self):
+        from skydive_assist.command_turn import CommandTurn
+        stop,sd,events=threading.Event(),FakeSD(),[]
+        gate=CommandTurn(); transport=Transport(stop,sd)
+        self.invoke(transport,sd,stop,events,frame=None,user_event=lambda _:None,
+                    task_request=lambda _:self.fail("idle proposal"),task_cancel=lambda _:None,
+                    command_turn=gate)
+        self.assertEqual(len(transport.sent),1)
+        self.assertTrue(gate.closed)
+        self.assertFalse(any("PCM sent" in e for e in events))
+
+    def test_hold_command_scope_cannot_be_enabled_without_review_callbacks(self):
+        from skydive_assist.command_turn import CommandTurn
+        with patch.object(live,"_connect") as connect, self.assertRaises(live.LiveFailure):
+            live.run_live(live.MODEL,None,threading.Event(),lambda _:None,command_turn=CommandTurn())
+        connect.assert_not_called()
+
+    def test_hold_command_preflight_failure_revokes_gate(self):
+        from skydive_assist.command_turn import CommandTurn
+        gate=CommandTurn()
+        rev=gate.press();self.assertIsNotNone(rev)
+        with patch.dict("os.environ",{},clear=True), patch.object(live,"_connect") as connect:
+            with self.assertRaises(live.LiveFailure) as raised:
+                live.run_live(live.MODEL,None,threading.Event(),lambda _:None,
+                    user_event=lambda _:None,task_request=lambda _:False,task_cancel=lambda _:None,
+                    command_turn=gate)
+        self.assertEqual(raised.exception.category,"missing_key")
+        connect.assert_not_called();self.assertTrue(gate.closed);self.assertFalse(gate.release(rev))
+
+    def test_actual_audio_callback_mutes_model_during_hold_and_draining(self):
+        from skydive_assist.command_turn import CommandTurn
+        now=[0.0]
+        gate=CommandTurn(clock=lambda:now[0]);stop=threading.Event()
+        audio=live._Audio(FakeSD(),stop,command_turn=gate)
+        audio.enqueue(PLAY) # not emitted yet
+        rev=gate.press();self.assertIsNotNone(rev)
+        out=bytearray(len(PLAY))
+        audio._speaker_callback(out,len(PLAY)//2,None,None)
+        self.assertEqual(bytes(out),bytes(len(PLAY)))
+        audio._mic_callback(MIC,320,None,SimpleNamespace(input_overflow=False))
+        self.assertTrue(gate.release(rev))
+        audio.enqueue(PLAY);audio._speaker_callback(out,len(PLAY)//2,None,None)
+        self.assertEqual(bytes(out),bytes(len(PLAY)))
+        for _ in range(3):self.assertTrue(gate.sent(gate.next_wire()))
+        audio.enqueue(PLAY);audio._speaker_callback(out,len(PLAY)//2,None,None)
+        self.assertEqual(bytes(out),PLAY)
+        self.assertIsNone(gate.press()) # actual audio output guard rejects echo overlap
+        now[0]=.36;self.assertIsNotNone(gate.press())
 
     def test_audio_only_refuses_capture_source_before_connect(self):
         with patch.dict("os.environ", {"GEMINI_API_KEY": KEY}, clear=True), \
