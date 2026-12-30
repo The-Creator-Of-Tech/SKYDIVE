@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import ntpath
 import os
 import re
+import time
 import tkinter as tk
 from tkinter import filedialog, ttk
 
@@ -378,7 +379,26 @@ def review_control_session(parent, *, initial_directory=None,
         selected[0] = value
         dialog.destroy()
 
+    def footer_ready():
+        try:
+            if not dialog.winfo_viewable():
+                return False
+            x,y=dialog.winfo_rootx(),dialog.winfo_rooty()
+            right,bottom=x+dialog.winfo_width(),y+dialog.winfo_height()
+            return all(button.winfo_ismapped() and button.winfo_viewable()
+                and button.winfo_width()>1 and button.winfo_height()>1
+                and x<=button.winfo_rootx()
+                and button.winfo_rootx()+button.winfo_width()<=right
+                and y<=button.winfo_rooty()
+                and button.winfo_rooty()+button.winfo_height()<=bottom
+                for button in (arm_button,cancel_button))
+        except tk.TclError:
+            return False
+
     def arm():
+        if not footer_ready():
+            status.set("Consent controls are not fully visible. No control grant started.")
+            return
         try:
             value = build_choices(output_path=result_path.get() or None,
                                   ttl=values[0].get(), commands=values[1].get(),
@@ -396,8 +416,21 @@ def review_control_session(parent, *, initial_directory=None,
             return
         finish(value)
 
-    ttk.Button(buttons, text="Arm this exact session", command=arm).pack(side="left")
-    ttk.Button(buttons, text="Cancel", command=lambda: finish(None)).pack(side="right")
+    arm_button=ttk.Button(buttons,text="Arm this exact session",command=arm,state="disabled")
+    arm_button.pack(side="left")
+    cancel_button=ttk.Button(buttons,text="Cancel",command=lambda:finish(None))
+    cancel_button.pack(side="right")
+    ready_deadline=time.monotonic()+5.0
+    def wait_footer():
+        if not dialog.winfo_exists():
+            return
+        if footer_ready():
+            arm_button.state(["!disabled"])
+        elif time.monotonic()<ready_deadline:
+            dialog.after(25,wait_footer)
+        else:
+            # A consent prompt that cannot show both choices is not usable.
+            finish(None)
     bind_body_tree(body)
     dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
     dialog.bind("<Escape>", lambda _ev: finish(None))
@@ -408,7 +441,9 @@ def review_control_session(parent, *, initial_directory=None,
         dialog.deiconify()
         dialog.update_idletasks()
         dialog.grab_set()
-        parent.wait_window(dialog)
+        wait_footer()
+        if dialog.winfo_exists():
+            parent.wait_window(dialog)
     except tk.TclError:
         try:
             if dialog.winfo_exists():

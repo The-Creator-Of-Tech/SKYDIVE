@@ -162,19 +162,25 @@ class ActualConsentModalTests(unittest.TestCase):
 
     def _modal_interaction(self, interaction):
         errors=[]
-        deadline=time.monotonic()+3.0
+        deadline=time.monotonic()+4.0
         def callback():
             dialogs=[w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel)]
-            # Wait for the real OS/Tk map event, not a fixed arbitrary delay.
-            # Unmapped UI must still fail within a finite test deadline.
-            if (len(dialogs)==1 and not dialogs[0].winfo_viewable()
-                    and time.monotonic()<deadline):
+            children=list(self._children(dialogs[0])) if len(dialogs)==1 else []
+            footer=[w for w in children if isinstance(w,ttk.Button)
+                    and w.cget("text") in ("Arm this exact session","Cancel")]
+            ready=(len(footer)==2 and all(w.winfo_ismapped() and w.winfo_viewable()
+                    and w.winfo_width()>1 and w.winfo_height()>1 for w in footer)
+                   and not any("disabled" in w.state() for w in footer))
+            # Both actual child windows can map after their Toplevel. Poll
+            # readiness for a finite period, then retain strict assertions.
+            if not ready and time.monotonic()<deadline:
                 self.root.after(25,callback)
                 return
             try:
                 self.assertEqual(len(dialogs),1)
                 self.assertTrue(dialogs[0].winfo_viewable(),"Consent modal never mapped")
-                interaction(dialogs[0],list(self._children(dialogs[0])))
+                self.assertTrue(ready,"Both consent footer controls must map and be usable")
+                interaction(dialogs[0],children)
             except BaseException as exc:
                 errors.append(exc)
             finally:
