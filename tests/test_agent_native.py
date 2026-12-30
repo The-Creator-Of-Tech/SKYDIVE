@@ -2,6 +2,7 @@
 import os
 import sys
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -356,6 +357,15 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
 
         stage=["UIA-SETUP"]
         def work(uia,module,cancelled):
+            try:
+                return exercise(uia,module,cancelled)
+            except Rejected:
+                raise
+            except Exception as exc:
+                # Test-only exception class; preserve failure and fixed stage
+                # without disclosing native COM payloads.
+                raise Rejected("OWNED-FIXTURE-"+stage[0]+" ("+type(exc).__name__+")") from None
+        def exercise(uia,module,cancelled):
             elem=uia.ElementFromHandle(child)
             runtime=adapter.native._runtime(elem)
             geometry=adapter.native._geometry(hwnd)
