@@ -148,46 +148,51 @@ def _control_center(bounds, geometry):
 
 
 def _cursor_position():
-    point = W.POINT()
-    if not native._GetCursorPos(C.byref(point)):
-        raise Rejected("Native cursor position could not be verified.")
-    return point.x, point.y
+    with native._native_stage("DESKTOP-POINTER-CURSOR", "Native cursor readback failed."):
+        point = W.POINT()
+        if not native._GetCursorPos(C.byref(point)):
+            raise Rejected("Native cursor position could not be verified.")
+        return point.x, point.y
 
 
 def _control_hit(uia, module, element, hwnd, pid, xy):
     """Require visible native root AND exact UIA control or proven child."""
-    if native._Foreground() != hwnd:
-        raise Rejected("Native pointer target lost foreground.")
-    x, y = xy
-    window = native._WindowFromPoint(W.POINT(x, y))
-    if not window or native._Ancestor(window, 2) != hwnd:
-        raise Rejected("Native pointer target is covered or outside the approved window.")
-    hit = uia.ElementFromPoint(module.tagPOINT(x, y))
-    expected = native._runtime(element)
-    seen = set()
-    for _ in range(12):
-        if not hit or hit.CurrentProcessId != pid or sem._uia_bool(hit.CurrentIsPassword):
-            raise Rejected("Native pointer hit crossed the approved non-password application.")
-        runtime = native._runtime(hit)
-        if runtime == expected:
-            return
-        if runtime in seen:
-            break
-        seen.add(runtime)
-        hit = uia.RawViewWalker.GetParentElement(hit)
-    raise Rejected("Native pointer position does not hit the exact observed control.")
+    with native._native_stage("DESKTOP-POINTER-WINDOW-HIT", "Native point window hit test failed."):
+        if native._Foreground() != hwnd:
+            raise Rejected("Native pointer target lost foreground.")
+        x, y = xy
+        window = native._WindowFromPoint(W.POINT(x, y))
+        if not window or native._Ancestor(window, 2) != hwnd:
+            raise Rejected("Native pointer target is covered or outside the approved window.")
+    hit = native._uia_element_from_point(uia,module,x,y)
+    with native._native_stage("DESKTOP-POINTER-UIA-HIT", "Native control hit identity could not be verified."):
+        expected = native._runtime(element)
+        seen = set()
+        for _ in range(12):
+            if not hit or hit.CurrentProcessId != pid or sem._uia_bool(hit.CurrentIsPassword):
+                raise Rejected("Native pointer hit crossed the approved non-password application.")
+            runtime = native._runtime(hit)
+            if runtime == expected:
+                return
+            if runtime in seen:
+                break
+            seen.add(runtime)
+            hit = uia.RawViewWalker.GetParentElement(hit)
+        raise Rejected("Native pointer position does not hit the exact observed control.")
 
 
 def _virtual_desktop():
-    return tuple(native._SystemMetrics(metric) for metric in (76,77,78,79))
+    with native._native_stage("DESKTOP-POINTER-METRICS", "Virtual desktop metrics could not be read."):
+        return tuple(native._SystemMetrics(metric) for metric in (76,77,78,79))
 
 
 def _insert_move(dx, dy):
     # One absolute virtual-desktop MOVE only: never a button/key event.
-    event = native._mouse(0x0001 | 0x4000 | 0x8000, dx, dy)
-    array = (native._Input * 1)(event)
-    if native._SendInput(1, array, C.sizeof(native._Input)) != 1:
-        raise Rejected("Windows refused the scoped pointer movement.")
+    with native._native_stage("DESKTOP-POINTER-MOVE", "Windows pointer insertion failed."):
+        event = native._mouse(0x0001 | 0x4000 | 0x8000, dx, dy)
+        array = (native._Input * 1)(event)
+        if native._SendInput(1, array, C.sizeof(native._Input)) != 1:
+            raise Rejected("Windows refused the scoped pointer movement.")
 
 
 def _move_control(uia, module, element, control, hwnd, pid, geometry, guard):

@@ -14,6 +14,17 @@ import time
 from hashlib import sha256
 from .session import Action, Frame, Rejected, MAX_NOTE
 
+def bind(dll, name, result, *args):
+    # Indexed DLL lookup returns an independent typed function wrapper.
+    # Attribute lookup caches one wrapper, so binding a second module's
+    # equivalent but distinct ctypes structure silently changes existing
+    # callers' ABI declarations.
+    f = dll[name]
+    f.restype = result
+    f.argtypes = args
+    return f
+
+
 if sys.platform == "win32":
     u = C.WinDLL("user32", use_last_error=True)
     g = C.WinDLL("gdi32", use_last_error=True)
@@ -25,12 +36,6 @@ if sys.platform == "win32":
     WPARAM = C.c_size_t
     LPARAM = C.c_ssize_t
     WNDPROC = C.WINFUNCTYPE(LRESULT, HWND, W.UINT, WPARAM, LPARAM)
-
-    def bind(dll, name, result, *args):
-        f = getattr(dll, name)
-        f.restype = result
-        f.argtypes = args
-        return f
 
     FindWindow = bind(u, "FindWindowW", HWND, W.LPCWSTR, W.LPCWSTR)
     IsWindow = bind(u, "IsWindow", W.BOOL, HWND)

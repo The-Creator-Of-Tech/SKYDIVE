@@ -22,6 +22,49 @@ from skydive_assist.win32 import set_dpi_awareness
 
 
 class DesktopNativeBoundaryTests(unittest.TestCase):
+    def test_ctypes_binding_wrappers_do_not_overwrite_existing_prototypes(self):
+        import ctypes as C
+        from ctypes import wintypes as W
+        from skydive_assist import win32 as win
+        if sys.platform == "win32":
+            class OtherRect(C.Structure):
+                _fields_ = W.RECT._fields_
+            original = win.GetClientRect.argtypes
+            left = win.bind(win.u,"GetClientRect",W.BOOL,W.HWND,C.POINTER(W.RECT))
+            right = win.bind(win.u,"GetClientRect",W.BOOL,W.HWND,C.POINTER(OtherRect))
+            self.assertEqual(win.GetClientRect.argtypes,original)
+            self.assertEqual(left.argtypes,(W.HWND,C.POINTER(W.RECT)))
+            self.assertEqual(right.argtypes,(W.HWND,C.POINTER(OtherRect)))
+        else:
+            dll=C.CDLL(None)
+            left=win.bind(dll,"strlen",C.c_size_t,C.c_char_p)
+            right=win.bind(dll,"strlen",C.c_size_t,C.c_void_p)
+            self.assertEqual(left.argtypes,(C.c_char_p,))
+            self.assertEqual(right.argtypes,(C.c_void_p,))
+            self.assertEqual(left(b"abc"),3)
+        self.assertIsNot(left,right)
+
+    def test_uia_point_uses_exact_generated_layout_and_rejects_wrong_abi(self):
+        import ctypes as C
+        class Correct(C.Structure):
+            _fields_=[("x",C.c_int32),("y",C.c_int32)]
+        class Wrong(C.Structure):
+            _fields_=[("x",C.c_uint32),("y",C.c_uint32)]
+        spec=SimpleNamespace(name="ElementFromPoint",argtypes=(Correct,C.c_void_p))
+        module=SimpleNamespace(IUIAutomation=SimpleNamespace(_methods_=[spec]))
+        uia=Mock()
+        adapter._uia_element_from_point(uia,module,-12,42)
+        point=uia.ElementFromPoint.call_args.args[0]
+        self.assertIs(type(point),Correct)
+        self.assertEqual((point.x,point.y),(-12,42))
+        spec.argtypes=(Wrong,C.c_void_p)
+        with self.assertRaisesRegex(Rejected,"DESKTOP-UIA-POINT-ABI"):
+            adapter._uia_element_from_point(uia,module,12,42)
+        spec.argtypes=(Correct,C.c_void_p)
+        with self.assertRaisesRegex(Rejected,"DESKTOP-UIA-POINT-ABI"):
+            adapter._uia_element_from_point(uia,module,2**31,42)
+        self.assertEqual(uia.ElementFromPoint.call_count,1)
+
     def test_search_only_fixed_public_google_url(self):
         query = "Windows Notepad & syntax?"
         url = _search_url(query)

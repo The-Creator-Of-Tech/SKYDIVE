@@ -585,6 +585,39 @@ def _uia_module():
     return module
 
 
+def _uia_point(module, x, y):
+    """Construct the exact by-value POINT declared by generated IUIAutomation.
+
+    comtypes may reuse ctypes.wintypes or declare a local POINT. Use the
+    actual generated interface signature, not an assumed module alias.
+    Validate the documented Windows ABI before any COM hit-test dispatch.
+    """
+    with _native_stage("DESKTOP-UIA-POINT-ABI", "UI Automation POINT signature is incompatible."):
+        specs = [spec for spec in module.IUIAutomation._methods_
+                 if spec.name == "ElementFromPoint"]
+        if len(specs) != 1 or len(specs[0].argtypes) != 2:
+            raise Rejected("UI Automation POINT signature is unavailable.")
+        typ = specs[0].argtypes[0]
+        if not issubclass(typ, C.Structure) or C.sizeof(typ) != 8:
+            raise Rejected("UI Automation POINT must be an eight-byte structure.")
+        fields = typ._fields_
+        if (len(fields) != 2 or any(len(field) != 2 for field in fields)
+                or [field[0] for field in fields] != ["x", "y"]
+                or typ.x.offset != 0 or typ.y.offset != 4
+                or any(C.sizeof(field[1]) != 4 or type(field[1](-1).value) is not int
+                       or field[1](-1).value != -1 for field in fields)):
+            raise Rejected("UI Automation POINT layout is not signed Windows LONG x/y.")
+        if any(type(value) is not int or not -2**31 <= value < 2**31 for value in (x,y)):
+            raise Rejected("UI Automation POINT coordinate is outside the native range.")
+        return typ(x,y)
+
+
+def _uia_element_from_point(uia, module, x, y):
+    point = _uia_point(module, x, y)
+    with _native_stage("DESKTOP-UIA-POINT-HIT", "UI Automation point hit test failed."):
+        return uia.ElementFromPoint(point)
+
+
 def _run_uia(operation, external_cancel=None, on_timeout=None):
     try:
         import comtypes
@@ -1062,7 +1095,7 @@ class DesktopTarget:
         hwnd = _WindowFromPoint(point)
         if not hwnd or _Ancestor(hwnd, 2) != expected_hwnd or _Foreground() != expected_hwnd:
             raise Rejected("Selected control is covered or belongs to a different foreground window.")
-        hit = uia.ElementFromPoint(module.tagPOINT(x, y))
+        hit = _uia_element_from_point(uia, module, x, y)
         for _ in range(12):
             if not hit or hit.CurrentProcessId != expected_pid or hit.CurrentIsPassword:
                 raise Rejected("Selected control hit test crossed the approved non-password app.")

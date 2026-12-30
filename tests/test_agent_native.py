@@ -275,14 +275,17 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
             klass=popup._WNDCLASS(0,proc,0,0,instance,None,None,None,None,name)
             window=None
             registered=False
+            setup_stage="REGISTER"
             try:
                 if not instance or not popup._RegisterClass(C.byref(klass)):
                     raise RuntimeError("REGISTER")
                 registered=True
+                setup_stage="CREATE-ROOT"
                 window=popup._CreateWindow(0,name,"Aero owned native primitive",0x10CF0000,
                                             80,80,420,200,None,None,instance,None)
                 if not window:
                     raise RuntimeError("CREATE-ROOT")
+                setup_stage="CREATE-CONTROLS"
                 checkbox=popup._CreateWindow(0,"BUTTON","Synthetic checkbox",0x50010003,
                                                24,30,200,34,window,win.HANDLE(42),instance,None)
                 other=popup._CreateWindow(0,"BUTTON","Synthetic focus origin",0x50010000,
@@ -291,6 +294,7 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
                     raise RuntimeError("CREATE-CONTROLS")
                 # Legitimate TEST-owned GUI setup only. No product foreground
                 # spoof or external application manipulation.
+                setup_stage="FOCUS"
                 popup._ShowWindow(window,5)
                 foreground=win.bind(win.u,"SetForegroundWindow",W.BOOL,win.HWND)
                 setfocus=win.bind(win.u,"SetFocus",win.HWND,win.HWND)
@@ -299,6 +303,7 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
                 popup._UpdateWindow(window)
                 results.update(window=window,checkbox=checkbox,other=other)
                 ready.set()
+                setup_stage="PUMP"
                 msg=popup._MSG()
                 while not stop.is_set():
                     for _ in range(64):
@@ -307,7 +312,7 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
                         popup._DispatchMessage(C.byref(msg))
                     stop.wait(.005)
             except BaseException as exc:
-                results["error"]=str(exc) if type(exc) is RuntimeError else "NATIVE-FIXTURE"
+                results["error"]="NATIVE-FIXTURE-"+setup_stage+" ("+type(exc).__name__+")"
             finally:
                 ready.set()
                 if window:
@@ -388,15 +393,21 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
             # native pointer hit/position and real checkbox change back to
             # Off. This tests the Win32 input primitive, not an external
             # modeled task or any relaxed product identity/token guard.
-            stage[0]="CLICK"
+            stage[0]="CLICK-POINT"
+            # Assert exact hit explicitly so failures retain the fixed
+            # native diagnostic instead of capability discovery's None.
+            adapter._control_hit(uia,module,elem,hwnd,os.getpid(),adapter._control_center(bounds,geometry))
             pointer=adapter._pointer_here(uia,module,elem,hwnd,os.getpid(),bounds,geometry,
                                           adapter._cursor_position())
-            self.assertIs(type(pointer),bool)
+            if type(pointer) is not bool:
+                raise Rejected("OWNED-CLICK-POINT: Exact current hit could not be verified.")
+            stage[0]="CLICK-DISPATCH"
             clicked=AgentControl(CID,"checkbox","",bounds,("click",),toggled=True,pointer_here=pointer)
             adapter._perform(NextAction("click",CID,expected="clicked_verified"),clicked,
                              {"click":lambda final_guard:adapter._click_control(
                                  uia,module,elem,clicked,patterns["toggle"],hwnd,os.getpid(),geometry,final_guard)},guard)
             guard()
+            stage[0]="CLICK-READBACK"
             deadline=time.monotonic()+.75
             while win.send(child,0x00F0)!=0:
                 guard()
@@ -404,6 +415,7 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
                     raise Rejected("OWNED-CLICK-READBACK: Native checkbox did not change.")
                 time.sleep(.015)
             self.assertEqual(patterns["toggle"].CurrentToggleState,0)
+            stage[0]="CLICK-HIT"
             self.assertTrue(adapter._pointer_here(uia,module,elem,hwnd,os.getpid(),bounds,geometry,
                                                  adapter._cursor_position()))
             return True

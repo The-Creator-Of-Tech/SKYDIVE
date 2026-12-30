@@ -109,3 +109,26 @@ start, between lease binding and worker start, or during the bound action
 revokes the lease; stale work cannot dispatch. Deterministic controller
 regression tests use an instrumented worker boundary, not real desktop input.
 The first snapshot was not published as a branch or installable release.
+
+### First published development candidate: actual hosted Windows finding
+
+Branch commit `481da7fe8545caff5eb38f08a66ae8da4bf8261d` had actual Windows
+CI run `52688245431`. Historical legacy owned-window tests passed (30 pass,
+3 skipped, including all five previous overlay failures). The active Windows
+suite did **not** pass: 368 pass, 17 skipped, 1 failure, 1 error. Independent
+external Chrome and guide acceptance still rejected the elevated host token.
+The separate owned native checkbox fixture reached verified focus and toggle
+but failed at physical click; the generic UIA error did not determine its cause.
+The package/installer lifecycle succeeded in run `52688245375`, but that
+candidate is not recommended for release while active native tests fail.
+
+The active popup registration traceback exposed a specific shared ctypes
+prototype collision: cached DLL attributes allowed separate ctypes structure
+classes to overwrite each other's `argtypes`. The corrected binder obtains a
+fresh function object per declaration. The pointer hit path now uses the
+actual generated `IUIAutomation.ElementFromPoint` argument structure after
+verifying its exact signed coordinate layout, rather than assuming a generated
+alias. Native click stages and fixture setup report fixed diagnostic labels.
+The latter is a candidate correction, not proof of the previous generic error's
+root cause. Both changes require a fresh actual Windows run, with the original
+assertions retained; no real external app or provider acceptance is implied.
