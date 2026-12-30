@@ -493,31 +493,41 @@ class OwnedNativeTabTests(unittest.TestCase):
         """Real native SendInput and dialog keyboard navigation on owned HWNDs."""
         import ctypes as C
         from ctypes import wintypes as W
-        import secrets
+        import struct
         from skydive_assist import native_popup as popup,win32 as win
         win.set_dpi_awareness()
         ready,stop=threading.Event(),threading.Event()
-        result={}
-        @win.WNDPROC
+        result={"tab_down":0,"tab_up":0,"dialog_consumed":0,"nextdlgctl":0}
+        dlgproc_type=C.WINFUNCTYPE(C.c_ssize_t,win.HWND,W.UINT,win.WPARAM,win.LPARAM)
+        @dlgproc_type
         def proc(hwnd,msg,wp,lp):
+            if msg==0x0028:  # WM_NEXTDLGCTL; observe only, let system dialog handle it
+                result["nextdlgctl"]+=1
             if msg==0x0010:  # owned test window only
                 stop.set()
-                return 0
-            return popup._DefProc(hwnd,msg,wp,lp)
-        name="AeroOwnedTabPrimitiveTest_"+secrets.token_hex(8)
+                return 1
+            # A genuine standard modeless dialog's default procedure
+            # performs navigation (including WM_NEXTDLGCTL). An ordinary
+            # custom WNDPROC's DefWindowProc does not supply that contract.
+            return 0
         def run():
-            stage="REGISTER"
+            stage="DIALOG"
             root=None
-            registered=False
             instance=popup._GetModuleHandle(None)
             try:
-                klass=popup._WNDCLASS(0,proc,0,0,instance,None,None,None,None,name)
-                if not instance or not popup._RegisterClass(C.byref(klass)):
+                # Standard DLGTEMPLATE packed as documented, no menu,
+                # default system dialog class, UTF-16 title, zero template
+                # items. Add actual child checkboxes before showing.
+                style=0x80C80080  # WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME
+                raw=(struct.pack("<IIHhhhh",style,0,0,30,30,300,180)
+                     +struct.pack("<HH",0,0)
+                     +"Aero native Tab fixture\0".encode("utf-16-le"))
+                template=C.create_string_buffer(raw)
+                create_dialog=win.bind(win.u,"CreateDialogIndirectParamW",win.HWND,
+                    W.HANDLE,C.c_void_p,win.HWND,dlgproc_type,win.LPARAM)
+                if not instance:
                     raise RuntimeError(stage)
-                registered=True
-                stage="ROOT"
-                root=popup._CreateWindow(0,name,"Aero native Tab fixture",0x10CF0000,
-                                         90,90,420,260,None,None,instance,None)
+                root=create_dialog(instance,C.cast(template,C.c_void_p),None,proc,0)
                 if not root:
                     raise RuntimeError(stage)
                 stage="CONTROLS"
@@ -546,7 +556,13 @@ class OwnedNativeTabTests(unittest.TestCase):
                             break
                         # Actual Win32 dialog navigation, not fixture-specific
                         # keyboard event emulation or a direct focus change.
-                        if not is_dialog(root,C.byref(msg)):
+                        is_tab=msg.message in (0x0100,0x0101) and msg.wparam==0x09
+                        if is_tab:
+                            result["tab_down" if msg.message==0x0100 else "tab_up"]+=1
+                        consumed=is_dialog(root,C.byref(msg))
+                        if is_tab and consumed:
+                            result["dialog_consumed"]+=1
+                        if not consumed:
                             translate(C.byref(msg))
                             popup._DispatchMessage(C.byref(msg))
                     stop.wait(.005)
@@ -557,8 +573,6 @@ class OwnedNativeTabTests(unittest.TestCase):
                 if root:
                     popup._ShowWindow(root,0)
                     popup._DestroyWindow(root)
-                if registered:
-                    popup._UnregisterClass(name,instance)
         thread=threading.Thread(target=run,daemon=True)
         thread.start()
         def close():
@@ -569,6 +583,9 @@ class OwnedNativeTabTests(unittest.TestCase):
         self.assertNotIn("error",result,result.get("error"))
         hwnd,first,middle,last=(result[k] for k in ("root","first","middle","last"))
         self.assertEqual(win.GetForegroundWindow(),hwnd)
+        cls=C.create_unicode_buffer(64)
+        self.assertTrue(win.GetClassName(hwnd,cls,len(cls)))
+        self.assertEqual(cls.value,"#32770")
         for handle in (first,middle,last):
             self.assertEqual(win.owner(handle),os.getpid())
             self.assertEqual(win.GetAncestor(handle,2),hwnd)
@@ -578,7 +595,20 @@ class OwnedNativeTabTests(unittest.TestCase):
         def work(uia,module,cancelled):
             try:
                 return exercise(uia,module,cancelled)
-            except Rejected:
+            except Rejected as exc:
+                if stage[0] in {"FORWARD","BACKWARD"}:
+                    # Test-owned diagnostics only; actual dialog messages and
+                    # focus classifications, never provider contents/handles.
+                    try:
+                        names={first:"first",middle:"middle",last:"last"}
+                        gui=names.get(adapter._tab_gui_focus(hwnd,os.getpid())[1],"other")
+                        focus=uia.GetFocusedElement()
+                        automation=names.get(focus.CurrentNativeWindowHandle,"other")
+                    except Exception:
+                        gui=automation="unavailable"
+                    counts=" ".join(k+"="+str(result[k]) for k in
+                        ("tab_down","tab_up","dialog_consumed","nextdlgctl"))
+                    raise Rejected(str(exc)+" Owned fixture "+counts+" native="+gui+" uia="+automation) from None
                 raise
             except Exception as exc:
                 raise Rejected("OWNED-TAB-"+stage[0]+" ("+type(exc).__name__+")") from None
