@@ -33,6 +33,34 @@ class AcceptanceObserverPolicyTests(unittest.TestCase):
             self.assertFalse(qa.new_file_fact(path,False,"aurora")["verified"])
             self.assertFalse(qa.new_file_fact(path,True,"nonexistent anchor")["verified"])
 
+    def test_scored_checkpoint_and_exact_digest_not_automatic_pass(self):
+        tasks={x.id:x for x in qa.cases("first","second")}
+        case=tasks["visible-ordinal"]
+        approved=qa.public_destination_digest("https://science.nasa.gov/moon")
+        self.assertIsNotNone(approved)
+        self.assertIsNone(qa.public_destination_digest("https://user:pass@science.nasa.gov/moon"))
+        self.assertIsNone(qa.public_destination_digest("https://foo.local/path"))
+        self.assertIsNone(qa.public_destination_digest("https://example.org/path?private=secret"))
+        score=qa.checkpoint_score(case,{"organic_rank_independently_identified":"yes","exact_result_opened":"unknown"})
+        self.assertEqual((score["yes_count"],score["required_count"]),(1,2))
+        self.assertFalse(score["all_observed_yes"])
+        result=qa.result_for(case,"pass",{"chrome.exe"},{},checkpoints={
+            "organic_rank_independently_identified":"yes","exact_result_opened":"yes"},
+            ordinal={"witness_exact_destination_match":True})
+        self.assertEqual(result["status"],"WITNESSED_ONLY")
+        self.assertFalse(result["native_revocation_timing_verified"])
+        self.assertEqual(qa.result_for(case,"pass",{"chrome.exe"},{})["status"],"PARTIALLY_WORKING")
+
+    def test_independent_expected_file_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"fresh.txt"
+            raw=b"public summary"
+            path.write_bytes(raw)
+            result=qa.new_file_fact(path,True,"summary",hashlib.sha256(raw).hexdigest())
+            self.assertTrue(result["exact_expected_digest_match"])
+            self.assertFalse(qa.new_file_fact(path,True,"summary","0"*64)["exact_expected_digest_match"])
+            self.assertFalse(qa.new_file_fact(path,True,"summary")["independent_expected_digest_supplied"])
+
     def test_nonwindows_never_claims_pass_or_invokes_device(self):
         with tempfile.TemporaryDirectory() as tmp:
             output=Path(tmp)/"fresh"

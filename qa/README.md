@@ -23,3 +23,31 @@ py -3 qa/offline_language_probe.py --evaluate-offline --en-us 'C:\QA\vosk-model-
 ```
 
 The report contains actual local transcripts and per-word confidence/time only for fixed generated phrases, plus normalized exact-match statuses. Missing model or exact installed locale voice is **BLOCKED**, never replaced with different voices or a cloud model. A mismatch is reported, not hidden. The current ASCII wake-word candidate flag is only a descriptive local word-confidence check, **not** proof that the production VAD/gate, real microphone, mixed-language voice, audible playback or Gemini ever worked. Return 0 applies only when every selected fixed acoustic probe matches; 1 indicates at least one mismatch or blocked language, 2 indicates unavailable Windows/dependency/consent/report setup. No full product pass follows from this utility.
+
+
+### Scored independent evidence checkpoints
+
+For ordinal navigation, the witness must independently identify the actual second relevant organic result before the task and compare the exact observed destination afterwards. Only the SHA-256 of a non-sensitive public HTTPS destination is retained; the URL itself is not written to the report. These are witness-input digests, not automated browser address readback. A request for an exact title remains partial.
+
+Correction, Stop, takeover, ambient/expiry and playback/echo have separate witness checkpoints requiring an actual in-progress task or actual playback and no observed subsequent unauthorized action. The observer also records bounded monotonic relative timestamps of allowed foreground application changes only. The observation interval ends when the witness enters their outcome and passive monitoring stops; total witness-reporting time separately includes subsequent checkpoint/digest prompts. Neither is actual native execution latency; these timestamps are not native input dispatch, transcription or revocation timestamps. Therefore `native_revocation_timing_verified` remains false unless a genuinely correlated independent native trace can be provided by a separate verification process. Do not reinterpret witness observations as machine timing proof.
+
+For new-file output, provide an independently derived expected SHA-256 of the exact expected bytes before execution, not the hash of the subsequently produced output. The observer compares its actual bytes against this expected digest, plus the previously absent path and an independently identified non-sensitive anchor. Missing or mismatched expected bytes downgrades the result. The teaching checkpoints require a prior independently identified control, an actually visible exact overlay, and no unrelated state change. All scored checkpoint denominators are explicit. A perfect witness score and machine facts still produce only `WITNESSED_ONLY`, pending independent causal evidence.
+
+## Public recorded mixed-language benchmark (reference-aligned path)
+
+
+`recorded_benchmark.py` is a Linux offline aggregate-only reference evaluation runner for [OpenSLR SLR104 MUCS 2021](https://www.openslr.org/104/), official Hindi-English **test** archive, CC BY-SA 4.0 (authors/publisher attribution via original challenge [MUCS 2021](https://navana-tech.github.io/MUCS2021/)). The resource documents 5.18 hours of held-out technical/tutorial speech at 16 kHz, 16 bit. It is not an assistant-command dataset and not an actual microphone or desktop acceptance test.
+
+
+Supply the complete previously obtained local official archive with independent SHA-256, the exact extracted local Vosk model tree and matching source ZIP/digest. The runner verifies hashes, never executes dataset commands/pipelines, reads only the archive into bounded local memory (incremental metadata iteration, 20,000 member and 3 GiB declared expanded-size bounds), does not unpack or save raw references/audio, and writes **aggregate results only**. It selects 24 deterministic eligible 1.5–9 second mixed-script reference segments (up to one per recording before filling remaining slots), using an immutable hash ordering, then emits a sample inventory hash, aggregate strict-script WER and edit counts, reference-script alignment counts, explicit action/negation token proxy counts, wall/CPU/real-time factor and process peak RSS. Run each model in a separate process against the same archive/count to avoid unequal samples. Different scripts/transliterations can inflate WER; critical-token errors on tutorials are not command intent or safety accuracy. The sample is exploratory, not a population estimate. The script's reported model-archive hash and extracted tree digest are distinct provenance checks; separately verify that the selected local tree was extracted from that archive.
+
+
+**Actual completion status:** the official archive transfer was bounded and did not finish; complete aligned `segments`/reference text was unavailable in the received prefix. No reference-aligned WER or command accuracy was computed. The received sequential prefix was 145,538,512 bytes of the advertised 443,929,204-byte test archive, prefix SHA-256 `ac36f894029ab978236ccc63156ffe35be8f6cbefc6b34c049c9f122998a62d5` (not a complete archive checksum). The complete official Vosk model ZIPs were downloaded and independently hashed in disposable scratch only: EN-US pinned `30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498`, Indian English `20663dcac4d5cb783a579c54d98339344a688e4ec6e1b4a4b059fd1235454cc7`, Hindi `7c50a10866889f0ac21d912c20537a055a597ed09fc1d3e5bcd798f9f0017e48`. No corpus/audio/models or raw transcripts are included in the repository. A separate unlabeled human-recorded prefix experiment does not establish WER.
+
+
+Example after the complete official archive is independently available:
+```sh
+python qa/recorded_benchmark.py --dataset /local/Hindi-English_test.tar.gz --dataset-sha256 <actual-complete-archive-sha256> --model /local/vosk-model-small-en-us-0.15 --model-archive /local/en-us.zip --model-archive-sha256 30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498 --count 24 --output /local/en-us-aggregate.json
+```
+
+For the measured unlabeled human-speech prefix probe and its explicit limits, see [actual recorded speech evidence](RECORDED-SPEECH-EVIDENCE.md).
