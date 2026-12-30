@@ -88,6 +88,48 @@ class FloatingStateTests(unittest.TestCase):
         state.status_update("All stopped", "stopped")
         self.assertFalse(state.active())
 
+    def test_grant_visibility_latch_independent_of_media_or_task(self):
+        state=f._BarState(lambda:0.0)
+        self.assertFalse(state.active())
+        state.control_active=True
+        state.status_update("Between commands", "idle")
+        self.assertTrue(state.active())
+        state.control_active=False
+        self.assertFalse(state.active())
+
+    def test_held_gesture_is_one_matching_pair_and_abort_revokes(self):
+        # Pure dispatch boundary; real Tk visibility tested separately below.
+        class Button:
+            def configure(self, **_kw):
+                pass
+        events=[]
+        bar=f.FloatingBar.__new__(f.FloatingBar)
+        bar._closed=False
+        bar._state=f._BarState()
+        bar._hold_button=Button()
+        bar._hold_available=True
+        bar._hold_callbacks=tuple(lambda name=name:events.append(name)
+                                  for name in ("press","release","abort"))
+        bar._held_input=None
+        bar._hold_press("mouse")
+        self.assertEqual(events,[])
+        bar._state.control_active=True
+        bar._hold_press("space")
+        bar._hold_press("space")
+        bar._hold_press("mouse")
+        bar._hold_release("mouse")
+        self.assertEqual(events,["press"])
+        bar._hold_release("space")
+        bar._hold_release("space")
+        self.assertEqual(events,["press","release"])
+        bar._hold_press("mouse")
+        bar._abort_hold()
+        bar._hold_release("mouse")
+        self.assertEqual(events,["press","release","press","abort"])
+        bar._hold_available=False
+        bar._hold_press("mouse")
+        self.assertEqual(len(events),4)
+
     def test_waveform_display_is_monotonic_scaling_of_real_samples(self):
         levels = [0, .002, .02, .1, .5, 1]
         heights = [f._meter_half_height(level) for level in levels]
@@ -126,7 +168,7 @@ class NativeFloatingTests(unittest.TestCase):
             callback("settings"), callback("restore"), callback("capture"),
             callback("live"), on_approve=callback("approve"),
             on_reject=callback("reject"), on_select=callback("select"),
-            on_guide=callback("guide"))
+            on_guide=callback("guide"), on_control=callback("control"))
         self.addCleanup(self.clean_bar)
         self.bar.show()
         self.root.update()
@@ -151,6 +193,68 @@ class NativeFloatingTests(unittest.TestCase):
         self.assertEqual([name for name, _ in self.events],
                          ["submit", "select", "capture", "mic", "live", "settings",
                           "stop", "restore"])
+
+    def test_native_control_button_visible_and_disarm_always_available(self):
+        self.assertTrue(self.bar.control_button.winfo_viewable())
+        self.assertIn("Control off", self.bar.control_button.cget("text"))
+        self.bar.control_button.invoke()
+        self.assertEqual(self.events, [("control", ())])
+        self.bar.set_control_session(True, "Only approved ordinary scope")
+        self.assertEqual(self.bar.control_button.cget("text"),"End control")
+        self.assertTrue(self.bar._state.active())
+        self.bar.set_status("Applying", "acting")
+        self.assertEqual(str(self.bar.control_button.cget("state")), "normal")
+        self.bar.control_button.invoke()
+        self.assertEqual(self.events[-1],("control",()))
+        self.bar.set_status("Between commands", "idle")
+        self.bar.hide()
+        self.root.update()
+        self.assertTrue(self.bar.visible)
+        self.assertEqual(self.events[-1],("stop",()))
+        self.bar.set_control_session(False,"Revoked")
+        self.root.update()
+        self.assertFalse(self.bar.visible)
+        self.assertEqual(self.events[-1],("restore",()))
+
+    def test_native_held_control_only_visible_while_grant_active(self):
+        def record(name):
+            return lambda *args:self.events.append((name,args))
+        other=f.FloatingBar(self.root,record("submit"),record("mic"),record("stop"),
+                            record("settings"),record("restore"),record("capture"),record("live"),
+                            on_control=record("control"),
+                            on_control_press=record("held_press"),
+                            on_control_release=record("held_release"),
+                            on_control_abort=record("held_abort"))
+        def close():
+            if not other._closed:
+                other.set_control_session(False)
+                other.set_status("Stopped","stopped")
+                other.close()
+        self.addCleanup(close)
+        other.show()
+        self.root.update()
+        self.assertTrue(other._mic_button.winfo_viewable())
+        self.assertFalse(other._hold_button.winfo_viewable())
+        other.set_control_session(True)
+        self.root.update()
+        self.assertFalse(other._mic_button.winfo_viewable())
+        self.assertTrue(other._hold_button.winfo_viewable())
+        self.assertEqual(str(other._hold_button.cget("state")),"disabled")
+        other._hold_press("mouse")
+        self.assertEqual(self.events,[])
+        other.set_control_hold_available(True)
+        other._hold_press("mouse")
+        self.assertEqual(other._hold_button.cget("text"),"Release")
+        other._hold_release("mouse")
+        self.assertEqual([n for n,_ in self.events],["held_press","held_release"])
+        other._hold_press("space")
+        other._abort_hold()
+        other._hold_release("space")
+        self.assertEqual([n for n,_ in self.events],["held_press","held_release","held_press","held_abort"])
+        other.set_control_session(False)
+        self.root.update()
+        self.assertTrue(other._mic_button.winfo_viewable())
+        self.assertFalse(other._hold_button.winfo_viewable())
 
     def test_exact_approval_and_real_preview(self):
         from PIL import Image

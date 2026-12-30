@@ -1,0 +1,356 @@
+"""Connected guarded multi-turn public-browser / new-document execution lane.
+
+The persistent object retains only the exact isolated locally launched apps,
+the scope's bounded verified receipt history and its local page-derived summary.
+Every deliberate finalized command creates a fresh cancellable local epoch.
+Model steps are proposals; no native call is made until the independent grant
+has issued and consumed an operation-specific permit.
+"""
+from dataclasses import dataclass
+import time
+from pathlib import Path
+
+from .control_planner import ControlProposal, plan_control_step
+from .control_session import ControlSession, ActionEvidence, VisibleLink, _text_digest
+from .desktop_broker import _LinkedCancellation, DesktopAction, DesktopBroker, DesktopReceipt, TaskAuthorization, _same_path, _draft_hashes, _normalize_newlines
+from .document_workflow import _selected_path, _parent_snapshot
+from .session import Rejected
+
+
+@dataclass(frozen=True, slots=True)
+class ControlResult:
+    verified_actions: tuple[str, ...]
+    message: str
+    summary: str | None = None
+    saved: bool = False
+
+
+def _identity_key(identity):
+    # Actual verified target identity: no executable path or other private
+    # metadata transmitted to the model.
+    return ":".join(str(getattr(identity, name)) for name in ("app", "hwnd", "pid", "creation_time", "nonce"))
+
+
+def _observation_same(a, b):
+    # A fresh frame is mandatory. Capture revisions differ across captures;
+    # compare native identity, geometry, verified location and actual visible
+    # text/link evidence instead of accepting the previous screenshot.
+    return (a.frame.identity == b.frame.identity and
+            a.frame.state_digest == b.frame.state_digest and
+            a.frame.width == b.frame.width and a.frame.height == b.frame.height and
+            a.url == b.url and a.visible_text == b.visible_text and
+            [(x.label, x.url, x.bounds, x.allowed) for x in a.links] ==
+            [(x.label, x.url, x.bounds, x.allowed) for x in b.links])
+
+
+class ControlRunner:
+    def __init__(self, scope: ControlSession, *, output_path=None, output_parents=None,
+                 planner=plan_control_step):
+        if type(scope) is not ControlSession:
+            raise Rejected("CONTROL: Actual local session grant required.")
+        self.scope = scope
+        self.output_path = output_path
+        self.output_parents = output_parents
+        self.planner = planner
+        self.browser = None
+        self.notepad = None
+        self._closed = False
+
+    def close(self):
+        # Only called after the action worker exits. No automatic deletion or
+        # termination of any external application, including an isolated one.
+        self._closed = True
+        self.scope.close()
+        for target in (self.browser, self.notepad):
+            if target is not None:
+                target.close()
+        self.browser = self.notepad = None
+
+    def run(self, command, cancel, *, foreground, guard_ok, bind_broker, emit):
+        """One deliberate turn; native state retained for subsequent turns.
+
+        foreground is the existing restricted normal activation helper; the
+        external worker guard is installed by the actual local controller.
+        """
+        # Propagate outer session deadline/correction to every native input wait.
+        native_cancel = _LinkedCancellation(command.cancel,self.scope.deadline,time.monotonic)
+        def guard():
+            return (not self._closed and not cancel.is_set() and not native_cancel.is_set() and self.scope.current(command)
+                    and guard_ok() is True)
+        def check():
+            if not guard():
+                raise Rejected("CONTROL: Command cancelled, expired or lost its local guard.")
+        def report(phase, msg):
+            check()
+            emit(phase, msg)
+        def permit(kind, app, **fields):
+            check()
+            p = self.scope.authorize(command, kind, app, **fields)
+            self.scope.claim(p)
+            if not self.scope.permit_current(p):
+                raise Rejected("CONTROL: Local permit revoked before dispatch.")
+            try:
+                check()
+            except Rejected:
+                self.scope.fail(p)
+                raise
+            return p
+        actions = []
+        def finish(p, e):
+            check()
+            self.scope.finish(p, e)
+            actions.append(p.kind)
+        def native_foreground(target):
+            check()
+            foreground(target, native_cancel)
+            check()
+            if target._window() != target.identity.hwnd:
+                raise Rejected("CONTROL: Exact native target identity changed.")
+        def launch(app):
+            p = permit("launch", app)
+            target = None
+            try:
+                report("acting", "Opening an explicitly granted new " + app + " window.")
+                if app == "chrome":
+                    from .public_browser import PublicBrowserScope, launch_public_browser
+                    target = launch_public_browser(PublicBrowserScope(tuple(self.scope.approved_hosts),
+                        max_actions=self.scope.max_actions, ttl_seconds=300), native_cancel)
+                    native_foreground(target)
+                    actual = target.observe(native_cancel)
+                    if actual.url != "about:blank":
+                        raise Rejected("CONTROL: Launched browser is not a verified fresh blank window.")
+                    finish(p, ActionEvidence("launch", app, _identity_key(target.identity),
+                                               True, url=actual.url, blank=True))
+                    self.browser = target
+                elif app == "notepad":
+                    from .desktop_native import DesktopTarget, launch_fresh_app
+                    target = DesktopTarget(launch_fresh_app("notepad", cancel=native_cancel))
+                    native_foreground(target)
+                    frame = target.capture()
+                    if frame.verified_text or frame.saved_path or frame.identity != target.identity:
+                        raise Rejected("CONTROL: Launched editor is not verified blank.")
+                    finish(p, ActionEvidence("launch", app, _identity_key(target.identity), True,
+                                              text="", blank=True))
+                    self.notepad = target
+                else:
+                    raise Rejected("CONTROL: No independent native launch adapter for this app.")
+                target = None
+            except Exception:
+                self.scope.fail(p)
+                raise
+            finally:
+                if target is not None:
+                    target.close()
+
+        def browser_observation():
+            if self.browser is None:
+                return None
+            native_foreground(self.browser)
+            actual = self.browser.observe(native_cancel)
+            check()
+            if actual.frame.identity != self.browser.identity or actual.url != self.scope.current_browser_url:
+                raise Rejected("CONTROL: Current browser location changed outside the approved task. Start a fresh session.")
+            return actual
+
+        def save_summary():
+            text = self.scope.summary_text
+            digest = _text_digest(text)
+            if not digest or not self.output_path or self.output_parents is None:
+                raise Rejected("CONTROL: No verified source-bound local summary or exact new output path.")
+            selected = _selected_path(self.output_path)
+            if selected.exists() or _parent_snapshot(selected) != self.output_parents:
+                raise Rejected("CONTROL: Output path already exists or its selected directory changed.")
+            if self.notepad is None:
+                launch("notepad")
+            target = self.notepad
+            native_foreground(target)
+            # The output-path grant never comes from the model: only the local
+            # exact user-selected path can reach the existing Notepad broker.
+            initial = target.capture()
+            if initial.verified_text or initial.saved_path:
+                raise Rejected("CONTROL: New editor is no longer blank. No overwrite.")
+            auth = TaskAuthorization(target.identity, "notepad_draft", draft_text=text,
+                                     save_path=self.output_path, max_actions=2, ttl_seconds=120)
+            broker = DesktopBroker(auth, target,outer_cancel=command.cancel,outer_deadline=self.scope.deadline)
+            if bind_broker(broker) is not True:
+                broker.stop()
+                raise Rejected("CONTROL: Native editor lane was revoked.")
+            pending = None
+            try:
+                frame = broker.observe()
+                check()
+                pending = permit("draft", "notepad", value=text, target_verified=True)
+                report("acting", "Writing the locally retained model summary in verified fresh Notepad.")
+                action = DesktopAction("replace_text", "notepad_edit", text)
+                check()
+                if not self.scope.permit_current(pending):
+                    raise Rejected("CONTROL: Draft permit revoked.")
+                receipt = broker.step(action, frame)
+                check()
+                if (type(receipt) is not DesktopReceipt or receipt.action != action
+                        or receipt.completed or receipt.frame.identity != target.identity
+                        or _normalize_newlines(receipt.frame.verified_text) != _normalize_newlines(text)
+                        or receipt.frame.saved_path):
+                    raise Rejected("CONTROL: Actual Notepad draft did not verify.")
+                finish(pending, ActionEvidence("draft", "notepad", _identity_key(target.identity),
+                                              True, text=receipt.frame.verified_text, sha256=digest))
+                pending = None
+                if selected.exists() or _parent_snapshot(selected) != self.output_parents:
+                    raise Rejected("CONTROL: Selected new output path changed; no Save As permitted.")
+                pending = permit("save", "notepad", value=text, url=self.output_path, target_verified=True)
+                report("acting", "Verified actual draft. Saving to the explicitly granted new path.")
+                check()
+                action = DesktopAction("save_as", "notepad_save")
+                if not self.scope.permit_current(pending):
+                    raise Rejected("CONTROL: Save permit revoked.")
+                result = broker.step(action, receipt.frame)
+                check()
+                if (type(result) is not DesktopReceipt or result.action != action or not result.completed
+                        or not broker.completed or result.frame.identity != target.identity
+                        or not _same_path(result.frame.saved_path, self.output_path)
+                        or result.frame.saved_sha256 not in _draft_hashes(text)
+                        or _normalize_newlines(result.frame.verified_text) != _normalize_newlines(text)
+                        or _parent_snapshot(selected) != self.output_parents):
+                    raise Rejected("CONTROL: Actual new-file Save As verification failed; inspect without retry.")
+                finish(pending, ActionEvidence("save", "notepad", _identity_key(target.identity),
+                    True, text=result.frame.verified_text, sha256=result.frame.saved_sha256, path=result.frame.saved_path))
+                pending = None
+                return ControlResult(tuple(actions),
+                    "Actual new Notepad document saved; native readback and exact file hash verified.", saved=True)
+            finally:
+                if pending is not None:
+                    self.scope.fail(pending)
+                broker.stop()
+                target.close()
+                self.notepad = None
+
+        seen = set()
+        try:
+            for _ in range(6):
+                check()
+                actual = browser_observation()
+                context = {"approved_apps": list(self.scope.approved_apps),
+                           "approved_public_hosts": list(self.scope.approved_hosts),
+                           "opened_apps": [name for name,target in (("chrome",self.browser),("notepad",self.notepad)) if target is not None],
+                           "new_file_path_granted": bool(self.output_path),
+                           "prior_local_page_summary_available": self.scope.summary_text is not None,
+                           "remaining_actions": self.scope.remaining_actions,
+                           "direct_search_query":command.search_query,
+                           "verified_receipts": [{"kind": x.kind, "app": x.app} for x in self.scope.receipts],
+                           "verified_steps_this_turn": list(actions)}
+                kinds = ["reply","done","stop"]
+                if any(name not in context["opened_apps"] for name in self.scope.approved_apps):
+                    kinds.append("launch")
+                screen = None
+                screen_parts = ()
+                def screen_guard():
+                    if not guard() or self.browser is None or actual is None:
+                        return False
+                    try:
+                        return self.browser.identity==actual.frame.identity and self.browser._require_foreground()==actual.frame.identity.hwnd
+                    except Rejected:
+                        return False
+                if actual is not None:
+                    # No image, visible screen text or link metadata may reach
+                    # any provider without separate prior explicit consent.
+                    if self.scope.allow_provider_frames:
+                        from .control_screen import prepare_control_screen
+                        screen = prepare_control_screen(actual, identity=self.browser.identity,
+                            approved_hosts=self.scope.approved_hosts,
+                            allow_provider_frames=True, guard_ok=screen_guard)
+                        context["current_public_page"] = screen.context
+                        screen_parts = ({"inlineData":{"mimeType":"image/png","data":screen.image_b64}},)
+                        kinds.append("search")
+                        if any(link.allowed for link in actual.links):
+                            kinds.append("open_link")
+                        if actual.visible_text:
+                            kinds.append("summarize")
+                if self.output_path and self.scope.summary_text and "notepad" in self.scope.approved_apps:
+                    kinds.append("save_summary")
+                report("thinking", "Planning against current scoped state and verified prior steps.")
+                def presend():
+                    if not guard():
+                        return False
+                    if screen is not None:
+                        return screen.check_delivery(screen_guard)
+                    return True
+                proposal = self.planner(command.transcript, context, allowed_kinds=tuple(kinds),
+                    screen_parts=screen_parts, guard_ok=guard, remote_consent=True, pre_send=presend)
+                check()
+                if type(proposal) is not ControlProposal or proposal.kind not in kinds:
+                    raise Rejected("CONTROL: Invalid proposal; no action.")
+                step = (proposal.kind, proposal.argument)
+                if step in seen:
+                    raise Rejected("CONTROL: Repeated same proposed operation; no duplicate input.")
+                seen.add(step)
+                if proposal.kind in {"done", "stop"}:
+                    return ControlResult(tuple(actions), ("Verified local steps: "+", ".join(actions)
+                        if actions else "No native action executed.") + ". No broader completion claimed.")
+                if proposal.kind == "reply":
+                    # This is untrusted model-generated conversational advice,
+                    # never a verified action receipt or an authority source.
+                    return ControlResult(tuple(actions), ("Verified local steps: "+", ".join(actions)+". " if actions else "")
+                                         + "Model reply (not native verification): "+proposal.argument)
+                if proposal.kind == "launch":
+                    if proposal.argument not in self.scope.approved_apps:
+                        raise Rejected("CONTROL: App outside local grant.")
+                    launch(proposal.argument)
+                    if proposal.argument=="notepad":
+                        return ControlResult(tuple(actions),"Verified new blank Notepad window opened.")
+                    continue
+                if proposal.kind == "save_summary":
+                    return save_summary()
+                if actual is None or screen is None:
+                    raise Rejected("CONTROL: No current consented actual browser observation.")
+                # Reobserve between provider proposal and native work. Do not
+                # reuse stale pixels/link IDs following screen or user change.
+                if proposal.kind == "search":
+                    p = permit("search", "chrome", value=proposal.argument, target_verified=True)
+                    try:
+                        report("acting", "Performing the exact approved public search.")
+                        result = self.browser.search(proposal.argument, actual, native_cancel, guard_ok=lambda:guard() and self.scope.permit_current(p))
+                        check()
+                        finish(p, ActionEvidence("search","chrome",_identity_key(self.browser.identity),
+                                                  True,url=result.url,query=proposal.argument))
+                    except Exception:
+                        self.scope.fail(p)
+                        raise
+                    continue
+                if proposal.kind == "open_link":
+                    choices=[(i,x) for i,x in enumerate(actual.links,1) if x.id==proposal.argument]
+                    if len(choices)!=1 or not choices[0][1].allowed:
+                        raise Rejected("CONTROL: Link is not a unique current approved visible public destination.")
+                    ordinal,link=choices[0]
+                    evidence=VisibleLink(_identity_key(self.browser.identity),actual.revision,
+                        actual.url,actual.frame.captured_at,ordinal,link.label,link.url)
+                    p=permit("open_link","chrome",url=link.url,title=link.label,ordinal=ordinal,
+                             evidence=evidence,target_verified=True)
+                    try:
+                        report("acting","Opening the observed approved public result.")
+                        result=self.browser.open_link(link.id,actual,native_cancel,guard_ok=lambda:guard() and self.scope.permit_current(p))
+                        check()
+                        finish(p,ActionEvidence("open_link","chrome",_identity_key(self.browser.identity),
+                                              True,url=result.url,source_url=actual.url))
+                    except Exception:
+                        self.scope.fail(p)
+                        raise
+                    continue
+                if proposal.kind == "summarize":
+                    p=permit("summarize","chrome",target_verified=True)
+                    try:
+                        current=browser_observation()
+                        if not _observation_same(actual,current):
+                            raise Rejected("CONTROL: Visible source changed before summary acceptance.")
+                        digest=_text_digest(proposal.argument)
+                        if not digest:
+                            raise Rejected("CONTROL: Invalid model-generated page summary.")
+                        finish(p,ActionEvidence("summarize","chrome",_identity_key(self.browser.identity),
+                                              True,text=proposal.argument,sha256=digest,source_url=current.url))
+                    except Exception:
+                        self.scope.fail(p)
+                        raise
+                    return ControlResult(tuple(actions), "Model summary of the verified visible page (factual accuracy not independently verified): "+proposal.argument,
+                                         summary=proposal.argument)
+            raise Rejected("CONTROL: Bounded per-turn plan exhausted. No additional native actions.")
+        finally:
+            self.scope.revoke_command()

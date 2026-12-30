@@ -1,0 +1,144 @@
+"""Portable validation and actual Windows Tk consent dialog tests."""
+from pathlib import PureWindowsPath
+import sys
+import tkinter as tk
+from tkinter import ttk
+import unittest
+
+from skydive_assist.control_session_ui import build_choices, review_control_session, ControlSessionChoices
+from skydive_assist.session import Rejected
+
+
+class LocalChoicesTests(unittest.TestCase):
+    def choices(self, **updates):
+        values = dict(output_path=r"C:\Users\Test\Desktop\new-summary.txt", ttl="300",
+                      commands="8", actions="24", voice=True, frames=True,
+                      chrome=True, notepad=True, hosts="www.google.com, Docs.Python.org",
+                      path_exists=lambda _p:False)
+        values.update(updates)
+        return build_choices(**values)
+
+    def test_exact_scope_and_limits(self):
+        result = self.choices()
+        self.assertIs(type(result), ControlSessionChoices)
+        self.assertEqual(result.applications, ("chrome", "notepad"))
+        self.assertEqual(result.domains, ("www.google.com", "docs.python.org"))
+        self.assertEqual(result.output_path, r"C:\Users\Test\Desktop\new-summary.txt")
+        self.assertEqual(PureWindowsPath(result.output_directory), PureWindowsPath(r"C:\Users\Test\Desktop"))
+        self.assertEqual((result.ttl_seconds,result.max_tasks,result.max_actions), (300,8,24))
+        with self.assertRaises(AttributeError):
+            result.max_actions = 90
+
+    def test_consent_required_and_scope_is_not_inferred(self):
+        for change in ({"voice":False}, {"voice":1}, {"frames":False},
+                       {"chrome":False,"notepad":False}):
+            with self.subTest(change=change), self.assertRaises(Rejected):
+                self.choices(**change)
+        no_browser = self.choices(chrome=False, frames=False, hosts="localhost")
+        self.assertEqual(no_browser.domains, ())
+        self.assertEqual(no_browser.applications, ("notepad",))
+        self.assertFalse(no_browser.allow_provider_frames)
+        no_editor = self.choices(notepad=False, output_path=r"Z:\unknown.txt",
+                                 path_exists=lambda _p:self.fail("Excluded output touched"))
+        self.assertEqual(no_editor.applications, ("chrome",))
+        self.assertIsNone(no_editor.output_path)
+
+    def test_selected_structural_requires_exact_preview_and_distinct_consent(self):
+        only = dict(chrome=False, notepad=False, selected_structural=True,
+                    selected_structural_label="Reviewed Settings window")
+        choice = self.choices(**only)
+        self.assertTrue(choice.selected_structural)
+        self.assertEqual(choice.applications, ())
+        self.assertEqual(choice.domains, ())
+        self.assertIsNone(choice.output_path)
+        self.assertTrue(choice.allow_provider_frames)
+        self.assertFalse(self.choices(selected_structural_label="Reviewed window").selected_structural)
+        for label in (None, "", " ", "Review\nnext", "x"*181):
+            with self.subTest(label=label), self.assertRaises(Rejected):
+                self.choices(**dict(only, selected_structural_label=label))
+        for mixed in ({"chrome":True}, {"notepad":True}, {"chrome":True,"notepad":True}):
+            with self.subTest(mixed=mixed), self.assertRaises(Rejected):
+                self.choices(**dict(only, **mixed))
+        with self.assertRaises(Rejected):
+            self.choices(**dict(only, frames=False))
+        with self.assertRaises(Rejected):
+            self.choices(**dict(only, selected_structural=False))
+
+    def test_exact_local_new_txt_only(self):
+        for path in (None, "", r"..\new.txt", r"\\server\result.txt",
+                     r"C:\folder\result.exe", r"C:\folder\..\result.txt",
+                     r"C:\folder\result.txt:stream", r"C:\folder\CON.txt"):
+            with self.subTest(path=path), self.assertRaises(Rejected):
+                self.choices(output_path=path)
+        with self.assertRaises(Rejected):
+            self.choices(path_exists=lambda _p:True)
+        def inaccessible(_path):
+            raise OSError("Cannot inspect")
+        with self.assertRaises(Rejected):
+            self.choices(path_exists=inaccessible)
+
+    def test_no_domain_wildcards_paths_or_duplicates(self):
+        for raw in ("", "*.python.org", "https://python.org", "python.org:443",
+                    "python.org/path", "python.org@bad.com", "localhost", "internal.local",
+                    "127.0.0.1", "a..org", "bad-.com", "python.org, PYTHON.ORG",
+                    "docs.python.org", "www.google.com, onion.onion"):
+            with self.subTest(raw=raw), self.assertRaises(Rejected):
+                self.choices(hosts=raw)
+
+    def test_invalid_bounds_refused(self):
+        for change in ({"ttl":"301"}, {"ttl":"0"}, {"commands":"21"},
+                       {"commands":True}, {"actions":"-1"}, {"actions":"65"},
+                       {"actions":"1.0"}):
+            with self.subTest(change=change), self.assertRaises(Rejected):
+                self.choices(**change)
+
+
+@unittest.skipUnless(sys.platform=="win32", "Actual local Tk consent modal requires Windows desktop")
+class ActualConsentModalTests(unittest.TestCase):
+    def setUp(self):
+        self.root=tk.Tk()
+        self.root.geometry("320x160")
+        self.root.update()
+        self.addCleanup(self.root.destroy)
+
+    @staticmethod
+    def _children(widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from ActualConsentModalTests._children(child)
+
+    def _modal_interaction(self, interaction):
+        errors=[]
+        def callback():
+            dialogs=[w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel)]
+            try:
+                self.assertEqual(len(dialogs),1)
+                interaction(dialogs[0],list(self._children(dialogs[0])))
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                for dialog in dialogs:
+                    if dialog.winfo_exists():
+                        dialog.destroy()
+        self.root.after(150, callback)
+        self.assertIsNone(review_control_session(self.root))
+        if errors:
+            raise errors[0]
+
+    def test_close_without_arm_returns_none_and_no_authority(self):
+        def cancel(dialog, children):
+            btn=next(w for w in children if isinstance(w,ttk.Button) and w.cget("text")=="Cancel")
+            self.assertTrue(btn.winfo_viewable())
+            btn.invoke()
+        self._modal_interaction(cancel)
+
+    def test_arm_button_visible_but_unchecked_consent_does_not_return(self):
+        def interact(dialog, children):
+            arm=next(w for w in children if isinstance(w,ttk.Button) and w.cget("text")=="Arm this exact session")
+            cancel=next(w for w in children if isinstance(w,ttk.Button) and w.cget("text")=="Cancel")
+            self.assertTrue(arm.winfo_viewable())
+            self.assertTrue(cancel.winfo_viewable())
+            arm.invoke()
+            self.assertTrue(dialog.winfo_exists())
+            cancel.invoke()
+        self._modal_interaction(interact)

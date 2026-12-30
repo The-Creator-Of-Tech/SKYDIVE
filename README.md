@@ -39,6 +39,37 @@ The separate native broker verifies each action. Unknown apps, commands,
 credentials, unrelated windows, message sending, payments, overwrite and
 unapproved external actions are excluded.
 
+## Deliberate spoken computer-control candidate (development branch)
+
+The new **Control** button in the floating bar arms one finite local grant.
+Choose isolated public Chrome and/or a new blank Notepad, exact public HTTPS
+hosts, one absent local .txt output path, and explicit provider-sharing
+choices. Then use **Hold talk** for each deliberate instruction; ordinary
+operations inside that grant do not require a second transcript submission.
+The control session uses the existing normal Windows activation, exact native
+identity, human-input cancellation, emergency Stop, and independent action
+and result checks. Model proposals cannot create their own authority. The
+separate legacy Live review workflow is still available.
+
+The held audio is sent to Gemini Live and a separate one-shot recognition
+request over the exact locally sealed turn. Final recognition must complete
+before planning; partial/ambient/model-output speech never acts. The selected
+public page frame and bounded visible text are shared only after explicit
+frame consent. A model-generated summary is shown locally and identified as
+unverified in factual accuracy; actual native/file receipts are authoritative.
+Voice output is not a receipt for native work. No paid fallback.
+
+Dynamic browser navigation selects only exact independently observed public
+links on preapproved hosts. Generic link order is **not** evidence of organic
+search-result rank: say the exact visible result title instead of an ambiguous
+ordinal where rank cannot be verified. New document saving verifies exact
+native readback and the actual new file's digest; no overwrite or model-chosen
+output path. Unexpected/uncertain effects stop rather than retry silently.
+
+**Status:** this is an implementation candidate, not verified complete
+continuous interactive Windows/Gemini acceptance. See
+[development evidence and limitations](docs/DELIBERATE-CONTROL.md).
+
 ## Optional Gemini voice and selected-app guidance
 
 Enter your own key in the local Settings wizard. It remains process-local;

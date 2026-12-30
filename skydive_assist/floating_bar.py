@@ -111,6 +111,7 @@ class _BarState:
         self.privacy = "App-only · consent required"
         self._levels = deque(maxlen=14)
         self.media_phase = None
+        self.control_active = False
 
     def media_caption(self):
         """Separate observed audio lane from the concurrent desktop-task phase."""
@@ -120,7 +121,7 @@ class _BarState:
 
     def active(self):
         """Conservative visibility latch: don't hide a live audio lane."""
-        return self.phase in BUSY_PHASES or self.media_phase in VOICE_PHASES
+        return self.phase in BUSY_PHASES or self.media_phase in VOICE_PHASES or self.control_active
 
     def status_update(self, text, phase):
         if phase not in PHASES:
@@ -168,14 +169,20 @@ class FloatingBar:
 
     def __init__(self, root, on_submit, on_mic, on_stop, on_settings, on_restore,
                  on_capture, on_live, *, on_approve=None, on_reject=None,
-                 on_select=None, on_guide=None, on_use_heard=None):
+                 on_select=None, on_guide=None, on_use_heard=None, on_control=None,
+                 on_control_press=None, on_control_release=None, on_control_abort=None):
         self.root = root
         self._callbacks = {
             "submit": on_submit, "mic": on_mic, "stop": on_stop,
             "settings": on_settings, "restore": on_restore, "capture": on_capture,
             "live": on_live, "approve": on_approve, "reject": on_reject,
             "select": on_select, "guide": on_guide, "heard": on_use_heard,
+            "control": on_control,
         }
+        hold_callbacks = (on_control_press, on_control_release, on_control_abort)
+        self._hold_callbacks = hold_callbacks if all(callable(fn) for fn in hold_callbacks) else None
+        self._held_input = None
+        self._hold_available = False
         self._state = _BarState()
         self._history = ()
         self._exact_proposal = None
@@ -305,7 +312,20 @@ class FloatingBar:
         stop_button.bind("<Enter>", lambda _: stop_button.configure(bg="#834951"))
         stop_button.pack(side="right", fill="y", padx=(3,0))
         self._button(row, "Live", key="live").pack(side="right", fill="y", padx=(3,0))
-        self._button(row, "Dictate", key="mic").pack(side="right", fill="y", padx=(3,0))
+        self._mic_button = self._button(row, "Dictate", key="mic")
+        self._mic_button.pack(side="right", fill="y", padx=(3,0))
+        if self._hold_callbacks is not None:
+            # The button has no command callback: only an actual local press
+            # followed by its corresponding release can delimit a voice turn.
+            self._hold_button = self._button(row, "Hold talk", command=lambda:None)
+            self._hold_button.configure(state="disabled")
+            self._hold_button.bind("<ButtonPress-1>",lambda _ev:self._hold_press("mouse"))
+            self._hold_button.bind("<ButtonRelease-1>",lambda _ev:self._hold_release("mouse"))
+            self._hold_button.bind("<KeyPress-space>",lambda _ev:self._hold_press("space"))
+            self._hold_button.bind("<KeyRelease-space>",lambda _ev:self._hold_release("space"))
+            self._hold_button.bind("<FocusOut>",lambda _ev:self._abort_hold())
+            self._hold_button.bind("<Unmap>",lambda _ev:self._abort_hold())
+
         self.submit_button = self._button(row, "Send", key="submit",
                                           command=self._submit, accent=True)
         self.submit_button.pack(side="right", fill="y", padx=(3,0))
@@ -315,6 +335,10 @@ class FloatingBar:
         footer.pack_propagate(False)
         self._button(footer, "Target", key="select").pack(side="left", padx=(0,4))
         self._button(footer, "View", key="capture", command=self._capture).pack(side="left")
+        # Explicit control grant is visible even between automatic tasks.
+        if self._callbacks["control"] is not None:
+            self.control_button = self._button(footer, "Control off", key="control")
+            self.control_button.pack(side="left", padx=(4,0))
         self.privacy_label = tk.Label(footer, bg=SHELL, fg=AMBER,
                                       anchor="e", width=34, font=("Segoe UI",8,"bold"))
         # Reserve privacy space before the flexible status label so even a
@@ -341,6 +365,10 @@ class FloatingBar:
         self.current_live_label.pack(fill="x",pady=(0,2),ipadx=5,ipady=2)
         self.current_task_label=tk.Label(self.panel,text="Current task: none",bg=FIELD,fg=TEXT,anchor="w",justify="left",wraplength=600,font=("Segoe UI",9))
         self.current_task_label.pack(fill="x",pady=(0,4),ipadx=5,ipady=2)
+        self.control_status_label=tk.Label(self.panel,text="",bg=FIELD,fg=AMBER,anchor="w",
+                                            justify="left",wraplength=600,font=("Segoe UI",9,"bold"))
+        if self._callbacks["control"] is not None:
+            self.control_status_label.pack(fill="x",pady=(0,4),ipadx=5,ipady=2)
         self.heard_label=tk.Label(self.panel,text="",bg=SHELL,fg=AMBER,anchor="w",wraplength=600,font=("Segoe UI",9))
         self.heard_label.pack(fill="x",pady=(0,4))
         self.history_pane = tk.Frame(self.panel, bg=FIELD)
@@ -405,6 +433,11 @@ class FloatingBar:
             return False
         callback = self._callbacks.get(action)
         if callback is None:
+            return False
+        if action in {"stop", "control"}:
+            # Stop/revoke cannot leave a local push-to-talk gesture pending.
+            self._abort_hold()
+        if action == "control" and not self._control_allowed("control"):
             return False
         if action == "approve":
             if self._exact_proposal is None or self._state.phase in BUSY_PHASES:
@@ -549,6 +582,100 @@ class FloatingBar:
         else:
             self.expand(animate=True)
 
+    def _hold_press(self, source):
+        if (not self._closed and self._state.control_active and self._hold_available
+                and self._hold_callbacks is not None and self._held_input is None):
+            self._held_input = source
+            self._hold_button.configure(text="Release")
+            try:
+                self._hold_callbacks[0]()
+            except Exception:
+                self._abort_hold()
+        return "break"
+
+    def _hold_release(self, source):
+        if self._held_input == source:
+            self._held_input = None
+            self._hold_button.configure(text="Hold talk")
+            try:
+                self._hold_callbacks[1]()
+            except Exception:
+                # If matching release failed, revoke the exact local turn.
+                try:
+                    self._hold_callbacks[2]()
+                except Exception:
+                    self._invoke("stop")
+        return "break"
+
+    def _abort_hold(self):
+        if self._held_input is not None:
+            self._held_input = None
+            if hasattr(self, "_hold_button") and not self._closed:
+                try:
+                    self._hold_button.configure(text="Hold talk")
+                except tk.TclError:
+                    pass
+            try:
+                self._hold_callbacks[2]()
+            except Exception:
+                self._invoke("stop")
+        return "break"
+
+    def _sync_hold_control(self):
+        if self._hold_callbacks is None:
+            return
+        active = self._state.control_active
+        if active:
+            if self._mic_button.winfo_manager():
+                self._mic_button.pack_forget()
+                self._hold_button.pack(side="right",fill="y",padx=(3,0),
+                                       before=self.submit_button)
+            self._hold_button.configure(state="normal" if self._hold_available else "disabled")
+        else:
+            self._abort_hold()
+            if self._hold_button.winfo_manager():
+                self._hold_button.pack_forget()
+                self._mic_button.pack(side="right",fill="y",padx=(3,0),
+                                      before=self.submit_button)
+
+    def set_control_hold_available(self, available):
+        """Controller's observed command-capture readiness, not authorization."""
+        if self._closed:
+            return
+        if type(available) is not bool:
+            raise ValueError("Hold-to-command readiness must be an exact boolean.")
+        if not available:
+            self._abort_hold()
+        self._hold_available = available and self._state.control_active
+        self._sync_hold_control()
+
+    def set_control_session(self, active, status=""):
+        """Controller-provided actual session state; never grants authority."""
+        if self._closed:
+            return
+        if type(active) is not bool:
+            raise ValueError("Control session state must be an exact boolean.")
+        self._state.control_active = active
+        if not active:
+            self._hold_available = False
+        self._sync_hold_control()
+        caption = _single_line(status, 180)
+        self.control_status_label.configure(
+            text=("Control authorized: " if active else "Control off: ") +
+                 (caption or ("bounded session" if active else "No automatic command authority")),
+            fg=AMBER if active else MUTED)
+        if hasattr(self, "control_button"):
+            # Caption does not depend on phase; even an active task can be revoked.
+            self.control_button.configure(
+                text="End control" if active else "Control off",
+                fg=AMBER if active else TEXT)
+        if not self._proposal_present:
+            self._replace_text(self.proposal_text,
+                "No pending consequential review. Only currently approved session actions may run."
+                if active else "No pending action. Nothing executes without approval.")
+        self._render_state()
+        self._finish_pending_if_inactive()
+
     def set_current_status(self,live,task):
         """Current state is separate from timestamped historical activity."""
         if self._closed:
@@ -577,6 +704,8 @@ class FloatingBar:
     def _control_allowed(self,key):
         if self._callbacks.get(key) is None:
             return False
+        if key == "control" and self._state.control_active:
+            return True  # Revoking a control grant is always available.
         if self._interaction_override is not None and key in self._interaction_override:
             return bool(self._interaction_override[key])
         return self._state.phase not in BUSY_PHASES
@@ -643,7 +772,9 @@ class FloatingBar:
         self._exact_proposal = _proposal_text(text)
         self._proposal_present = text is not None
         if text is None:
-            value = "No pending action. Nothing executes without approval."
+            value = ("No pending consequential review. Only currently approved session actions may run."
+                     if self._state.control_active else
+                     "No pending action. Nothing executes without approval.")
         elif self._exact_proposal is None:
             value = "Exact action is not safely displayable here. Open the main console to review."
         else:
@@ -708,6 +839,9 @@ class FloatingBar:
         busy = self._state.phase in BUSY_PHASES
         for key in ("submit", "capture", "mic", "live", "select"):
             self._buttons[key].configure(state="normal" if self._control_allowed(key) else "disabled")
+        if "control" in self._buttons:
+            self._buttons["control"].configure(
+                state="normal" if self._control_allowed("control") else "disabled")
         # Review buttons preserve exact-proposal validity and are never
         # enabled merely because an animation or model returned.
         self.approve_button.configure(state="normal" if not busy and
@@ -774,6 +908,7 @@ class FloatingBar:
     def hide(self):
         if self._closed:
             return
+        self._abort_hold()
         # Never turn off the visible privacy indicator while work/media is
         # still active. Stop is delegated to the controller; only a subsequent
         # real terminal state causes the requested hide.
@@ -802,6 +937,7 @@ class FloatingBar:
     def close(self):
         if self._closed:
             return
+        self._abort_hold()
         if self._state.active():
             if not self._close_pending:
                 self._close_pending = True

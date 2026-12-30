@@ -108,7 +108,11 @@ class DesktopController:
         self.bar=FloatingBar(root,self.submit,self.dictate,self.stop,self.settings,
                              self.show_panel,self.capture,self.live,
                              on_select=self.select_app,on_guide=self.show_guide,
-                             on_use_heard=getattr(self,"use_heard",None))
+                             on_use_heard=getattr(self,"use_heard",None),
+                             on_control=getattr(self,"control_toggle",None),
+                             on_control_press=getattr(self,"_command_press",None),
+                             on_control_release=getattr(self,"_command_release",None),
+                             on_control_abort=getattr(self,"_command_abort",None))
         self.hotkey=EmergencyHotkey(self.emergency_stop)
         hotkey_ok=self.hotkey.start()
         self.panel_requested=threading.Event()

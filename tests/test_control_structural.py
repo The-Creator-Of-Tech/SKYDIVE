@@ -1,0 +1,78 @@
+"""Portable policy/orchestration evidence, synthetic native and planner only."""
+from io import BytesIO
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+from test_agent_session import TestNative, SID
+from skydive_assist.agent_session import NextAction
+from skydive_assist.control_session import ControlSession
+from skydive_assist.control_structural import StructuralControlRunner
+from skydive_assist.session import Rejected
+
+
+class NativeBoundary(TestNative):
+    _known_navigation = True
+    requires_action_review = False
+    def _foreground(self): return self.identity.hwnd
+    def close(self): pass
+
+
+class StructuralTests(unittest.TestCase):
+    def setUp(self):
+        self.patch = patch("skydive_assist.control_structural.AgentNativeTarget", NativeBoundary)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.scope = ControlSession(authorized=True,approved_apps=(),approved_hosts=(),
+                                    allow_provider_frames=True,selected_structural=True,
+                                    max_actions=4)
+        self.target = NativeBoundary(time.monotonic)
+        self.calls = []
+        self.reviewed = self.target.observe()
+        self.scroll = NextAction("scroll",SID,"down",1,"scroll_changed")
+
+    def run_command(self, runner, text, revision=1):
+        command = self.scope.begin_command(text,revision,revision,voice_current=lambda:True)
+        return runner.run(command,threading.Event(),foreground=lambda *a:None,
+                          guard_ok=lambda:True,bind_broker=lambda b:True,emit=lambda *a:None)
+
+    def test_verified_transition_retained_for_next_deliberate_command(self):
+        def planner(*a,**kw):
+            self.calls.append(1)
+            return self.scroll if len(self.calls)%2 else NextAction("done","",text="Review")
+        runner=StructuralControlRunner(self.scope,self.target,self.reviewed,planner=planner)
+        first=self.run_command(runner,"Scroll down")
+        second=self.run_command(runner,"Scroll down",2)
+        self.assertEqual(first.verified_actions,("scroll",))
+        self.assertEqual(second.verified_actions,("scroll",))
+        self.assertEqual(self.scope.remaining_actions,2)
+        self.assertIn("review",second.message)
+        self.assertEqual(len(self.target.executed),2)
+
+    def test_changed_pixels_no_provider_or_input(self):
+        runner=StructuralControlRunner(self.scope,self.target,self.reviewed,planner=lambda *a,**kw:self.calls.append(1))
+        image=BytesIO(); Image.new("RGB",(200,100),"black").save(image,format="PNG")
+        self.target.png=image.getvalue()
+        with self.assertRaises(Rejected): self.run_command(runner,"Scroll down")
+        self.assertEqual(self.calls,[]); self.assertEqual(self.target.executed,[])
+
+    def test_model_cannot_choose_other_action_or_command_becomes_stale(self):
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                self.setUp() if stale else None
+                def planner(*a,**kw):
+                    if stale: self.scope.revoke_command()
+                    return self.scroll if stale else NextAction("click",SID)
+                runner=StructuralControlRunner(self.scope,self.target,self.reviewed,planner=planner)
+                with self.assertRaises(Rejected): self.run_command(runner,"Scroll down")
+                self.assertEqual(self.target.executed,[])
+
+    def test_grant_cannot_be_mixed_or_downgraded(self):
+        with self.assertRaises(Rejected): ControlSession(authorized=True,selected_structural=True,allow_provider_frames=True)
+        with self.assertRaises(Rejected): ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True)
+        with self.assertRaises(Rejected): ControlSession(authorized=True,approved_apps=(),approved_hosts=())
+        self.target.requires_action_review=True
+        with self.assertRaises(Rejected): StructuralControlRunner(self.scope,self.target,self.reviewed)

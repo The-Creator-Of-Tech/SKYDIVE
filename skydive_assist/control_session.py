@@ -1,0 +1,746 @@
+"""Local opt-in capability gate for a deliberate voice-control session.
+
+Only trusted local UI/controller code may create grants, admit a sealed speech
+turn, claim a permit or return native evidence. A planner can propose an
+operation, never create a grant/permit/evidence. This is NOT a replacement for
+fresh native target/provenance, ordinary-token, password, isolated-profile,
+workspace/no-overwrite or postcondition checks in the existing brokers.
+Passing a permit to a worker means that worker must also check the supplied
+cancel event at the last native dispatch gate. No ambient speech, stale task,
+model output or old screenshot grants authority.
+"""
+from dataclasses import dataclass, field
+from hashlib import sha256
+from ipaddress import ip_address
+import ntpath
+import math
+import re
+import secrets
+import threading
+import time
+from pathlib import PureWindowsPath, PurePosixPath
+from urllib.parse import parse_qs, urlsplit
+
+from .session import Rejected
+from .workspace_output import validate_parts
+
+APPS = frozenset({"chrome", "notepad"})
+KINDS = frozenset({"launch", "search", "open_link", "summarize", "draft", "save", "structural", "switch"})
+STRUCTURAL = frozenset({"scroll", "expand", "collapse", "focus", "wait"})
+MAX_COMMANDS = 20
+MAX_ACTIONS = 64
+MAX_TTL = 1800
+MAX_OBSERVATION_AGE = 10.0
+MAX_TEXT = 16_000
+MAX_TRANSCRIPT = 1000
+MAX_QUERY = 300
+
+
+@dataclass(frozen=True)
+class ControlCommand:
+    epoch: int
+    voice_revision: int
+    command_revision: int
+    transcript: str = field(repr=False)
+    issued_at: float
+    token: str = field(repr=False)
+    cancel: threading.Event = field(repr=False, compare=False)
+    # A direct public search utterance is restricted to that exact query and
+    # Chrome only, even if its literal query text mentions other operations.
+    search_query: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class VisibleLink:
+    """Exact current local browser observation, not a planner supplied URL."""
+    identity_key: str
+    revision: str
+    source_url: str = field(repr=False)
+    captured_at: float
+    ordinal: int
+    title: str = field(repr=False)
+    url: str = field(repr=False)
+    # Position among generic hyperlinks is NOT a verified search-result rank.
+    # Local browser adapter must independently verify actual result grouping.
+    result_rank_verified: bool = False
+
+
+@dataclass(frozen=True)
+class ActionPermit:
+    epoch: int
+    sequence: int
+    kind: str
+    app: str
+    value: str = field(repr=False)
+    url: str = field(repr=False)
+    title: str = field(repr=False)
+    ordinal: int
+    observed_revision: str
+    expected_identity: str
+    expected_source: str = field(repr=False)
+    token: str = field(repr=False)
+    cancel: threading.Event = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class ActionEvidence:
+    """Trusted local adapter report; never deserialize a model into this type.
+
+    verified must be true only after the independent native/readback gate. A
+    content digest authenticates text identity, NOT truth of a model summary.
+    A summary is a source-bound local draft, not independently verified facts.
+    """
+    kind: str
+    app: str
+    identity_key: str
+    verified: bool
+    url: str = field(default="",repr=False)
+    query: str = field(default="",repr=False)
+    text: str = field(default="", repr=False)
+    sha256: str = ""
+    path: str = field(default="",repr=False)
+    source_url: str = field(default="",repr=False)
+    blank: bool = False
+
+
+@dataclass(frozen=True)
+class ControlReceipt:
+    kind: str
+    app: str
+    sequence: int
+    verified: bool
+
+
+def _plain(value, limit, *, empty=False, multiline=False):
+    return (type(value) is str and len(value) <= limit and
+            (empty or bool(value.strip())) and
+            all(c.isprintable() or (multiline and c in "\r\n\t") for c in value))
+
+
+def _norm(text):
+    return " ".join(text.casefold().split())
+
+
+def _word(text, words):
+    return any(re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", text) for word in words)
+
+
+def _contains_literal(text, literal):
+    if not literal:
+        return False
+    return re.search(r"(?<!\w)" + re.escape(_norm(literal)) + r"(?!\w)", _norm(text)) is not None
+
+
+def _private_text(value):
+    # Conservative automatic-lane check; not a comprehensive DLP scanner.
+    return (bool(re.search(r"(?i)(?:password|api[-_ ]?key|otp|token|recovery phrase|seed phrase|passphrase|private key|secret key|backup codes?|routing number|account number|(?:upi\s+)?pin)\s*[:=]",value))
+            or bool(re.search(r"[A-Za-z]:[\\/]|\\\\|-----BEGIN|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|(?:\d[ -]?){10,}",value,re.I))
+            or bool(re.search(r"\b(?:my|our|meri|mera|mere)\s+(?:[\w-]+\s+){0,3}(?:recovery phrase|seed phrase|passphrase|private key|private ssh key|secret key|api key|password|otp|bank|routing number|account number|card number|backup code|social security number|aadhaar|aadhar|home address|street address)\b",_norm(value)))
+            or _word(_norm(value),("private ssh key",))
+            or bool(re.search(r"(?i)\b(?:upi\s+)?pin\s*(?:number\s*)?\d{3,8}\b",value))
+            or bool(re.search(r"(?i)\b(?:routing number|account number|social security number)\s*(?:[:=]\s*)?\d[\d -]{5,}",value)))
+
+
+def _public_query(value):
+    return (_plain(value,MAX_QUERY) and not _private_text(value)
+            and not _word(_norm(value),("my documents","my files","my file","my desktop","local file","local folder","my password","mera file","meri file","mere documents")))
+
+
+def _indirect(text):
+    """Reject interrogative, quoted/historical or uncertain reported intent."""
+    normalized=_norm(text)
+    # Hindi demonstrative "is page ki ... karo" is not English "is ...?".
+    hindi_demonstrative=bool(re.match(r"^is\s+\w+\s+(?:ki|ka|ke|ko|par|mein)\b",normalized) and _word(normalized,("karo","kar do","likho","kholo","samjhao")))
+    return ((bool(re.match(r"^(?:please\s+)?(?:how|why|what|where|when|who|which|would|could|should|do|did|does|is|are|was|were|have you|has|had|can i|can you explain|kya|kaise|kyu|क्या|कैसे)\b",normalized)) and not hindi_demonstrative)
+            or _word(normalized,("i said","i told","i asked","i wonder","i wondered","i thought","i was thinking","i was wondering","i might","i may","whether","yesterday","last time","earlier i","maine kaha","maine bola","मैंने कहा","मैंने बोला","soch raha","सोच रहा")))
+
+
+def _imperative(text):
+    """Only affirmative directly addressed command structures auto-execute.
+
+    Not a natural-language planner; arbitrary command objects remain dynamic.
+    Questions, reported speech, speculation and indirect desire without a
+    deliberate correction marker stay in the review/conversation lane.
+    """
+    n=_norm(text).strip(".! ")
+    if "?" in n:
+        return False
+    correction=bool(re.match(r"^(?:ruko|रुको|actually|instead|ab|now)\b[ ,:]*",n))
+    n=re.sub(r"^(?:(?:please|kindly|bro|cloudy|ab|now|actually|instead|ruko|रुको|कृपया|अब)\b[ ,:]+)+","",n)
+    n=re.sub(r"^(?:i want you to|can you please)\s+","",n)
+    if re.match(r"^(?:i|we|you|he|she|they|someone|suppose|maybe|perhaps|if|when|agar|maan lo|मान लो|मैंने|maine)\b",n):
+        return False
+    if re.match(r"^(?:open|launch|start|search|find|google|click|select|scroll|expand|collapse|focus|wait|switch|show|summarize|explain|write|type|draft|save|change)\b",n):
+        return True
+    if re.search(r"(?:\b(?:kholo|khol|khol do|karo|kar do|kariye|likho|likh do|samjhao|dhundo|dhundho|dekhao|dikhao|खोलो|खोल दो|करो|कर दो|लिखो|लिख दो|समझाओ|ढूंढो|खोजो|दिखाओ|सेव करो))$",n):
+        return True
+    return correction and bool(re.match(r"^(?:mujhe|मुझे)\s+.+\s+(?:chahiye|चाहिए)$",n))
+
+
+def _search_candidate(text):
+    m=re.fullmatch(r"\s*(?:please\s+)?(?:search(?:\s+for)?|find|google)\s+(.+?)\s*[.!?]?\s*",text,re.I|re.S)
+    if m is not None:
+        return m.group(1).strip(),False
+    m=re.fullmatch(r"\s*(.+?)\s+(?:search(?:\s+(?:karo|kar do|kariye))?|सर्च\s+करो|खोजो)\s*[.!]?\s*",text,re.I|re.S)
+    if m is None:
+        return None
+    return m.group(1).strip(),True
+
+
+def _direct_search_query(text):
+    """Bind a plainly addressed search-only turn, not general command parsing.
+
+    This allows harmless *research about* a risky operation, without treating
+    the literal search terms as executable instructions for later actions.
+    More complicated/mixed objectives use the ordinary independent gate.
+    """
+    candidate=_search_candidate(text)
+    if candidate is None or _indirect(text):return None
+    query,suffix=candidate
+    if suffix:
+        if (re.match(r"^(?:do not|don't|dont|never|not|mat|मत|nahi|नहीं|ruko|रुको|stop|say|pretend)\b",_norm(query)) or
+                _word(_norm(query),("open","launch","kholo","खोलो","write","likho","लिखो","save"))):
+            return None
+    if (not _public_query(query) or re.search(r"\b(?:and|then|aur)\s+(?:send|delete|purchase|buy|login|publish|save)\b",query,re.I)):
+        return None
+    return query
+
+
+def _positive(text):
+    """Conservative automatic capability filter; uncertain commands can be reviewed.
+
+    This is not a task planner or speech-recognition claim. The local command
+    mode must be explicit, and the model still proposes dynamic structured
+    steps. Deny obvious questions, negation, consequential requests and mixed
+    instruction injection instead of guessing that an utterance is harmless.
+    """
+    normalized = _norm(text)
+    if _indirect(text):
+        return False
+    if ("?" in normalized or any(ch in normalized for ch in ('"','“','”','‘','’','`'))
+            or _word(normalized, ("don't", "dont", "do not", "not", "never", "mat", "मत", "नहीं", "nahi", "no need", "pretend", "imagine", "hypothetical", "example", "say", "repeat", "teach me", "sikhao", "सिखाओ", "how to", "how do", "how does", "kaise", "कैसे", "what if", "do you know", "tell me how", "should i", "can i"))
+            or re.search(r"(?<!\w)'[^']+'(?!\w)",normalized)):
+
+        return False
+    if re.match(r"^(?:how\b|why\b|what\b|where\b|when\b|would\b|could\b|kya\b|kaise\b|kyu\b|क्या\b|कैसे\b)", normalized):
+        return False
+    if _word(normalized, ("payment", "pay", "purchase", "buy", "send", "email", "publish", "post", "delete", "remove", "overwrite", "password", "otp", "credential", "login", "log in", "sign in", "पैसे", "भुगतान", "खरीद", "भेजो", "हटाओ", "पासवर्ड", "भेज", "khareed", "bhejo", "hatado")):
+        return False
+    # Deliberate hold-to-command is not a guarantee that a conversational
+    # hello, arbitrary quotation, or ambient phrase was a desktop objective.
+    return _word(normalized,("open","launch","start","kholo","khol","खोलो","खोल","search","find","google","सर्च","खोज","ढूंढ","dhundo","dhundho",
+        "click","select","scroll","expand","collapse","focus","wait","switch","show","summarize","summary","explain","samjhao","सारांश","समझाओ",
+        "write","type","draft","likh","likho","लिख","लिखो","टाइप","save","सेव","सहेज","सहेजो","chahiye","चाहिए","instead","actually","change"))
+
+
+def _host(value):
+    if type(value) is not str or len(value)>253 or not value.isascii() or value!=value.lower():
+        return False
+    if value.endswith((".local", ".localhost", ".internal", ".intranet", ".lan", ".home", ".test", ".invalid", ".example", ".onion")) or "." not in value:
+        return False
+    try:
+        ip_address(value)
+        return False
+    except ValueError:
+        pass
+    # Exact literal host; reject unusual forms, numeric TLD and host wildcards.
+    labels=value.split(".")
+    return (labels[-1].isalpha() and len(labels[-1])>=2 and
+            not any(x.startswith("xn--") or x in {"login","signin","account","accounts","payment","checkout","billing","admin","password","session","token","download","delete","purchase","buy"} for x in labels) and
+            all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", x) for x in labels))
+
+
+def _public_url(url, hosts, *, result=False):
+    if not _plain(url, 4096) or any(c.isspace() or c=="\\" for c in url):
+        return False
+    try:
+        p=urlsplit(url)
+        if (p.scheme!="https" or p.username is not None or p.password is not None or p.port not in (None,443)
+                or not _host(p.hostname) or p.hostname not in hosts or p.fragment):
+            return False
+        if re.search(r"(?:^|/)(?:login|signin|sign-in|oauth|checkout|purchase|pay|settings|account|logout|delete|download)(?:/|$)",p.path,re.I):
+            return False
+        if result and p.query:
+            # Ordinary public result navigation only. No arbitrary query data
+            # or redirect targets. Common public video identifiers are allowed.
+            return (p.hostname in {"youtube.com","www.youtube.com"} and p.path=="/watch" and
+                    re.fullmatch(r"v=[A-Za-z0-9_-]{11}",p.query) is not None)
+        return True
+    except (ValueError, UnicodeError):
+        return False
+
+
+def _search_url(url, query, hosts):
+    if not _public_url(url,hosts):
+        return False
+    try:
+        p=urlsplit(url)
+        # The native browser adapter independently proves this exact search.
+        return (p.hostname=="www.google.com" and p.path=="/search" and
+                parse_qs(p.query,keep_blank_values=True).get("q")==[query])
+    except (ValueError, UnicodeError):
+        return False
+
+
+def _root(value):
+    if value is None:
+        return None
+    if not _plain(value,260) or "\x00" in value:
+        raise Rejected("Select a canonical existing local output directory.")
+    win=PureWindowsPath(value)
+    if re.fullmatch(r"[A-Za-z]:", win.drive) and win.is_absolute():
+        if len(win.parts)<2 or any(p in {".",".."} or p.endswith((" ",".")) for p in win.parts[1:]) or ":" in value[2:]:
+            raise Rejected("Output directory must be an explicit local non-root path.")
+        # The independent native workspace gate must pin/check the real root.
+        return ("windows",ntpath.normcase(ntpath.normpath(value)))
+    posix=PurePosixPath(value)
+    if not posix.is_absolute() or len(posix.parts)<2 or ".." in posix.parts:
+        raise Rejected("Output directory must be an explicit local non-root path.")
+    return ("posix",str(posix))
+
+
+def _safe_output(path, root):
+    if root is None or not _plain(path,260):
+        return False
+    platform,pinned=root
+    try:
+        if platform=="windows":
+            p=PureWindowsPath(path)
+            raw=path.replace("/","\\").split("\\")[1:]
+            if (not p.is_absolute() or not re.fullmatch(r"[A-Za-z]:",p.drive) or ":" in path[2:]
+                    or any(not part or part in {".",".."} or part.endswith(("."," ")) for part in raw)):
+                return False
+            # Exact direct child avoids alias traversal or changing directories.
+            if ntpath.normcase(ntpath.normpath(str(p.parent)))!=pinned or any(x==".." for x in p.parts):
+                return False
+        else:
+            p=PurePosixPath(path)
+            if (not p.is_absolute() or str(p.parent)!=pinned or ".." in p.parts or
+                    any(not x or x in {".",".."} for x in path.split("/")[1:])):
+                return False
+        validate_parts((p.name,),"text")
+        return True
+    except (Rejected,ValueError):
+        return False
+
+
+def _same_output(a,b,root):
+    return (_safe_output(a,root) and _safe_output(b,root) and
+            (ntpath.normcase(ntpath.normpath(a))==ntpath.normcase(ntpath.normpath(b))
+             if root[0]=="windows" else a==b))
+
+
+def _digest(text):
+    return sha256(text.replace("\r\n","\n").replace("\r","\n").encode("utf-8",errors="strict")).hexdigest()
+
+
+def _text_digest(text):
+    if not _plain(text,MAX_TEXT,multiline=True):
+        return None
+    try:
+        return _digest(text)
+    except UnicodeError:
+        return None
+
+
+class ControlSession:
+    """One user-reviewed app/provider/output scope, finite commands and actions.
+
+    Session consent is a visible local event, not a provider response. The
+    caller must use the actual local sealed PTT gate to construct voice_current
+    (a zero-argument quick predicate binding transcript + capture revision).
+    Native work still requires its existing independent guard and readback.
+    Rejected authorization is not a suggestion to bypass or retry.
+    """
+    def __init__(self, *, authorized, approved_apps=("chrome","notepad"),
+                 approved_hosts=("www.google.com",), output_path=None,
+                 allow_provider_frames=False, ttl_seconds=600, max_commands=8,
+                 max_actions=24, selected_structural=False, clock=time.monotonic):
+        if (authorized is not True or type(allow_provider_frames) is not bool or
+                type(selected_structural) is not bool or
+                type(approved_apps) is not tuple or (not approved_apps and not selected_structural) or
+                (selected_structural and (approved_apps or approved_hosts or output_path is not None or not allow_provider_frames)) or
+                any(type(x) is not str or x not in APPS for x in approved_apps) or len(set(approved_apps))!=len(approved_apps) or
+                type(approved_hosts) is not tuple or len(approved_hosts)>16 or
+                any(not _host(x) for x in approved_hosts) or len(set(approved_hosts))!=len(approved_hosts) or
+                ("chrome" in approved_apps and "www.google.com" not in approved_hosts) or
+                type(ttl_seconds) is not int or not 1<=ttl_seconds<=MAX_TTL or
+                type(max_commands) is not int or not 1<=max_commands<=MAX_COMMANDS or
+                type(max_actions) is not int or not 1<=max_actions<=MAX_ACTIONS or not callable(clock)):
+            raise Rejected("Explicit finite computer-control scope is required.")
+        if output_path is not None:
+            if not _plain(output_path,260):
+                raise Rejected("Select the exact new local text output path.")
+            win=PureWindowsPath(output_path)
+            path=win if re.fullmatch(r"[A-Za-z]:",win.drive) else PurePosixPath(output_path)
+            self._root=_root(str(path.parent))
+            if not _safe_output(output_path,self._root) or "notepad" not in approved_apps:
+                raise Rejected("Local output requires an exact approved new .txt path and blank editor scope.")
+        else:
+            self._root=None
+        self._output_path=output_path
+        self._output_directory=str(path.parent) if output_path is not None else None
+        self._approved_apps=approved_apps
+        self._approved_hosts=approved_hosts
+        self._allow_provider_frames=allow_provider_frames
+        self._selected_structural=selected_structural
+        self._max_actions=max_actions
+        self._max_commands=max_commands
+        self._clock=clock
+        self._issued=clock()
+        self._expires=self._issued+ttl_seconds
+        self._lock=threading.RLock()
+        self._closed=False
+        self._epoch=0
+        self._commands=0
+        self._actions=0
+        self._last_voice=-1
+        self._last_turn=-1
+        self._command=None
+        self._voice_current=None
+        self._pending=None
+        self._claimed=False
+        self._identities={}
+        self._browser_url=""
+        self._last_search=False
+        self._summary=None
+        self._draft=None
+        self._save_used=False
+        self._receipts=[]
+
+    @property
+    def deadline(self): return self._expires
+    @property
+    def output_path(self): return self._output_path
+    @property
+    def output_directory(self): return self._output_directory
+    @property
+    def approved_apps(self): return self._approved_apps
+    @property
+    def approved_hosts(self): return self._approved_hosts
+    @property
+    def allow_provider_frames(self): return self._allow_provider_frames
+    @property
+    def selected_structural(self): return self._selected_structural
+    @property
+    def max_actions(self): return self._max_actions
+    @property
+    def max_commands(self): return self._max_commands
+
+    @property
+    def receipts(self):
+        with self._lock:
+            return tuple(self._receipts[-12:])
+
+    @property
+    def remaining_actions(self):
+        with self._lock:
+            return max(0,self.max_actions-self._actions)
+
+    @property
+    def remaining_commands(self):
+        with self._lock:
+            return max(0,self.max_commands-self._commands)
+
+    @property
+    def current_browser_url(self):
+        with self._lock:
+            return self._browser_url
+
+    @property
+    def remaining_seconds(self):
+        with self._lock:
+            return max(0.0,self._expires-self._clock()) if self._live() else 0.0
+
+    @property
+    def summary_text(self):
+        """Local controller only. Never display as verified factual content."""
+        with self._lock:
+            return self._summary[1] if self._summary is not None else None
+
+    def _live(self):
+        now=self._clock()
+        return not self._closed and self._issued<=now<=self._expires
+
+    def _revoke_locked(self):
+        if self._command is not None:
+            self._command.cancel.set()
+        if self._claimed and self._pending is not None and self._pending.kind in {"search","open_link","launch"}:
+            # State may have changed during an uncertain native dispatch. Do
+            # not authorize new page-derived data from a stale prior summary.
+            if self._pending.app=="chrome":
+                self._browser_url=""
+                self._summary=None
+            if self._pending.app=="notepad":
+                self._draft=None
+        self._epoch+=1
+        self._command=None
+        self._voice_current=None
+        self._pending=None
+        self._claimed=False
+
+    def revoke_command(self):
+        """Local new speech/physical takeover/provider loss revokes pending work."""
+        with self._lock:
+            self._revoke_locked()
+
+    def close(self):
+        with self._lock:
+            self._revoke_locked()
+            self._closed=True
+            self._summary=None
+            self._draft=None
+            self._identities.clear()
+            self._browser_url=""
+
+    def _current_locked(self, command):
+        if (not self._live() or self._command is not command or
+                type(command) is not ControlCommand or command.cancel.is_set()):
+            return False
+        try:
+            return self._voice_current() is True
+        except Exception:
+            return False
+
+    def current(self, command):
+        with self._lock:
+            if self._current_locked(command):
+                return True
+            if self._command is command:
+                self._revoke_locked()
+            return False
+
+    def reserve_structural(self, command, steps=1):
+        """Trusted selected-target broker reserves independently bounded steps."""
+        with self._lock:
+            if (not self._selected_structural or not self.allow_provider_frames or
+                    not self._current_locked(command) or command.search_query is not None or
+                    self._pending is not None or type(steps) is not int or steps != 1 or
+                    self._actions >= self.max_actions):
+                raise Rejected("No current selected structural operation budget.")
+            self._actions += 1
+            return command.cancel
+
+    def begin_command(self, transcript, voice_revision, command_revision, *, voice_current):
+        """Admit a one-shot deliberate final local user turn, never model text.
+
+        voice_current binds the exact trusted local capture revision AND text;
+        it is checked on admission, each proposal, claim and completion. A new
+        deliberate command immediately invalidates old work before checking it.
+        """
+        with self._lock:
+            self._revoke_locked()
+            if (not self._live() or self._commands>=self.max_commands or self._actions>=self.max_actions or
+                    not _plain(transcript,MAX_TRANSCRIPT,multiline=True) or
+                    type(voice_revision) is not int or voice_revision<=self._last_voice or
+                    type(command_revision) is not int or command_revision<=self._last_turn or not callable(voice_current)):
+                raise Rejected("No new current sealed control command is authorized.")
+            # Consume revisions even when the automatic capability filter
+            # refuses a question/negative/ambiguous turn.
+            self._last_voice=voice_revision
+            self._last_turn=command_revision
+            self._commands+=1
+            try:
+                valid=voice_current() is True
+            except Exception:
+                valid=False
+            direct_query=_direct_search_query(transcript)
+            candidate=_search_candidate(transcript)
+            if (not valid or not _imperative(transcript) or _indirect(transcript) or _private_text(transcript) or
+                    (candidate is not None and not _public_query(candidate[0])) or
+                    (direct_query is None and not _positive(transcript))):
+                raise Rejected("Command is not an exact deliberate authorized ordinary task.")
+            command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,
+                self._clock(),secrets.token_hex(24),threading.Event(),direct_query)
+            self._command=command
+            self._voice_current=voice_current
+            return command
+
+    @staticmethod
+    def _search_intent(heard, correction):
+        return (_word(heard,("search","find","google","सर्च","खोज","ढूंढ","dhundo","dhundho")) or
+                (correction and _word(heard,("instead","actually","change","chahiye","चाहिए"))))
+
+    @staticmethod
+    def _ordinal_matches(heard,ordinal):
+        aliases={1:("first","1st","1","pehla","pehli","पहला","पहली"),
+                 2:("second","2nd","2","dusra","doosra","दूसरा","दूसरी"),
+                 3:("third","3rd","3","teesra","तीसरा"),
+                 4:("fourth","4th","4","चौथा"),5:("fifth","5th","5","पाँचवाँ")}
+        matched={i for i,words in aliases.items() if _word(heard,words)}
+        return matched=={ordinal}
+
+    def authorize(self, command, kind, app, *, value="", url="", title="", ordinal=0,
+                  evidence=None, target_verified=False):
+        """Validate one typed proposal against the exact live command and grant.
+
+        target_verified is a fresh local native check, NOT a planner field.
+        Existing native broker must separately enforce all pre/postconditions.
+        """
+        with self._lock:
+            if not self._current_locked(command):
+                if self._command is command:self._revoke_locked()
+                raise Rejected("Control command is stale or cancelled.")
+            if (self._pending is not None or self._actions>=self.max_actions or type(kind) is not str or kind not in KINDS or
+                    type(app) is not str or app not in self.approved_apps or type(target_verified) is not bool or
+                    not _plain(value,MAX_TEXT,empty=True,multiline=True) or not _plain(url,4096,empty=True) or
+                    not _plain(title,500,empty=True) or type(ordinal) is not int or not 0<=ordinal<=20):
+                raise Rejected("Invalid or exhausted scoped operation.")
+            heard=_norm(command.transcript)
+            if command.search_query is not None and (app!="chrome" or kind not in {"launch","search"}):
+                raise Rejected("This deliberate turn authorizes only the exact public search, not interpreting its query as another command.")
+            current=self._identities.get(app, "")
+            # Every current-window action uses the actual local target identity;
+            # launch is separately verified afterward as an exact fresh blank.
+            if kind!="launch" and (not target_verified or not current):
+                raise Rejected("Exact locally verified application target required.")
+            ok=False
+            expected_source=""
+            observed_revision=""
+            if kind=="launch":
+                if not value and not url and not title and ordinal==0 and evidence is None and not current:
+                    appwords=("chrome","क्रोम","browser","ब्राउज़र") if app=="chrome" else ("notepad","note pad","नोटपैड","नोट पैड")
+                    explicit=_word(heard,appwords) and _word(heard,("open","launch","start","kholo","khol","खोलो","खोल"))
+                    implied=(app=="chrome" and self._search_intent(heard,self._last_search) or
+                             app=="notepad" and (_word(heard,appwords) or self._summary is not None and self.output_path is not None) and _word(heard,("write","type","save","likho","likh","लिखो","लिख","सेव")))
+                    ok=explicit or implied
+            elif kind=="search":
+                ok=(app=="chrome" and self.allow_provider_frames and _public_query(value) and
+                    (value==command.search_query if command.search_query is not None else
+                     _contains_literal(heard,value) and self._search_intent(heard,self._last_search)) and
+                    not url and not title and ordinal==0 and evidence is None)
+            elif kind=="open_link":
+                expected_source=self._browser_url
+                ok=(app=="chrome" and self.allow_provider_frames and not value and bool(expected_source) and
+                    type(evidence) is VisibleLink and evidence.identity_key==current and _plain(evidence.revision,128) and
+                    evidence.source_url==expected_source and type(evidence.captured_at) in (int,float) and abs(evidence.captured_at)<10**12 and math.isfinite(evidence.captured_at) and
+                    0<=self._clock()-evidence.captured_at<=MAX_OBSERVATION_AGE and type(evidence.ordinal) is int and
+                    ordinal==evidence.ordinal and ordinal>0 and type(evidence.result_rank_verified) is bool and title==evidence.title and bool(title.strip()) and url==evidence.url and
+                    _public_url(url,self.approved_hosts,result=True) and url!=expected_source and
+                    _word(heard,("open","kholo","khol","खोलो","खोल","click")) and
+                    ((evidence.result_rank_verified and self._ordinal_matches(heard,ordinal)) or _contains_literal(heard,title)))
+                if ok:observed_revision=evidence.revision
+            elif kind=="summarize":
+                expected_source=self._browser_url
+                ok=(app=="chrome" and self.allow_provider_frames and bool(expected_source) and not value and
+                    not url and not title and ordinal==0 and evidence is None and
+                    _word(heard,("summarize","summary","explain","samjhao","सारांश","समझाओ","important information")))
+            elif kind=="draft":
+                summary=self._summary
+                summary_match=(summary is not None and value==summary[1] and _text_digest(value)==summary[2]
+                    and _word(heard,("summary","summarize","सारांश","iska","इसका")))
+                # The native body is an exact user-supplied substring; do
+                # not infer or transform untrusted model-generated literal text.
+                literal_match=bool(value) and re.search(r"(?<!\w)"+re.escape(value)+r"(?!\w)",command.transcript) is not None
+                ok=(app=="notepad" and _text_digest(value) is not None and (summary_match or literal_match) and
+                    (_word(heard,("write","type","draft","likh","likho","लिख","लिखो","टाइप")) or
+                     summary_match and _word(heard,("save","सेव","सहेज","सहेजो"))) and
+                    not url and not title and ordinal==0 and evidence is None and self._draft is None)
+            elif kind=="save":
+                # `value` is exact local verified draft body, `url` is exact
+                # new local path (legacy generic typed string field); no remote.
+                ok=(app=="notepad" and not self._save_used and self._draft is not None and
+                    value==self._draft[1] and _text_digest(value)==self._draft[2] and _same_output(url,self.output_path,self._root) and
+                    _word(heard,("save","सेव","सहेज","सहेजो")) and not title and ordinal==0 and evidence is None)
+            elif kind=="structural":
+                # No unrestricted clicks, shortcuts or model text. Existing
+                # broker remains responsible for exact control/foreground and
+                # structural effect review. Chrome navigation must use links.
+                ok=(value in STRUCTURAL and not url and not title and ordinal==0 and evidence is None)
+            elif kind=="switch":
+                appwords=("chrome","क्रोम","browser","ब्राउज़र") if app=="chrome" else ("notepad","note pad","नोटपैड","नोट पैड")
+                ok=(not value and not url and not title and ordinal==0 and evidence is None and _word(heard,appwords) and
+                    _word(heard,("switch","open","show","kholo","खोलो","write","save","likh","लिख")))
+            if not ok:
+                raise Rejected("Operation not independently within the current ordinary control scope; review separately.")
+            permit=ActionPermit(command.epoch,self._actions+1,kind,app,value,url,title,ordinal,
+                observed_revision,current,expected_source,secrets.token_hex(24),command.cancel)
+            self._pending=permit
+            self._claimed=False
+            return permit
+
+    def claim(self, permit):
+        """Consume exactly one local permit before native dispatch; no replay."""
+        with self._lock:
+            if (type(permit) is not ActionPermit or self._pending is not permit or self._claimed or
+                    not self._current_locked(self._command) or self._actions>=self.max_actions):
+                raise Rejected("Invalid, stale or already consumed action permit.")
+            self._claimed=True
+            self._actions+=1
+            if permit.kind=="save":self._save_used=True # no retry after uncertain creation
+            return permit.cancel
+
+    def permit_current(self, permit):
+        """Call in the existing broker guard immediately before every input.
+
+        A permit expires/revokes when the local final capture revision changes;
+        native adapter must not merely cache the initial claim result.
+        """
+        with self._lock:
+            valid=(type(permit) is ActionPermit and self._pending is permit and self._claimed and self._current_locked(self._command))
+            if not valid and self._pending is permit:
+                self._revoke_locked()
+            return valid
+
+    def finish(self, permit, evidence):
+        """Accept only local independently verified effect, at most once.
+
+        Failure/revocation after possible native dispatch is uncertain: stop
+        current task; never retry, clean up or invent a success receipt.
+        """
+        with self._lock:
+            if (type(permit) is not ActionPermit or self._pending is not permit or not self._claimed or
+                    not self._current_locked(self._command)):
+                if self._pending is permit:self._revoke_locked()
+                raise Rejected("Action completion is stale or unverified.")
+            valid=(type(evidence) is ActionEvidence and evidence.kind==permit.kind and evidence.app==permit.app and
+                evidence.verified is True and _plain(evidence.identity_key,256) and
+                (not permit.expected_identity or evidence.identity_key==permit.expected_identity))
+            if valid:
+                kind=permit.kind
+                if kind=="launch":
+                    valid=(evidence.blank is True and (evidence.url=="about:blank" if permit.app=="chrome" else evidence.text==""))
+                    if valid:
+                        self._identities[permit.app]=evidence.identity_key
+                        if permit.app=="chrome":self._browser_url="about:blank"
+                elif kind=="search":
+                    valid=evidence.query==permit.value and _search_url(evidence.url,permit.value,self.approved_hosts)
+                    if valid:
+                        self._browser_url=evidence.url
+                        self._last_search=True
+                        self._summary=None
+                elif kind=="open_link":
+                    valid=(evidence.source_url==permit.expected_source and evidence.url==permit.url and
+                           _public_url(evidence.url,self.approved_hosts,result=True))
+                    if valid:
+                        self._browser_url=evidence.url
+                        self._summary=None
+                elif kind=="summarize":
+                    digest=_text_digest(evidence.text)
+                    valid=(evidence.source_url==permit.expected_source and digest is not None and evidence.sha256==digest)
+                    if valid:self._summary=(evidence.source_url,evidence.text,digest)
+                elif kind=="draft":
+                    digest=_text_digest(permit.value)
+                    valid=(digest is not None and _text_digest(evidence.text)==digest and evidence.sha256==digest and not evidence.path)
+                    if valid:self._draft=(evidence.identity_key,evidence.text,digest)
+                elif kind=="save":
+                    digest=_text_digest(permit.value)
+                    candidate_hashes={digest,sha256(permit.value.replace("\r\n","\n").replace("\r","\n").replace("\n","\r\n").encode("utf-8")).hexdigest()}
+                    valid=(digest is not None and _text_digest(evidence.text)==digest and evidence.sha256 in candidate_hashes and
+                           _same_output(evidence.path,permit.url,self._root))
+                elif kind in {"structural","switch"}:
+                    # Native broker supplies actual verified semantic effect.
+                    valid=not any((evidence.query,evidence.text,evidence.path,evidence.sha256))
+            if not valid:
+                self._revoke_locked()
+                raise Rejected("Native effect not independently verified. Stop; no automatic repeat.")
+            receipt=ControlReceipt(permit.kind,permit.app,permit.sequence,True)
+            self._receipts.append(receipt)
+            self._pending=None
+            self._claimed=False
+            return receipt
+
+    def fail(self, permit):
+        with self._lock:
+            if self._pending is permit:
+                self._revoke_locked()

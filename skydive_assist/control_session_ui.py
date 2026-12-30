@@ -1,0 +1,253 @@
+"""Local visible authorization UI for a bounded deliberate control session.
+
+This UI only collects explicitly selected limits, applications, public hosts
+and an exact absent local text path. It never activates a microphone, captures
+a screen, sends data, starts a task, or grants native authority. The controller
+must independently validate the chosen scope, cancellation generation,
+provider-consent flags and native target/output identity before any action.
+"""
+from dataclasses import dataclass
+import ntpath
+import os
+import re
+import tkinter as tk
+from tkinter import filedialog, ttk
+
+from .desktop_broker import _safe_save_path
+from .public_browser import _public_host
+from .session import Rejected
+
+
+@dataclass(frozen=True)
+class ControlSessionChoices:
+    """Local user's exact selections; not an execution authorization."""
+    output_path: str | None
+    ttl_seconds: int
+    max_commands: int
+    max_actions: int
+    allow_provider_frames: bool
+    allow_provider_speech: bool
+    applications: tuple[str, ...]
+    domains: tuple[str, ...]
+    selected_structural: bool = False
+
+    @property
+    def max_tasks(self):
+        return self.max_commands
+
+    @property
+    def output_directory(self):
+        return ntpath.dirname(self.output_path) if self.output_path else None
+
+
+def _domains(raw):
+    """Syntax-only normalization; native broker still verifies public URL."""
+    if not isinstance(raw, str) or len(raw) > 1024:
+        raise Rejected("Enter exact public HTTPS host names, without URL paths.")
+    names = tuple(part.strip().lower() for part in raw.split(",") if part.strip())
+    if not names or len(names) > 12 or len(set(names)) != len(names):
+        raise Rejected("Enter 1–12 distinct exact public host names.")
+    if not all(_public_host(name) for name in names):
+        raise Rejected("Use exact DNS host names, no wildcards, ports, IPs or local addresses.")
+    return names
+
+
+def _bounded_int(value, lo, hi):
+    if (not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}", value.strip())
+            or not lo <= int(value) <= hi):
+        raise Rejected(f"Enter a whole-number limit between {lo} and {hi}.")
+    return int(value)
+
+
+def build_choices(*, output_path, ttl, commands, actions, voice, frames,
+                  chrome, notepad, hosts, path_exists=os.path.lexists,
+                  selected_structural=False, selected_structural_label=None):
+    """Pure input validation, also used by the visible modal.
+
+    Syntactic checks here are UX feedback, never proof of path authenticity,
+    public network eligibility, provider authorization or native scope.
+    """
+    if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural)):
+        raise Rejected("Invalid authorization choices.")
+    if not voice:
+        raise Rejected("Explicitly allow deliberate held-command speech before arming.")
+    if selected_structural and not _eligible_label(selected_structural_label):
+        raise Rejected("No eligible locally reviewed selected target is available.")
+    if selected_structural and (chrome or notepad):
+        raise Rejected("Choose either the exact structural target or Chrome/Notepad, not both.")
+    if not chrome and not notepad and not selected_structural:
+        raise Rejected("Select at least one supported ordinary application.")
+    if (chrome or selected_structural) and not frames:
+        raise Rejected("Explicitly allow fresh approved selected-app frame/text sharing before arming visual control.")
+    selected = tuple(app for app, flag in (("chrome", chrome), ("notepad", notepad)) if flag)
+    domains = _domains(hosts) if chrome else ()
+    if chrome and "www.google.com" not in domains:
+        raise Rejected("Chrome public search requires the exact www.google.com host in the scope.")
+    if notepad:
+        if not _safe_save_path(output_path):
+            raise Rejected("Choose one exact new local Windows .txt file for Notepad.")
+        try:
+            if path_exists(output_path):
+                raise Rejected("The selected output already exists. Choose a new .txt file.")
+        except OSError:
+            raise Rejected("Could not verify the selected output's absence.") from None
+    else:
+        output_path = None
+    return ControlSessionChoices(output_path, _bounded_int(ttl, 1, 300),
+                                 _bounded_int(commands, 1, 20),
+                                 _bounded_int(actions, 1, 64),
+                                 frames and (chrome or selected_structural), voice, selected, domains,
+                                 selected_structural)
+
+
+def _eligible_label(label):
+    # The label is local display text, not identity evidence or permission.
+    return (type(label) is str and 1 <= len(label) <= 180 and bool(label.strip())
+            and all(ch.isprintable() for ch in label))
+
+
+def review_control_session(parent, *, initial_directory=None,
+                           selected_structural_label=None):
+    """Return exact choices ONLY on a deliberate local Arm click, else None.
+
+    Separate checkboxes state the speech and selected-window provider sharing
+    choices. The explicit consent dialog is local; no capture or upload occurs
+    before this function returns.
+    """
+    dialog = tk.Toplevel(parent)
+    dialog.title("Authorize one bounded computer-control session")
+    dialog.geometry("730x700")
+    dialog.minsize(600, 460)
+    dialog.transient(parent)
+    shell = ttk.Frame(dialog, padding=10)
+    shell.pack(fill="both", expand=True)
+    buttons = ttk.Frame(shell)
+    buttons.pack(side="bottom", fill="x", pady=(5, 0))
+    status = tk.StringVar(master=dialog, value="No control session, microphone or screen sharing has started.")
+    ttk.Label(shell, textvariable=status, wraplength=580, foreground="#854000").pack(side="bottom", fill="x", pady=4)
+    canvas = tk.Canvas(shell, highlightthickness=0)
+    scroll = ttk.Scrollbar(shell, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=scroll.set)
+    scroll.pack(side="right", fill="y")
+    canvas.pack(side="left", fill="both", expand=True)
+    body = ttk.Frame(canvas, padding=8)
+    window_id = canvas.create_window((0, 0), window=body, anchor="nw")
+    body.bind("<Configure>", lambda _ev: canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.bind("<Configure>", lambda ev: canvas.itemconfigure(window_id, width=ev.width))
+
+    def label(message, *, headline=False):
+        value = ttk.Label(body, text=message, wraplength=560, justify="left",
+                          font=("Segoe UI", 14, "bold") if headline else ("Segoe UI", 10))
+        value.pack(anchor="w", fill="x", pady=(7 if headline else 2, 5))
+        return value
+
+    label("Control only the scope you approve", headline=True)
+    label("During this bounded session, deliberate held-to-command requests may run ordinary permitted actions without another transcript review. Uncertain actions and anything beyond this scope stop or require fresh local approval. Stop, emergency shortcut or human input can revoke work. This is not unrestricted desktop control.")
+    chrome = tk.BooleanVar(master=dialog, value=True)
+    notepad = tk.BooleanVar(master=dialog, value=True)
+    chrome_choice = ttk.Checkbutton(body,
+        text="Isolated ordinary Chrome — public search and approved HTTPS result navigation",
+        variable=chrome)
+    chrome_choice.pack(anchor="w")
+    notepad_choice = ttk.Checkbutton(body,
+        text="Fresh blank Notepad — draft and save only one new .txt at my exact path",
+        variable=notepad)
+    notepad_choice.pack(anchor="w")
+    structural = tk.BooleanVar(master=dialog, value=False)
+    if _eligible_label(selected_structural_label):
+        def structural_changed():
+            if structural.get():
+                chrome.set(False)
+                notepad.set(False)
+                chrome_choice.state(["disabled"])
+                notepad_choice.state(["disabled"])
+            else:
+                chrome_choice.state(["!disabled"])
+                notepad_choice.state(["!disabled"])
+        ttk.Checkbutton(body, text="Allow structural control of the exact locally reviewed target below",
+                        variable=structural, command=structural_changed).pack(anchor="w")
+        label("Reviewed target: " + selected_structural_label)
+        label("Only safe structural operations (scroll, expand, collapse, focus, wait) on this exact current reviewed app are included. No typing, editing, other mutation, app switch, or unknown target is authorized here. The current target must still pass local structural safety checks. This is a separate scope from Chrome/Notepad; end this session and choose a new scope to switch.")
+    label("No login/account interaction, passwords, payments, sending, publishing, downloads, form submission, deletion or overwrite authorized here.")
+    label("Exact public hosts allowed for Chrome (comma separated; no wildcard)")
+    hosts = tk.StringVar(master=dialog, value="www.google.com")
+    host_field = ttk.Entry(body, textvariable=hosts)
+    host_field.pack(fill="x", pady=(0, 4))
+    label("Opening a result on an unlisted host requires fresh local review.")
+    label("Exact new local .txt output", headline=True)
+    result_path = tk.StringVar(master=dialog, value="")
+    path_label = ttk.Label(body, textvariable=result_path, wraplength=560)
+    path_label.pack(anchor="w", fill="x")
+
+    def choose_path():
+        try:
+            value = filedialog.asksaveasfilename(
+                parent=dialog, title="Choose an absent new local .txt output",
+                initialdir=initial_directory or None, defaultextension=".txt",
+                filetypes=[("Text document", "*.txt")], confirmoverwrite=False)
+            if value:
+                value = value.replace("/", "\\") if os.name == "nt" else value
+                if not _safe_save_path(value) or os.path.lexists(value):
+                    result_path.set("")
+                    status.set("Choose a new local .txt path. No existing path is authorized.")
+                else:
+                    result_path.set(value)
+                    status.set("New output path selected locally; still not authorized.")
+        except (OSError, tk.TclError):
+            status.set("The output chooser could not validate a new local path.")
+
+    ttk.Button(body, text="Choose exact new .txt…", command=choose_path).pack(anchor="w", pady=(2, 4))
+    label("Limits", headline=True)
+    label("The current provider session can last at most 300 seconds. Expiry ends this grant; fresh local consent is required.")
+    values = []
+    row = ttk.Frame(body)
+    row.pack(fill="x")
+    for heading, initial, maximum in (("Seconds", "300", 300),
+                                      ("Commands", "8", 20), ("Actions", "24", 64)):
+        field = ttk.Frame(row)
+        field.pack(side="left", padx=(0, 12))
+        ttk.Label(field, text=f"{heading} (1–{maximum})").pack(anchor="w")
+        var = tk.StringVar(master=dialog, value=initial)
+        ttk.Entry(field, textvariable=var, width=8).pack(anchor="w")
+        values.append(var)
+
+    label("Separate provider sharing choices", headline=True)
+    voice = tk.BooleanVar(master=dialog, value=False)
+    frames = tk.BooleanVar(master=dialog, value=False)
+    ttk.Checkbutton(body, variable=voice,
+        text="Allow my deliberate held-command microphone audio to Gemini").pack(anchor="w")
+    label("Each deliberate held audio turn is sent to the Gemini Live conversation and separately to a one-shot Gemini speech-to-text request over the exact sealed audio. Idle/ambient audio is not sent by this mode or command authority. Actual execution status is shown locally; voice replies are not proof of completed work.")
+    ttk.Checkbutton(body, variable=frames,
+        text="Allow fresh frames and visible text from the approved selected targets to Gemini").pack(anchor="w")
+    label("Only the current approved public Chrome or exact reviewed structural target can be observed and shared; this may expose its visible content. No whole desktop, saved files, unrelated windows or private login screens are authorized.")
+
+    selected = [None]
+
+    def finish(value):
+        selected[0] = value
+        dialog.destroy()
+
+    def arm():
+        try:
+            value = build_choices(output_path=result_path.get() or None,
+                                  ttl=values[0].get(), commands=values[1].get(),
+                                  actions=values[2].get(), voice=voice.get(),
+                                  frames=frames.get(), chrome=chrome.get(),
+                                  notepad=notepad.get(), hosts=hosts.get(),
+                                  selected_structural=structural.get(),
+                                  selected_structural_label=selected_structural_label)
+        except Rejected as exc:
+            status.set(str(exc))
+            return
+        finish(value)
+
+    ttk.Button(buttons, text="Arm this exact session", command=arm).pack(side="left")
+    ttk.Button(buttons, text="Cancel", command=lambda: finish(None)).pack(side="right")
+    dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
+    dialog.bind("<Escape>", lambda _ev: finish(None))
+    try:
+        dialog.grab_set()
+        parent.wait_window(dialog)
+    except tk.TclError:
+        return None
+    return selected[0]

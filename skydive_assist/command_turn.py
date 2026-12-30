@@ -7,8 +7,10 @@ no access to those methods. The transport only sends microphone PCM captured
 while held; subsequent transcripts are review-only and must belong to the
 actual sent audio interval. Documented Bidi transcript offsets are optional;
 when a provider omits or resets them, this strict mode rejects the candidate.
-No finality is inferred from offsets or model turn completion. The controller
-must independently approve the exact reviewed objective and all action scope.
+No Bidi finality is inferred from offsets or model turn completion. An optional
+separately consented sealed-capture lane permits one independent recognition
+request over the complete deliberate held PCM, with exact revision binding.
+The controller must independently validate the current session/action scope.
 """
 from collections import deque
 from dataclasses import dataclass
@@ -23,6 +25,7 @@ MAX_PENDING_PCM = 32
 MAX_HOLD_SECONDS = 20
 PLAYBACK_QUIET_SECONDS = .35
 MAX_TEXT = 1000
+MIN_FINAL_PCM = PCM_RATE * 2 // 2  # at least 500 ms, not speaker authentication
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,14 @@ class CommandWireEvent:
     revision: int
     kind: str
     pcm: bytes = b""
+
+
+@dataclass(frozen=True, repr=False)
+class SealedCommandAudio:
+    """Exact one-use local PCM envelope; never a provider-authored object."""
+    revision: int
+    token: object
+    pcm: bytes
 
 
 def _samples(value):
@@ -53,9 +64,16 @@ class CommandTurn:
     ``next_wire``/``sent`` are exclusively transport-side; a queued message is
     not considered delivered until ``sent`` confirms the identical event.
     """
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, *, final_capture=False):
         self._clock = clock
         self._lock = threading.RLock()
+        if type(final_capture) is not bool:
+            raise ValueError("Invalid deliberate capture mode.")
+        self._final_capture = final_capture
+        self._final_pcm = bytearray()
+        self._sealed = None
+        self._final_token = None
+        self._final_text = None
         self._state = "idle"
         self._last_playback = float("-inf")
         self._revision = 0
@@ -80,7 +98,18 @@ class CommandTurn:
         with self._lock:
             return self._state == "closed"
 
+    @property
+    def final_capture(self):
+        return self._final_capture
+
+    def _clear_final(self):
+        self._final_pcm.clear()
+        self._sealed = None
+        self._final_token = None
+        self._final_text = None
+
     def _fail(self):
+        self._clear_final()
         self._state = "failed"
         self._queue.clear()
         self._inflight = None
@@ -94,6 +123,7 @@ class CommandTurn:
                 return None
             # Even a refused press abandons an old, not-yet-reviewed objective.
             self._revision += 1
+            self._clear_final()
             self._state = "idle"
             self._claimed = True
             self._last_fragment = None
@@ -144,6 +174,8 @@ class CommandTurn:
                 self._fail()
                 return
             self._captured_samples += PCM_BYTES//2
+            if self._final_capture:
+                self._final_pcm.extend(pcm)
             self._queue.append(CommandWireEvent(self._revision, "audio", pcm))
 
     def next_wire(self):
@@ -172,10 +204,73 @@ class CommandTurn:
             elif event.kind == "end" and self._state == "draining" and self._start is not None:
                 self._end = self._sent_samples
                 self._state = "review" if self._end > self._start else "idle"
+                if self._final_capture and self._state == "review":
+                    # Only after local release and successful transport of
+                    # every actual captured PCM block. Never include idle,
+                    # playback, provider data or post-release audio.
+                    if (len(self._final_pcm) == (self._end - self._start) * 2
+                            and MIN_FINAL_PCM <= len(self._final_pcm) <= PCM_RATE * 2 * MAX_HOLD_SECONDS):
+                        self._final_token = object()
+                        self._sealed = SealedCommandAudio(
+                            self._revision, self._final_token, bytes(self._final_pcm))
+                    self._final_pcm.clear()
             else:
                 self._fail()
                 return False
             return True
+
+    def take_sealed(self):
+        """Transport-side single-use full local capture; no action authority."""
+        with self._lock:
+            if not self._final_capture or self._state != "review":
+                return None
+            sealed = self._sealed
+            self._sealed = None
+            return sealed
+
+    def pending_final(self, sealed):
+        """Every new local press/Stop invalidates any old in-flight result."""
+        with self._lock:
+            return (type(sealed) is SealedCommandAudio and self._final_capture
+                    and self._state == "review" and sealed.revision == self._revision
+                    and self._final_token is sealed.token and self._final_text is None
+                    and self._sealed is None)
+
+    def complete_final(self, sealed, transcript):
+        """Exactly one locally correlated recognition result per released turn."""
+        with self._lock:
+            if (not self.pending_final(sealed) or type(transcript) is not str
+                    or not transcript or transcript != transcript.strip()
+                    or len(transcript) > MAX_TEXT or not transcript.isprintable()):
+                return False
+            self._final_token = None
+            self._final_text = transcript
+            return True
+
+    def reject_final(self, sealed):
+        """Clear only this exact unsuccessful result, keeping later turns."""
+        with self._lock:
+            if self.pending_final(sealed):
+                self._clear_final()
+                return True
+            return False
+
+    def discard_final(self, revision):
+        """A declined or failed local handoff cannot leave unused authority."""
+        with self._lock:
+            if self.valid_final(revision):
+                self._clear_final()
+                return True
+            return False
+
+    def valid_final(self, revision, transcript=None):
+        """Current recognized turn evidence, NOT an app/scope authorization."""
+        with self._lock:
+            return (self._final_capture and self._state == "review"
+                    and type(revision) is int and revision == self._revision
+                    and self._final_text is not None
+                    and (transcript is None or (
+                        type(transcript) is str and transcript == self._final_text)))
 
     def review_fragment(self, item):
         """Accept bounded provider input text ONLY inside a released sent turn.
@@ -187,7 +282,7 @@ class CommandTurn:
         Caller still displays a local review before any action authorization.
         """
         with self._lock:
-            if self._state != "review":
+            if self._final_capture or self._state != "review":
                 return None
             if self._claimed:
                 # A late fragment after the proposal may materially change the
@@ -224,7 +319,7 @@ class CommandTurn:
     def claim_proposal(self, revision):
         """One provider proposal per exact deliberate capture, still review-only."""
         with self._lock:
-            if (self._state != "review" or type(revision) is not int or self._revision != revision
+            if (self._final_capture or self._state != "review" or type(revision) is not int or self._revision != revision
                     or self._last_fragment is None or self._claimed):
                 return False
             self._claimed = True
@@ -233,7 +328,7 @@ class CommandTurn:
     def valid_review(self, revision):
         """Local controller checks at scope review/dispatch; no authority itself."""
         with self._lock:
-            return (self._state == "review" and type(revision) is int
+            return (not self._final_capture and self._state == "review" and type(revision) is int
                     and revision == self._revision and self._claimed)
 
     def close(self):
@@ -241,6 +336,7 @@ class CommandTurn:
             if self._state == "closed":
                 return
             self._state = "closed"
+            self._clear_final()
             self._revision += 1
             self._queue.clear()
             self._inflight = None

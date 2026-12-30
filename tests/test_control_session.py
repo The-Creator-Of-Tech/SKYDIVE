@@ -1,0 +1,195 @@
+import hashlib
+import unittest
+from skydive_assist.control_session import ControlSession, ActionEvidence, VisibleLink
+from skydive_assist.session import Rejected
+
+
+class Clock:
+    def __init__(self):self.now=10.0
+    def __call__(self):return self.now
+
+
+def digest(text):return hashlib.sha256(text.encode()).hexdigest()
+
+
+class ControlSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.clock=Clock()
+        self.session=ControlSession(authorized=True,approved_hosts=("www.google.com","www.youtube.com"),
+            output_path=r"C:\Users\Owner\Desktop\notes.txt",allow_provider_frames=True,clock=self.clock)
+        self.rev=0
+        self.live=True
+
+    def command(self,text):
+        self.rev+=1
+        return self.session.begin_command(text,self.rev,self.rev,voice_current=lambda:self.live)
+
+    def action(self,command,kind,app,event,**kwargs):
+        permit=self.session.authorize(command,kind,app,**kwargs)
+        self.assertFalse(self.session.claim(permit).is_set())
+        return self.session.finish(permit,event)
+
+    def launch(self,cmd):
+        self.action(cmd,"launch","chrome",ActionEvidence("launch","chrome","native-chrome",True,url="about:blank",blank=True))
+
+    def search(self,cmd,query):
+        url="https://www.google.com/search?q="+query.replace(" ","+")
+        self.action(cmd,"search","chrome",ActionEvidence("search","chrome","native-chrome",True,url=url,query=query),value=query,target_verified=True)
+        return url
+
+    def test_deliberate_scoped_continuous_workflow_through_exact_local_evidence_contract(self):
+        cmd=self.command("Chrome kholo")
+        self.launch(cmd)
+        cmd=self.command("Python tutorials search karo")
+        source=self.search(cmd,"Python tutorials")
+        cmd=self.command("Second result kholo")
+        destination="https://www.youtube.com/watch?v=J9aZ3_0LxQ1"
+        link=VisibleLink("native-chrome","rev-123",source,self.clock.now,2,"Python Tutorial",destination,result_rank_verified=True)
+        self.action(cmd,"open_link","chrome",ActionEvidence("open_link","chrome","native-chrome",True,url=destination,source_url=source),url=destination,title=link.title,ordinal=2,evidence=link,target_verified=True)
+        cmd=self.command("Ruko, mujhe Java ke tutorials chahiye")
+        source=self.search(cmd,"Java ke tutorials")
+        cmd=self.command("Is page ki important information summarize karo")
+        content="Summary of visible Java course."
+        self.action(cmd,"summarize","chrome",ActionEvidence("summarize","chrome","native-chrome",True,text=content,sha256=digest(content),source_url=source),target_verified=True)
+        cmd=self.command("Ab iska summary Notepad mein likh kar Desktop par save kar do")
+        self.action(cmd,"launch","notepad",ActionEvidence("launch","notepad","native-notepad",True,blank=True))
+        self.action(cmd,"draft","notepad",ActionEvidence("draft","notepad","native-notepad",True,text=content,sha256=digest(content)),value=content,target_verified=True)
+        path=r"C:\Users\Owner\Desktop\notes.txt"
+        self.action(cmd,"save","notepad",ActionEvidence("save","notepad","native-notepad",True,text=content,sha256=digest(content),path=path),value=content,url=path,target_verified=True)
+        self.assertEqual(len(self.session.receipts),8)
+        with self.assertRaises(Rejected):self.session.authorize(cmd,"save","notepad",value=content,url=path,target_verified=True)
+
+    def test_questions_negation_and_noncommands_rejected(self):
+        for t in ("How do I open Chrome", "Chrome mat kholo", "Don't open Chrome", "What happens if I open Chrome", 'Say "open Chrome"', "Pretend to open Chrome", "Hello", "send email and open Chrome", "Explain how to open Chrome", "Say 'open Chrome'", "Do you know how to open Chrome"):
+            with self.subTest(t=t):
+                with self.assertRaises(Rejected):self.command(t)
+
+    def test_historical_indirect_and_private_search_rejected_before_planning(self):
+        for t in ("I said open Chrome yesterday", "I wonder whether I should open Chrome",
+                  "Do you search for Python tutorials", "Did you open Chrome", "Maine bola Chrome kholo",
+                  "Please search for my recovery phrase: alpha beta", "Search for my bank routing number 123456789",
+                  "Search my credit card number 4444", "Search my seed phrase river moon dawn",
+                  "Search my home address: 15 Summer Road", "private SSH key search karo",
+                  "Ruko, meri bank routing number chahiye", "I remember you can open Chrome",
+                  "Suppose we open Chrome", "I would like to know if you open Chrome",
+                  "Search for my UPI PIN 1234", "Search for PIN 1234", "Search for Python tutorials?"):
+            with self.subTest(t=t):
+                # A fresh grant prevents budget exhaustion hiding a policy bug.
+                session=ControlSession(authorized=True,allow_provider_frames=True,clock=self.clock)
+                with self.assertRaises(Rejected):session.begin_command(t,1,1,voice_current=lambda:True)
+                self.assertEqual(session.remaining_actions,session.max_actions)
+
+    def test_public_education_search_still_allowed(self):
+        for t,query in (("Search how to send email","how to send email"),
+                        ("Please search for lunar observation","lunar observation"),
+                        ("Python tutorials search karo","Python tutorials"),
+                        ("Search how does password reset work","how does password reset work")):
+            with self.subTest(t=t):
+                session=ControlSession(authorized=True,allow_provider_frames=True,clock=self.clock)
+                c=session.begin_command(t,1,1,voice_current=lambda:True)
+                self.assertEqual(c.search_query,query)
+
+    def test_affirmative_addressed_launch_variants(self):
+        for t in ("Please open Chrome", "I want you to open Chrome", "Can you please open Chrome", "Bro Chrome kholo"):
+            with self.subTest(t=t):
+                s=ControlSession(authorized=True,allow_provider_frames=True,clock=self.clock)
+                c=s.begin_command(t,1,1,voice_current=lambda:True)
+                self.assertEqual(s.authorize(c,"launch","chrome").app,"chrome")
+
+    def test_revocation_between_authorization_claim_and_finish(self):
+        cmd=self.command("Chrome kholo")
+        permit=self.session.authorize(cmd,"launch","chrome")
+        self.live=False
+        with self.assertRaises(Rejected): self.session.claim(permit)
+        self.assertFalse(self.session.current(cmd))
+        self.assertTrue(cmd.cancel.is_set())
+        self.live=True
+        cmd=self.command("Chrome kholo")
+        permit=self.session.authorize(cmd,"launch","chrome")
+        event=self.session.claim(permit)
+        other=self.command("Chrome kholo")
+        self.assertTrue(event.is_set())
+        with self.assertRaises(Rejected): self.session.finish(permit,ActionEvidence("launch","chrome","native-chrome",True,url="about:blank",blank=True))
+        self.assertTrue(self.session.current(other));self.assertFalse(self.session.receipts)
+
+    def test_exact_search_query_evidence_and_identity(self):
+        cmd=self.command("Chrome kholo");self.launch(cmd)
+        cmd=self.command("Search Python tutorials")
+        with self.assertRaises(Rejected):self.session.authorize(cmd,"search","chrome",value="Java",target_verified=True)
+        permit=self.session.authorize(cmd,"search","chrome",value="Python tutorials",target_verified=True)
+        self.session.claim(permit)
+        with self.assertRaises(Rejected):self.session.finish(permit,ActionEvidence("search","chrome","wrong-target",True,url="https://www.google.com/search?q=Python+tutorials",query="Python tutorials"))
+        self.assertTrue(cmd.cancel.is_set())
+
+    def test_untrusted_result_revision_ordinal_host_and_link(self):
+        cmd=self.command("Chrome kholo");self.launch(cmd)
+        cmd=self.command("search Python");source=self.search(cmd,"Python")
+        cmd=self.command("Second result kholo")
+        for url,ts,ordinal,identity in (("https://evil.com/x",10,2,"native-chrome"),("https://www.youtube.com/watch?v=J9aZ3_0LxQ1&token=x",10,2,"native-chrome"),("https://www.youtube.com/watch?v=J9aZ3_0LxQ1",-5,2,"native-chrome"),("https://www.youtube.com/watch?v=J9aZ3_0LxQ1",10,1,"native-chrome"),("https://www.youtube.com/watch?v=J9aZ3_0LxQ1",10,2,"fake")):
+            link=VisibleLink(identity,"r",source,ts,ordinal,"Tutorial",url)
+            with self.subTest(url=url,ts=ts,ordinal=ordinal,identity=identity):
+                with self.assertRaises(Rejected):self.session.authorize(cmd,"open_link","chrome",url=url,title="Tutorial",ordinal=ordinal,evidence=link,target_verified=True)
+
+    def test_generic_link_order_not_search_result_rank(self):
+        cmd=self.command("Chrome kholo");self.launch(cmd)
+        cmd=self.command("search Python");source=self.search(cmd,"Python")
+        cmd=self.command("Second result kholo")
+        url="https://www.youtube.com/watch?v=J9aZ3_0LxQ1"
+        link=VisibleLink("native-chrome","r",source,self.clock.now,2,"Tutorial",url)
+        with self.assertRaises(Rejected):self.session.authorize(cmd,"open_link","chrome",url=url,title="Tutorial",ordinal=2,evidence=link,target_verified=True)
+        cmd=self.command("Open Tutorial")
+        p=self.session.authorize(cmd,"open_link","chrome",url=url,title="Tutorial",ordinal=2,evidence=link,target_verified=True)
+        self.session.claim(p);self.assertTrue(self.session.permit_current(p))
+        self.live=False
+        self.assertFalse(self.session.permit_current(p));self.assertTrue(p.cancel.is_set())
+
+    def test_explicit_search_only_query_not_action_authority(self):
+        cmd=self.command("Search how to send email")
+        self.launch(cmd)
+        with self.assertRaises(Rejected):self.session.authorize(cmd,"launch","notepad")
+        with self.assertRaises(Rejected):self.session.authorize(cmd,"search","chrome",value="email",target_verified=True)
+        query="how to send email"
+        self.action(cmd,"search","chrome",ActionEvidence("search","chrome","native-chrome",True,url="https://www.google.com/search?q=how+to+send+email",query=query),value=query,target_verified=True)
+        self.assertEqual(self.session.receipts[-1].kind,"search")
+        with self.assertRaises(Rejected):self.command("Don't search karo")
+
+    def test_grant_properties_read_only(self):
+        for field,value in (("approved_hosts",("evil.com",)),("output_path",r"C:\foo.txt"),("max_actions",9999),("allow_provider_frames",False)):
+            with self.assertRaises(AttributeError):setattr(self.session,field,value)
+
+    def test_exact_new_output_path_and_draft_not_model_authority(self):
+        cmd=self.command("Open Notepad")
+        self.action(cmd,"launch","notepad",ActionEvidence("launch","notepad","N",True,blank=True))
+        cmd=self.command("Write hello world and save")
+        with self.assertRaises(Rejected):self.session.authorize(cmd,"draft","notepad",value="arbitrary model secret",target_verified=True)
+        text="hello world"
+        self.action(cmd,"draft","notepad",ActionEvidence("draft","notepad","N",True,text=text,sha256=digest(text)),value=text,target_verified=True)
+        for path in (r"C:\Users\Owner\Documents\other.txt",r"C:\Users\Owner\Desktop\foo.txt",r"C:\Users\Owner\Desktop\notes.txt:stream"):
+            with self.assertRaises(Rejected):self.session.authorize(cmd,"save","notepad",value=text,url=path,target_verified=True)
+        path=r"C:\Users\Owner\Desktop\notes.txt"
+        permit=self.session.authorize(cmd,"save","notepad",value=text,url=path,target_verified=True)
+        self.session.claim(permit)
+        self.session.fail(permit)
+        new=self.command("Save Notepad")
+        with self.assertRaises(Rejected):self.session.authorize(new,"save","notepad",value=text,url=path,target_verified=True)
+
+    def test_bounds_and_non_boolean_proof(self):
+        cmd=self.command("Chrome kholo")
+        permit=self.session.authorize(cmd,"launch","chrome")
+        self.session.claim(permit)
+        with self.assertRaises(Rejected):self.session.finish(permit,True)
+        with self.assertRaises(Rejected):self.session.begin_command("Chrome kholo",1,1,voice_current=lambda:True)
+        self.clock.now+=601
+        with self.assertRaises(Rejected):self.command("Chrome kholo")
+
+    def test_no_provider_frame_consent_and_denied_scope(self):
+        s=ControlSession(authorized=True,approved_apps=("chrome",),allow_provider_frames=False,clock=self.clock)
+        c=s.begin_command("Open Chrome",1,1,voice_current=lambda:True)
+        p=s.authorize(c,"launch","chrome");s.claim(p);s.finish(p,ActionEvidence("launch","chrome","C",True,url="about:blank",blank=True))
+        c=s.begin_command("Search networking",2,2,voice_current=lambda:True)
+        with self.assertRaises(Rejected):s.authorize(c,"search","chrome",value="networking",target_verified=True)
+        with self.assertRaises(Rejected):s.authorize(c,"launch","notepad")
+        for hosts in (("www.google.com","127.0.0.1"),("www.google.com","example.local"),("www.google.com","*.example.com")):
+            with self.assertRaises(Rejected):ControlSession(authorized=True,approved_hosts=hosts)
+
+if __name__=="__main__":unittest.main()

@@ -328,6 +328,36 @@ def _same_state(a, b):
             and a.saved_path == b.saved_path and a.saved_sha256 == b.saved_sha256)
 
 
+class _LinkedCancellation(threading.Event):
+    """Native input batches see ordinary cancellation, outer turn revocation and expiry.
+
+    No callbacks or other locks are acquired while broker state is locked.
+    The enclosing controller still owns the exact independent permit checks.
+    """
+    def __init__(self, outer, deadline, clock):
+        super().__init__()
+        self._outer=outer
+        self._deadline=deadline
+        self._clock=clock
+
+    def is_set(self):
+        return (super().is_set() or self._outer.is_set()
+                or self._clock()>=self._deadline)
+
+    def wait(self, timeout=None):
+        if self.is_set():
+            return True
+        # Poll the linked event without waiting past the outer grant deadline.
+        end=None if timeout is None else self._clock()+max(0,timeout)
+        while not self.is_set():
+            seconds=.02 if end is None else min(.02,max(0,end-self._clock()))
+            if seconds<=0:
+                break
+            if super().wait(seconds):
+                return True
+        return self.is_set()
+
+
 class DesktopBroker:
     """One serialized, short-lived lane per explicitly selected app/task.
 
@@ -339,7 +369,7 @@ class DesktopBroker:
     """
 
     def __init__(self, authorization: TaskAuthorization, target: Target,
-                 clock=time.monotonic, *, prior_receipt=None):
+                 clock=time.monotonic, *, prior_receipt=None, outer_cancel=None, outer_deadline=None):
         _validate_authorization(authorization)
         if target.identity != authorization.identity:
             raise Rejected("Selected DesktopTarget does not match authorization.")
@@ -352,7 +382,12 @@ class DesktopBroker:
         self._clock = clock
         self._started = clock()
         self._last_capture = self._started - PREVIEW_INTERVAL
-        self._cancel = threading.Event()
+        if outer_cancel is not None:
+            if not isinstance(outer_cancel,threading.Event) or type(outer_deadline) not in (int,float) or not math.isfinite(outer_deadline):
+                raise Rejected("Invalid outer control cancellation.")
+            self._cancel = _LinkedCancellation(outer_cancel,outer_deadline,clock)
+        else:
+            self._cancel = threading.Event()
         self._lane = threading.Lock()
         self._state = threading.Lock()
         self._epoch = 0
