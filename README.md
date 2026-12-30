@@ -162,6 +162,21 @@ Only an unchanged freshly reviewed source and exact native verified file bytes
 can yield a save receipt; no editor, overwrite, app input, multi-window or
 continuous frame stream in this particular export scope.
 
+Optional **unified reviewed/browser session** grants two independently bounded
+lanes in one deliberate voice session: an exact reviewed ordinary app/window
+set, and an isolated public Chrome lane. Explicitly consent to both types of
+current app frames, the exact hosts, and at most one eligible new-file output
+grant. “Switch to browser lane” or “Switch to selected lane” uses a local
+one-use transition, not a model permission. A lane with no launched browser
+can be selected without claiming foreground activation; then deliberately
+request “Open Chrome”. Switching between existing exact targets requires the
+normal verified Windows foreground transition and retained state. One shared
+command/action/time budget, revocation and voice revision gate covers both.
+No inactive frame sharing, continuous frames or wake-free replies in this
+initial unified mode. A selected-source export grant remains source-bound
+and excludes a second browser output; no automatic generic-explanation or
+cross-source transfer is authorized.
+
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See
 [development evidence and limitations](docs/DELIBERATE-CONTROL.md) and

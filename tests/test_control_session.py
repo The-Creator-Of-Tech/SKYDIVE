@@ -2,7 +2,8 @@ import hashlib
 from dataclasses import replace
 import unittest
 from skydive_assist.control_session import (ControlSession, ActionEvidence, VisibleLink, BackEvidence,
-                                            OrganicResult,OrganicRankEvidence,DirectSaveEvidence,SelectedTargetGrant,SelectedSummarySaveEvidence)
+                                            OrganicResult,OrganicRankEvidence,DirectSaveEvidence,SelectedTargetGrant,SelectedSummarySaveEvidence,
+                                            UnifiedSessionAuthority,UnifiedSwitchPermit)
 from skydive_assist.workspace_output import WorkspaceEvidence
 from skydive_assist.session import Rejected
 
@@ -26,6 +27,101 @@ class ControlSessionTests(unittest.TestCase):
     def command(self,text):
         self.rev+=1
         return self.session.begin_command(text,self.rev,self.rev,voice_current=lambda:self.live)
+
+    def _unified(self,max_commands=8,max_actions=8):
+        authority=UnifiedSessionAuthority(authorized=True,max_commands=max_commands,max_actions=max_actions,clock=self.clock)
+        browser=ControlSession(authorized=True,approved_apps=("chrome","notepad"),approved_hosts=("www.google.com",),
+                               allow_provider_frames=True,output_path=r"C:\Users\Owner\Desktop\notes.txt",authority=authority,lane="browser")
+        selected=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,
+                                selected_structural=True,authority=authority,lane="selected")
+        authority.arm(initial_lane="selected")
+        self.session=authority;self.rev=0
+        return authority,browser,selected
+
+    def test_unified_global_budget_revision_exact_active_lane(self):
+        authority,browser,selected=self._unified(max_commands=4,max_actions=3)
+        self.assertIs(authority.active_scope,selected)
+        c=self.command("Explain this screen")
+        selected.reserve_read_only(c)
+        with self.assertRaises(Rejected):browser.begin_command("Open Chrome",2,2,voice_current=lambda:True)
+        self.assertTrue(selected.current(c))
+        selected.end_addressed_turn(c)
+        p=self.command("Switch to browser lane")
+        self.assertIsInstance(p,UnifiedSwitchPermit)
+        self.assertIsNone(authority.active_scope)
+        self.assertTrue(authority.switch_current(p))
+        self.assertFalse(selected.current(c))
+        self.assertEqual(authority.finish_switch(p,source_verified=True,target_verified=True).kind,"switch_lane")
+        self.assertIs(authority.active_scope,browser)
+        with self.assertRaises(Rejected):browser.begin_command("Open Chrome",2,2,voice_current=lambda:True)
+        c=self.command("Open Chrome")
+        selected.revoke_command()  # stale inactive worker must not revoke new lane
+        self.assertTrue(browser.current(c))
+        permit=browser.authorize(c,"launch","chrome")
+        browser.claim(permit)
+        browser.finish(permit,ActionEvidence("launch","chrome","actual-owned",True,url="about:blank",blank=True))
+        self.assertEqual((browser.remaining_actions,selected.remaining_actions,authority.remaining_actions),(0,0,0))
+        self.assertEqual((browser.remaining_commands,selected.remaining_commands,authority.remaining_commands),(1,1,1))
+        with self.assertRaises(Rejected):self.command("Switch to selected lane")
+
+    def test_unified_bad_switch_stale_completion_and_stop_fail_closed(self):
+        authority,browser,selected=self._unified()
+        with self.assertRaises(Rejected):self.command("Switch to browser lane and search for courses")
+        self.assertEqual(authority.remaining_commands,7)
+        self.assertEqual(authority.remaining_actions,8)
+        p=self.command("Switch to browser lane")
+        with self.assertRaises(Rejected):authority.finish_switch(p,source_verified=True,target_verified=False)
+        self.assertIsNone(authority.active_scope)
+        with self.assertRaises(Rejected):self.command("Explain this screen")
+        authority,browser,selected=self._unified()
+        p=self.command("Switch to browser lane")
+        authority.revoke_command()
+        self.assertTrue(p.cancel.is_set())
+        self.assertFalse(authority.switch_current(p))
+        with self.assertRaises(Rejected):authority.finish_switch(p,source_verified=True,target_verified=True)
+        self.assertIsNone(authority.active_scope)
+
+    def test_unified_no_second_arm_or_stream_or_output_union(self):
+        authority,browser,selected=self._unified()
+        with self.assertRaises(Rejected):authority.arm(initial_lane="browser")
+        self.assertFalse(authority.allow_live_frames)
+        self.assertFalse(authority.allow_reply_slot)
+        with self.assertRaises(Rejected):authority.begin_followup(None,"what do you see",1,1,voice_current=lambda:True,local_intent="what do you see")
+        authority.close()
+        self.assertEqual(authority.remaining_seconds,0)
+        with self.assertRaises(Rejected):browser.begin_command("Open Chrome",1,1,voice_current=lambda:True)
+
+    def test_unified_literal_search_lane_not_switch_and_unknown_directive_rejected(self):
+        authority,browser,selected=self._unified()
+        p=self.command("Switch to browser lane")
+        authority.finish_switch(p,source_verified=True,target_verified=True)
+        c=self.command("Search for bike lane design")
+        self.assertEqual(c.search_query,"bike lane design")
+        self.assertIs(authority.active_scope,browser)
+        browser.end_addressed_turn(c)
+        with self.assertRaises(Rejected):self.command("Switch to unknown lane")
+        with self.assertRaises(Rejected):self.command("Switch to selected lane and open Chrome")
+        self.assertIs(authority.active_scope,browser)
+        self.assertEqual(authority.remaining_actions,7)
+
+    def test_unified_direct_query_rejects_mixed_executable_clause_before_planning(self):
+        authority,browser,selected=self._unified(max_commands=15)
+        p=self.command("Switch to browser lane")
+        authority.finish_switch(p,source_verified=True,target_verified=True)
+        for transcript in ("Search for tutorials and switch to selected lane",
+                           "Search for browser lane then open Chrome",
+                           "Search for networking aur Chrome kholo",
+                           "Search for weather; then save summary"):
+            with self.subTest(transcript=transcript),self.assertRaises(Rejected):self.command(transcript)
+        self.assertEqual(authority.remaining_actions,7)
+        self.assertEqual(authority.remaining_commands,10)
+        for query in ("browser lane architecture","bike lane design","how to send email",
+                      "Python and open source networking libraries","Python and open-source networking libraries"):
+            with self.subTest(query=query):
+                c=self.command("Search for "+query)
+                self.assertEqual(c.search_query,query)
+                browser.end_addressed_turn(c)
+        self.assertIs(authority.active_scope,browser)
 
     def action(self,command,kind,app,event,**kwargs):
         permit=self.session.authorize(command,kind,app,**kwargs)

@@ -414,48 +414,99 @@ class ConcurrentDesktopController(DesktopController):
                 aliases=("pinned window",) if len(pins)==1 else tuple(f"pinned window {n}" for n in range(1,len(pins)+1))
                 entries=tuple((alias,t,f) for alias,(t,f) in zip(aliases,pins))+(("current window",target,reviewed),)
                 selected_targets=tuple(SelectedTargetGrant(alias,t.identity,f.state_digest,sha256(f.png).hexdigest()) for alias,t,f in entries)
-            scope=ControlSession(authorized=True,approved_apps=choices.applications,
-                approved_hosts=choices.domains,output_path=choices.output_path,output_folder=folder,
-                allow_provider_frames=choices.allow_provider_frames,ttl_seconds=choices.ttl_seconds,
-                max_commands=choices.max_commands,max_actions=choices.max_actions,
-                selected_structural=choices.selected_structural,
-                allow_live_frames=getattr(choices,"allow_live_scoped_frames",False),hands_free_consent=getattr(choices,"allow_hands_free",False),
-                allow_reply_slot=getattr(choices,"allow_followup_reply",False),
-                direct_file_save=getattr(choices,"direct_file_save",False),
-                workspace_identity=direct_output.identity_key if direct_output is not None else None,
-                selected_targets=selected_targets,active_selected_alias="current window" if selected_targets else None,
-                selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source)
-            if choices.selected_structural:
-                if not eligible():
-                    scope.close()
-                    raise Rejected("CONTROL: Exact locally reviewed ordinary app preview expired or changed; review anew.")
+            unified=getattr(choices,"unified_control",False)
+            if type(unified) is not bool:
+                raise Rejected("CONTROL: Composite permission must be explicitly chosen.")
+            if unified:
+                if (not eligible() or choices.selected_structural is not True or choices.allow_provider_frames is not True
+                        or getattr(choices,"unified_selected_frames",False) is not True
+                        or getattr(choices,"unified_browser_frames",False) is not True
+                        or "chrome" not in choices.applications or getattr(choices,"allow_live_scoped_frames",False)
+                        or getattr(choices,"allow_followup_reply",False)):
+                    raise Rejected("CONTROL: Composite requires separately reviewed current app and approved isolated Chrome; no ambient frame/reply scope.")
+                if selected_targets and not set_eligible():
+                    raise Rejected("CONTROL: Composite review set changed or expired.")
+                if selected_export and ("notepad" in choices.applications or getattr(choices,"direct_file_save",False)):
+                    raise Rejected("CONTROL: Composite permits only one explicit file-output lane.")
+                from .control_session import UnifiedSessionAuthority
+                from .unified_control_runner import UnifiedControlRunner
+                from .control_structural import StructuralControlRunner
+                limits=dict(ttl_seconds=choices.ttl_seconds,max_commands=choices.max_commands,max_actions=choices.max_actions)
+                authority=UnifiedSessionAuthority(authorized=True,**limits)
+                browser_scope=ControlSession(authorized=True,approved_apps=choices.applications,
+                    approved_hosts=choices.domains,output_path=None if selected_export else choices.output_path,
+                    output_folder=None if selected_export else folder,allow_provider_frames=True,**limits,
+                    hands_free_consent=getattr(choices,"allow_hands_free",False),
+                    direct_file_save=getattr(choices,"direct_file_save",False) and not selected_export,
+                    workspace_identity=direct_output.identity_key if direct_output is not None and not selected_export else None,
+                    authority=authority,lane="browser")
+                selected_scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,
+                    output_folder=folder if selected_export else None,allow_provider_frames=True,**limits,
+                    hands_free_consent=getattr(choices,"allow_hands_free",False),selected_targets=selected_targets,
+                    active_selected_alias="current window" if selected_targets else None,
+                    selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source,
+                    workspace_identity=direct_output.identity_key if direct_output is not None and selected_export else None,
+                    authority=authority,lane="selected")
+                browser_runner=ControlRunner(browser_scope,output_path=None if selected_export else choices.output_path,
+                    output_parents=None if selected_export else output_parents,switch_foreground=self._switch_foreground,
+                    direct_output=direct_output if not selected_export else None)
                 if selected_targets:
-                    if not set_eligible():
-                        scope.close();raise Rejected("CONTROL: Every exact reviewed preview must remain current at arm.")
                     from .control_structural_pair import StructuralControlPairRunner
-                    runner=StructuralControlPairRunner(scope,pins[0],(target,reviewed),
-                                                       switch_foreground=self._switch_foreground,additional_pins=pins[1:])
-                    # Sole ownership transferred only after all typed exact
-                    # scopes have been constructed; do not close the detached pin.
-                    self.control_runner=runner
-                    panel.pinned=[]
-                    panel._pin_label()
-                    panel.target=None
-                    panel._clear_preview()
-                    panel.status.set("Exact reviewed window set transferred. Focus Current window before a command.")
+                    selected_runner=StructuralControlPairRunner(selected_scope,pins[0],(target,reviewed),
+                        switch_foreground=self._switch_foreground,additional_pins=pins[1:])
                 else:
-                    from .control_structural import StructuralControlRunner
-                    runner=StructuralControlRunner(scope,target,reviewed,direct_output=direct_output)
-                    self.control_runner=runner
-                    direct_output=None  # transfer the exact pinned output capability
-                    panel.target=None
-                    panel._clear_preview()
-                    panel.status.set("Exact selected app transferred to the finite Control session.")
+                    selected_runner=StructuralControlRunner(selected_scope,target,reviewed,
+                        direct_output=direct_output if selected_export else None)
+                authority.arm(initial_lane="selected")
+                runner=UnifiedControlRunner(authority,browser_runner,selected_runner,switch_foreground=self._switch_foreground)
+                self.control_runner=runner
+                scope=authority
+                direct_output=None
+                if selected_targets:panel.pinned=[];panel._pin_label()
+                panel.target=None;panel._clear_preview()
+                panel.status.set("Exact reviewed and isolated browser lanes authorized; one shared session budget. Focus Current window.")
             else:
-                self.control_runner=ControlRunner(scope,output_path=choices.output_path,
-                    output_parents=output_parents,switch_foreground=self._switch_foreground,direct_output=direct_output)
-                direct_output=None  # exact resource ownership transferred to the runner
-
+                scope=ControlSession(authorized=True,approved_apps=choices.applications,
+                    approved_hosts=choices.domains,output_path=choices.output_path,output_folder=folder,
+                    allow_provider_frames=choices.allow_provider_frames,ttl_seconds=choices.ttl_seconds,
+                    max_commands=choices.max_commands,max_actions=choices.max_actions,
+                    selected_structural=choices.selected_structural,
+                    allow_live_frames=getattr(choices,"allow_live_scoped_frames",False),hands_free_consent=getattr(choices,"allow_hands_free",False),
+                    allow_reply_slot=getattr(choices,"allow_followup_reply",False),
+                    direct_file_save=getattr(choices,"direct_file_save",False),
+                    workspace_identity=direct_output.identity_key if direct_output is not None else None,
+                    selected_targets=selected_targets,active_selected_alias="current window" if selected_targets else None,
+                    selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source)
+                if choices.selected_structural:
+                    if not eligible():
+                        scope.close()
+                        raise Rejected("CONTROL: Exact locally reviewed ordinary app preview expired or changed; review anew.")
+                    if selected_targets:
+                        if not set_eligible():
+                            scope.close();raise Rejected("CONTROL: Every exact reviewed preview must remain current at arm.")
+                        from .control_structural_pair import StructuralControlPairRunner
+                        runner=StructuralControlPairRunner(scope,pins[0],(target,reviewed),
+                                                           switch_foreground=self._switch_foreground,additional_pins=pins[1:])
+                        # Sole ownership transferred only after all typed exact
+                        # scopes have been constructed; do not close the detached pin.
+                        self.control_runner=runner
+                        panel.pinned=[]
+                        panel._pin_label()
+                        panel.target=None
+                        panel._clear_preview()
+                        panel.status.set("Exact reviewed window set transferred. Focus Current window before a command.")
+                    else:
+                        from .control_structural import StructuralControlRunner
+                        runner=StructuralControlRunner(scope,target,reviewed,direct_output=direct_output)
+                        self.control_runner=runner
+                        direct_output=None  # transfer the exact pinned output capability
+                        panel.target=None
+                        panel._clear_preview()
+                        panel.status.set("Exact selected app transferred to the finite Control session.")
+                else:
+                    self.control_runner=ControlRunner(scope,output_path=choices.output_path,
+                        output_parents=output_parents,switch_foreground=self._switch_foreground,direct_output=direct_output)
+                    direct_output=None  # exact resource ownership transferred to the runner
             self._close_scoped_frames()
             self._drop_control_reply()
             self.control_guide_offer=None
@@ -1384,7 +1435,7 @@ class ConcurrentDesktopController(DesktopController):
                                                and self.media_phase!="connecting" else "disabled")
         active=getattr(self,"control_session",None) is not None
         if hasattr(self.bar,"set_control_session"):
-            self.bar.set_control_session(active,("Exact selected app; bounded structural control" if self.control_session.selected_structural else "Isolated public Chrome / new Notepad scope") if active else "")
+            self.bar.set_control_session(active,(("Unified reviewed/isolated browser • active: "+str(self.control_session.active_lane)) if hasattr(self.control_session,"active_lane") else ("Exact selected app; bounded structural control" if self.control_session.selected_structural else "Isolated public Chrome / new Notepad scope")) if active else "")
         if hasattr(self.bar,"set_local_receipt_voice"):
             authorized=active and self._local_receipt_authorized()
             self.bar.set_local_receipt_voice(authorized=authorized,muted=getattr(self,"local_receipt_muted",True))

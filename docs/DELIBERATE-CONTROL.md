@@ -276,6 +276,32 @@ The file grant is consumed on save; no automatic retry or second file.
 The successfully verified editor identity can remain available for an
 explicit focus-only return, not further edits or saving.
 
+### Optional unified reviewed/browser session
+
+This default-off combined grant keeps the isolated public Chrome and exact
+reviewed known-app lane independently scoped, but shares a single finite local
+lock, time/action/turn budget, sealed voice revisions, cancellation epoch and
+native dispatch owner. The local user explicitly reviews current/pinned
+windows, approves exact browser hosts and both types of current-frame sharing,
+and selects at most one output-capable lane. No model proposal can select a
+lane, expand another grant, or change the reviewed set.
+
+Deliberately say `Switch to browser lane` or `Switch to selected lane` (exact
+whole addressed command). A one-use local switch consumes one global turn and
+action, revokes old pending work, and independently verifies actual known
+source and destination state. If the isolated browser has not yet been
+launched, this only selects its consented lane; it claims no native focus
+switch. Then explicitly address `Open Chrome`. Existing approved windows use
+normal Windows exact foreground identity/readback without unrelated focus
+stealing. A changed, stale or ambiguous retained source/target refuses the
+transition and requires re-review. Only active child scope may plan or
+execute; a lane-specific explicit summary remains bound to that lane's actual
+verified source, not a generic explanation or automatic cross-source export.
+One exact eligible output grant retains existing no-overwrite/readback policy.
+Initial unified mode does not permit continuous or inactive screen sharing,
+wake-free follow-up, automatic application discovery, arbitrary launch or
+unreviewed model permission changes. The separate existing modes remain.
+
 ### Optional exact reviewed window set (2–4)
 
 The existing Agent panel can pin one to three exact locally inspected known

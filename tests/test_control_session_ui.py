@@ -248,6 +248,34 @@ class LocalChoicesTests(unittest.TestCase):
             with self.subTest(change=change),self.assertRaises(Rejected):
                 self.choices(**dict(exact,**change),selected_structural_direct_save=True)
 
+    def test_unified_requires_both_exact_lanes_and_separate_frame_consents(self):
+        base=dict(unified_control=True,selected_structural=True,
+                  selected_structural_label="Reviewed Explorer",unified_browser_frames=True,
+                  unified_selected_frames=True)
+        granted=self.choices(**base)
+        self.assertTrue(granted.unified_control)
+        self.assertTrue(granted.unified_browser_frames and granted.unified_selected_frames)
+        self.assertEqual(granted.applications,("chrome","notepad"))
+        self.assertTrue(granted.selected_structural)
+        for invalid in ({"chrome":False},{"selected_structural":False},{"frames":False},
+                        {"unified_browser_frames":False},{"unified_selected_frames":False},
+                        {"allow_live_scoped_frames":True},{"allow_followup_reply":True},
+                        {"unified_control":False},{"selected_structural_label":None}):
+            with self.subTest(invalid=invalid),self.assertRaises(Rejected):
+                self.choices(**dict(base,**invalid))
+        folder=r"C:\Users\Test\Output"
+        selected_export=self.choices(**base,notepad=False,output_path=None,output_folder=folder,
+            folder_check=lambda path:path==folder,selected_structural_direct_save=True)
+        self.assertTrue(selected_export.selected_structural_direct_save)
+        self.assertEqual(selected_export.applications,("chrome",))
+        with self.assertRaises(Rejected):
+            self.choices(**base,notepad=False,output_path=None,output_folder=folder,
+                folder_check=lambda path:path==folder,selected_structural_direct_save=True,direct_file_save=True)
+        browser_export=self.choices(**base,notepad=False,output_path=None,output_folder=folder,
+            folder_check=lambda path:path==folder,direct_file_save=True)
+        self.assertTrue(browser_export.direct_file_save)
+        self.assertFalse(browser_export.selected_structural_direct_save)
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",
@@ -443,6 +471,50 @@ class ActualConsentModalTests(unittest.TestCase):
             cancel.invoke()
         self._modal_interaction(interact,selected_structural_label="Reviewed Reader",
                                 pinned_structural_label="Reviewed Clock")
+
+    def test_actual_unified_consent_clears_prior_grants_and_requires_two_separate_checks(self):
+        def interact(dialog,children):
+            find=lambda kind,caption:next(w for w in children if isinstance(w,kind)
+                                          and w.cget("text").startswith(caption))
+            unified=find(ttk.Checkbutton,"Optional unified session")
+            chrome=find(ttk.Checkbutton,"Isolated ordinary Chrome")
+            editor=find(ttk.Checkbutton,"Fresh blank Notepad")
+            structural=find(ttk.Checkbutton,"Allow structural control")
+            frames=find(ttk.Checkbutton,"Allow fresh frames")
+            selected_frames=find(ttk.Checkbutton,"Unified: allow fresh reviewed")
+            browser_frames=find(ttk.Checkbutton,"Unified: allow fresh isolated")
+            arm=find(ttk.Button,"Arm this exact session")
+            cancel=find(ttk.Button,"Cancel")
+            self.assertNotIn("selected",unified.state())
+            self.assertIn("selected",chrome.state())
+            self.assertIn("selected",editor.state())
+            unified.invoke()
+            self.assertNotIn("selected",chrome.state())
+            self.assertNotIn("selected",editor.state())
+            self.assertNotIn("selected",structural.state())
+            self.assertIn("disabled",frames.state())
+            chrome.invoke()
+            structural.invoke()
+            self.assertIn("selected",chrome.state())
+            self.assertIn("selected",structural.state())
+            self.assertNotIn("disabled",selected_frames.state())
+            self.assertNotIn("disabled",browser_frames.state())
+            self.assertNotIn("selected",selected_frames.state())
+            self.assertNotIn("selected",browser_frames.state())
+            selected_frames.invoke()
+            self.assertNotIn("selected",frames.state())
+            arm.invoke()
+            self.assertTrue(dialog.winfo_exists())
+            browser_frames.invoke()
+            self.assertIn("selected",frames.state())
+            unified.invoke()
+            self.assertNotIn("selected",chrome.state())
+            self.assertNotIn("selected",structural.state())
+            self.assertNotIn("selected",frames.state())
+            self.assertIn("disabled",selected_frames.state())
+            self.assertIn("disabled",browser_frames.state())
+            cancel.invoke()
+        self._modal_interaction(interact,selected_structural_label="Reviewed Explorer")
 
     def test_actual_direct_mode_requires_frame_consent_and_excludes_editor(self):
         def interact(dialog,children):

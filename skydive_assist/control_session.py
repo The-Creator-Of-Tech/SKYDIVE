@@ -735,6 +735,222 @@ def _text_digest(text):
         return None
 
 
+@dataclass(frozen=True)
+class UnifiedSwitchPermit:
+    epoch: int
+    sequence: int
+    source_lane: str
+    destination_lane: str
+    voice_revision: int
+    command_revision: int
+    token: str = field(repr=False)
+    cancel: threading.Event = field(repr=False,compare=False)
+
+
+class UnifiedSessionAuthority:
+    """Single local lease for two independently reviewed capability lanes.
+
+    Shared lock, budgets and command revisions; no capability union or model
+    lane switching. The local native controller verifies actual focus/state.
+    """
+    def __init__(self, *, authorized, ttl_seconds=600, max_commands=8, max_actions=24, clock=time.monotonic):
+        if (authorized is not True or type(ttl_seconds) is not int or not 1<=ttl_seconds<=MAX_TTL or
+                type(max_commands) is not int or not 1<=max_commands<=MAX_COMMANDS or
+                type(max_actions) is not int or not 1<=max_actions<=MAX_ACTIONS or not callable(clock)):
+            raise Rejected("Explicit finite unified session authorization required.")
+        self._lock=threading.RLock();self._clock=clock
+        self._issued=clock();self._expires=self._issued+ttl_seconds
+        self._max_commands=max_commands;self._max_actions=max_actions
+        self._epoch=0;self._commands=0;self._actions=0;self._last_voice=-1;self._last_turn=-1
+        self._lanes={};self._active=None;self._closed=False;self._pending=None;self._voice_current=None
+
+    def _register(self, lane, scope):
+        with self._lock:
+            if (self._closed or self._active is not None or lane not in ("browser","selected") or lane in self._lanes or
+                    scope.allow_live_frames or scope.allow_reply_slot or not scope.allow_provider_frames or
+                    (lane=="selected" and not scope.selected_structural) or
+                    (lane=="browser" and (scope.selected_structural or "chrome" not in scope.approved_apps)) or
+                    (scope.output_directory is not None and any(s.output_directory is not None for s in self._lanes.values()))):
+                raise Rejected("Unified scope requires two separate reviewed lanes and at most one output grant.")
+            self._lanes[lane]=scope
+
+    def arm(self, *, initial_lane="selected"):
+        with self._lock:
+            if (self._closed or self._active is not None or set(self._lanes)!={"browser","selected"} or
+                    initial_lane not in self._lanes or not self._issued<=self._clock()<=self._expires):
+                raise Rejected("Both independent reviewed lanes must be registered before one local arm.")
+            self._active=initial_lane
+
+    def _live(self):
+        return (not self._closed and self._active in self._lanes and self._issued<=self._clock()<=self._expires and
+                all(not child._closed and child._selected_pair_valid for child in self._lanes.values()))
+
+    def _lane_live(self, scope):
+        return self._live() and self._pending is None and self._lanes[self._active] is scope
+
+    @property
+    def deadline(self):return self._expires
+    @property
+    def max_commands(self):return self._max_commands
+    @property
+    def max_actions(self):return self._max_actions
+    @property
+    def remaining_seconds(self):
+        with self._lock:return max(0.,self._expires-self._clock()) if self._live() else 0.
+    @property
+    def remaining_commands(self):
+        with self._lock:return max(0,self._max_commands-self._commands)
+    @property
+    def remaining_actions(self):
+        with self._lock:return max(0,self._max_actions-self._actions)
+    @property
+    def active_lane(self):
+        with self._lock:return self._active if self._live() and self._pending is None else None
+    @property
+    def active_scope(self):
+        with self._lock:return self._lanes.get(self.active_lane)
+    @property
+    def selected_structural(self):return self.active_lane=="selected"
+    @property
+    def allow_provider_frames(self):
+        scope=self.active_scope
+        return bool(scope is not None and scope.allow_provider_frames)
+    @property
+    def allow_live_frames(self):return False
+    @property
+    def allow_reply_slot(self):return False
+    @property
+    def hands_free_consent(self):
+        with self._lock:return bool(self._lanes and all(s.hands_free_consent for s in self._lanes.values()))
+
+    @staticmethod
+    def _switch_request(transcript):
+        if not _plain(transcript,MAX_TRANSCRIPT,multiline=True):return None
+        match=re.fullmatch(r"(?:switch to|return to) (browser|selected) lane",_norm(_addressed_text(transcript)).strip(" .!"))
+        return match.group(1) if match else None
+
+    def _admit_switch_turn(self, transcript, voice_revision, command_revision, voice_current):
+        if (not self._live() or self._pending is not None or self._commands>=self.max_commands or self._actions>=self.max_actions or
+                not _plain(transcript,MAX_TRANSCRIPT,multiline=True) or type(voice_revision) is not int or voice_revision<=self._last_voice or
+                type(command_revision) is not int or command_revision<=self._last_turn or not callable(voice_current)):
+            raise Rejected("No new current sealed unified command is authorized.")
+        source=self._lanes[self._active]
+        # A prior possible dispatch must be settled by the native controller;
+        # never let another lane run while its result is uncertain.
+        if source._pending is not None or source._selected_step_pending is not None or source._selected_switch_pending is not None:
+            self.close()
+            raise Rejected("Prior native action unsettled; re-arm both reviewed lanes.")
+        source._revoke_locked()
+        self._last_voice=voice_revision;self._last_turn=command_revision;self._commands+=1
+        try:current=voice_current() is True
+        except Exception:current=False
+        if not current:raise Rejected("Sealed local unified command is stale.")
+
+    def reserve_switch(self,transcript,voice_revision,command_revision,*,voice_current):
+        with self._lock:
+            self._admit_switch_turn(transcript,voice_revision,command_revision,voice_current)
+            dest=self._switch_request(transcript)
+            if dest not in self._lanes or dest==self._active or not all(not s._closed and s._selected_pair_valid for s in self._lanes.values()):
+                raise Rejected("Use one exact directed reviewed lane switch; no implicit focus or launch.")
+            self._actions+=1
+            permit=UnifiedSwitchPermit(self._epoch,self._actions,self._active,dest,voice_revision,command_revision,secrets.token_hex(24),threading.Event())
+            self._pending=permit;self._voice_current=voice_current
+            return permit
+
+    def switch_current(self,permit):
+        with self._lock:
+            valid=(self._live() and type(permit) is UnifiedSwitchPermit and self._pending is permit and
+                   permit.epoch==self._epoch and permit.source_lane==self._active and not permit.cancel.is_set())
+            if valid:
+                try:valid=self._voice_current() is True
+                except Exception:valid=False
+            if not valid and self._pending is permit:self.close()
+            return valid
+
+    def finish_switch(self,permit,*,source_verified=False,target_verified=False):
+        with self._lock:
+            if (not self.switch_current(permit) or source_verified is not True or target_verified is not True):
+                if self._pending is permit:self.close()
+                raise Rejected("Unified lane transition did not independently verify; re-arm both lanes.")
+            self._active=permit.destination_lane;self._pending=None;self._voice_current=None
+            self._epoch+=1;permit.cancel.set()
+            return ControlReceipt("switch_lane",self._active,permit.sequence,True)
+
+    def fail_switch(self,permit):
+        with self._lock:
+            if self._pending is permit:self.close()
+
+    def begin_command(self,transcript,voice_revision,command_revision,*,voice_current,follow_up=False,followup_offer=None,local_intent=None):
+        with self._lock:
+            if follow_up is not False or followup_offer is not None or local_intent is not None:
+                raise Rejected("Unified scope has no wake-free follow-up authority.")
+            interpreted=_addressed_text(transcript) if type(transcript) is str else ""
+            normalized=_norm(interpreted)
+            # A direct literal public search is data, even when its query
+            # mentions a lane. Only explicit lane directives enter the local
+            # switch parser; mixed/unknown directives cannot reach a planner.
+            direct_query=_direct_search_query(interpreted)
+            # Reject an independently recognizable second executable clause,
+            # not an educational query mentioning an operation as its subject.
+            # This consumes the sealed turn through the local switch admission
+            # (which cannot grant a permit because the whole grammar fails).
+            mixed_query=(direct_query is not None and bool(re.search(
+                r"(?:\b(?:and(?:\s+then)?|then|aur|phir|और|फिर)\s+|[;,]\s*)"
+                r"(?:please\s+)?(?:(?:switch|return|change|open(?![ -]+source\b)|launch|start|close|click|select|choose|save|write|type|draft|delete|send|publish|buy|pay|search|find|google|scroll|expand|collapse|focus|wait|show|summarize|explain)\b|"
+                r"[^;,]+\b(?:kholo|khol do|kar do|karo|likho|likh do|खोलो|खोल दो|करो|कर दो|लिखो|लिख दो)\s*[.!]?$)",normalized)))
+            lane_directive=(direct_query is None and
+                (_word(normalized,("browser lane","selected lane")) or
+                 (_word(normalized,("switch","return","change")) and _word(normalized,("lane",)))))
+            if self._switch_request(transcript) is not None or lane_directive or mixed_query:
+                return self.reserve_switch(transcript,voice_revision,command_revision,voice_current=voice_current)
+            child=self.active_scope
+            if child is None:raise Rejected("No active reviewed unified lane.")
+            return child.begin_command(transcript,voice_revision,command_revision,voice_current=voice_current)
+
+    def begin_followup(self,*args,**kwargs):raise Rejected("Unified scope has no wake-free follow-up authority.")
+    def reply_offer_current(self,offer):return False
+    def cancel_reply_offer(self,offer=None):return None
+    def current(self,command):
+        with self._lock:
+            if type(command) is UnifiedSwitchPermit:return self.switch_current(command)
+            child=self.active_scope
+            return child is not None and child.current(command)
+
+    def revoke_command(self):
+        with self._lock:
+            if self._pending is not None:self.close();return
+            child=self.active_scope
+            if child is not None:child._revoke_locked()
+
+    def invalidate_selected_summary(self):
+        with self._lock:
+            selected=self._lanes.get("selected")
+            if selected is not None:selected.invalidate_selected_summary()
+
+    def close(self):
+        with self._lock:
+            if self._closed:return
+            self._closed=True
+            if self._pending is not None:self._pending.cancel.set()
+            self._pending=None;self._voice_current=None
+            self._epoch+=1
+            for child in self._lanes.values():child._close_locked()
+            self._active=None
+
+
+class _SharedCounter:
+    """Keep old standalone counters; unified children share one owner."""
+    def __set_name__(self,owner,name):self.name=name
+    def __get__(self,instance,owner=None):
+        if instance is None:return self
+        authority=instance.__dict__.get("_authority")
+        return getattr(authority,self.name) if authority is not None else instance.__dict__[self.name]
+    def __set__(self,instance,value):
+        authority=instance.__dict__.get("_authority")
+        if authority is not None:setattr(authority,self.name,value)
+        else:instance.__dict__[self.name]=value
+
+
 class ControlSession:
     """One user-reviewed app/provider/output scope, finite commands and actions.
 
@@ -744,6 +960,9 @@ class ControlSession:
     Native work still requires its existing independent guard and readback.
     Rejected authorization is not a suggestion to bypass or retry.
     """
+    _epoch=_SharedCounter();_commands=_SharedCounter();_actions=_SharedCounter()
+    _last_voice=_SharedCounter();_last_turn=_SharedCounter()
+
     def __init__(self, *, authorized, approved_apps=("chrome","notepad"),
                  approved_hosts=("www.google.com",), output_path=None, output_folder=None,
                  allow_provider_frames=False, ttl_seconds=600, max_commands=8,
@@ -751,6 +970,7 @@ class ControlSession:
                  hands_free_consent=False, allow_reply_slot=False, direct_file_save=False,
                  workspace_identity=None, selected_targets=(), active_selected_alias=None,
                  selected_structural_direct_save=False, selected_summary_source=None,
+                 authority=None, lane=None,
                  clock=time.monotonic):
         if (authorized is not True or type(allow_provider_frames) is not bool or
                 type(selected_structural) is not bool or
@@ -852,6 +1072,15 @@ class ControlSession:
         self._receipts=[]
         self._last_receipt_command=None
         self._reply_offer=None
+        if authority is not None:
+            if type(authority) is not UnifiedSessionAuthority or lane not in ("browser","selected"):
+                raise Rejected("Invalid shared local authority or lane.")
+            self._lock=authority._lock;self._clock=authority._clock
+            self._issued=authority._issued;self._expires=authority._expires
+            self._max_commands=authority.max_commands;self._max_actions=authority.max_actions
+            self._authority=authority;self._lane=lane
+            authority._register(lane,self)
+        elif lane is not None:raise Rejected("Local lane requires a shared authority.")
 
     @property
     def deadline(self): return self._expires
@@ -961,7 +1190,9 @@ class ControlSession:
 
     def _live(self):
         now=self._clock()
-        return not self._closed and self._selected_pair_valid and self._issued<=now<=self._expires
+        authority=getattr(self,"_authority",None)
+        return (not self._closed and self._selected_pair_valid and self._issued<=now<=self._expires and
+                (authority is None or authority._lane_live(self)))
 
     def _revoke_locked(self):
         if self._command is not None:
@@ -986,7 +1217,9 @@ class ControlSession:
                 self._summary=None
             if self._pending.app=="notepad":
                 self._draft=None
-        self._epoch+=1
+        authority=getattr(self,"_authority",None)
+        if authority is None or authority._lanes.get(authority._active) is self:
+            self._epoch+=1
         self._command=None
         self._voice_current=None
         self._pending=None
@@ -1002,15 +1235,20 @@ class ControlSession:
 
     def close(self):
         with self._lock:
-            self._revoke_locked()
-            self._closed=True
-            self._selected_pair_valid=False
-            self._summary=None
-            self._selected_summary=None
-            self._draft=None
-            self._identities.clear()
-            self._browser_url=""
-            self._previous_browser_url=""
+            authority=getattr(self,"_authority",None)
+            if authority is not None:authority.close()
+            else:self._close_locked()
+
+    def _close_locked(self):
+        self._revoke_locked()
+        self._closed=True
+        self._selected_pair_valid=False
+        self._summary=None
+        self._selected_summary=None
+        self._draft=None
+        self._identities.clear()
+        self._browser_url=""
+        self._previous_browser_url=""
 
     def _current_locked(self, command):
         if (not self._live() or self._command is not command or
@@ -1329,6 +1567,9 @@ class ControlSession:
         if follow_up is not False or followup_offer is not None or local_intent is not None:
             raise Rejected("Malformed read-only follow-up provenance.")
         with self._lock:
+            authority=getattr(self,"_authority",None)
+            if authority is not None and not authority._lane_live(self):
+                raise Rejected("Inactive unified lane cannot consume a command or revoke active work.")
             self._revoke_locked()
             if self.selected_structural_direct_save and (not isinstance(transcript,str) or
                     _direct_named_summary(_addressed_text(transcript)) is None):
