@@ -36,13 +36,15 @@ class SelectedSummarySetTests(unittest.TestCase):
         self.addCleanup(output.close)
         return output,backend
 
-    def setup_runner(self,output,*,unified=False):
+    def setup_runner(self,output,*,unified=False,named=False):
         aliases=("pinned window 1","pinned window 2","pinned window 3","current window")
         self.targets={};entries=[];self.focused=104;self.requests=[];self.switches=[];self.revision=0
         self.cancel=threading.Event()
         for i,alias in enumerate(aliases,1):
             t=NativeBoundary(time.monotonic)
             t.identity=replace(t.identity,hwnd=100+i,pid=200+i,executable=r"C:\Windows\System32\notepad.exe",window_class="Notepad")
+            if named and i==1:t.identity=replace(t.identity,executable=r"C:\Windows\System32\mspaint.exe",window_class="MSPaintApp")
+            if named and i==2:t.identity=replace(t.identity,executable=r"C:\Windows\System32\calc.exe",window_class="CalcFrame")
             t._foreground=lambda:self.focused;t._window=lambda t=t:t.identity.hwnd
             # Distinct independently reviewed visible state on every source.
             image=BytesIO();Image.new("RGB",(200,100),(i*30,i*40,i*50)).save(image,format="PNG");t.png=image.getvalue()
@@ -182,6 +184,25 @@ class SelectedSummarySetTests(unittest.TestCase):
         output,backend=self.synthetic_output();self._unified_interleave(output)
         self.assertEqual(backend.create_text.call_count,1)
         self.assertEqual(backend.create_text.call_args.args,(("exact.txt",),"Summary source 101 • अभ्यास"))
+
+    def test_unique_named_set_route_and_ambiguous_name_refusal(self):
+        output,backend=self.synthetic_output();self.setup_runner(output,unified=True,named=True)
+        self.assertEqual(self.turn("Switch to Paint").verified_actions,("switch",))
+        self.assertEqual(self.scope.active_selected_alias,"pinned window 1")
+        self.assertEqual(self.turn("Open Chrome").verified_actions,("launch",))
+        before=self.authority.remaining_actions
+        result=self.turn("Show Calculator")
+        self.assertEqual(result.verified_actions,("switch","switch"))
+        self.assertEqual(self.scope.active_selected_alias,"pinned window 2")
+        self.assertEqual(self.authority.remaining_actions,before-2)
+        self.assertEqual(self.switches,[(104,101),(101,105),(105,101),(101,102)])
+        with self.assertRaises(Rejected):self.turn("Return to Calculator")
+        self.turn("Open Chrome")
+        before=list(self.switches)
+        with self.assertRaises(Rejected):self.turn("Switch to Notepad") # two reviewed Notepad identities
+        self.assertEqual(self.switches,before)
+        self.assertEqual(self.turn("Return to Calculator").verified_actions,("switch",))
+        self.assertEqual(self.focused,102);self.assertEqual(self.requests,[]);backend.create_text.assert_not_called()
 
     @unittest.skipUnless(os.name=="nt","Actual pinned NTFS output requires Windows")
     def test_unified_set_export_actual_ntfs(self):

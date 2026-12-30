@@ -46,7 +46,7 @@ class UnifiedRunnerTests(unittest.TestCase):
         if output is not None:
             kwargs=dict(selected_structural_direct_save=True,output_folder=output.root,workspace_identity=output.identity_key,
                         selected_summary_source=SelectedTargetGrant("current window",self.target.identity,self.reviewed.state_digest,sha256(self.reviewed.png).hexdigest()))
-        self.selected_scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,allow_provider_frames=True,authority=self.authority,lane="selected",allow_live_frames=selected_live,hands_free_consent=live,**limits,**kwargs)
+        self.selected_scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,allow_provider_frames=True,authority=self.authority,lane="selected",selected_route_identity=self.target.identity,allow_live_frames=selected_live,hands_free_consent=live,**limits,**kwargs)
         def explain(frame,objective,**opts):
             self.assertTrue(opts["guard_ok"]());self.requests.append(objective)
             return SemanticExplanation("Reviewed content • अभ्यास",None)
@@ -59,10 +59,11 @@ class UnifiedRunnerTests(unittest.TestCase):
         self.runner=UnifiedControlRunner(self.authority,self.browser_runner,self.selected_runner,switch_foreground=switch)
         self.addCleanup(self.runner.close)
 
-    def turn(self,text):
+    def turn(self,text,*,launch_allowed=True):
         self.rev+=1
         cmd=self.authority.begin_command(text,self.rev,self.rev,voice_current=lambda:True)
-        with patch("skydive_assist.public_browser.launch_public_browser",return_value=self.fake):
+        launch_options={"return_value":self.fake} if launch_allowed else {"side_effect":lambda *_:self.fail("Existing target must not relaunch")}
+        with patch("skydive_assist.public_browser.launch_public_browser",**launch_options):
             result=self.runner.run(cmd,self.cancel,foreground=lambda *_:self.fail("Unexpected focus fallback"),guard_ok=lambda:True,bind_broker=lambda _:self.fail("Unexpected input broker"),emit=lambda *_:None)
         self.authority.revoke_command()
         return result
@@ -107,6 +108,95 @@ class UnifiedRunnerTests(unittest.TestCase):
     def test_empty_browser_roundtrip_no_activation(self):
         self.setup_runner();self.turn("Switch to browser lane")
         self.assertEqual(self.turn("Switch to selected lane").verified_actions,());self.assertEqual(self.switches,[])
+
+    def test_natural_open_routes_once_without_fake_lane_focus(self):
+        self.setup_runner();result=self.turn("Chrome kholo")
+        self.assertEqual(result.verified_actions,("launch",));self.assertEqual(self.switches,[(100,101)])
+        self.assertEqual(self.authority.active_lane,"browser")
+        self.assertEqual(self.authority.remaining_commands,19)
+        self.assertEqual(self.authority.remaining_actions,28)
+        self.assertIn("without an initial window activation",result.message)
+        self.assertEqual(self.turn("Search networking tutorials").verified_actions,("search",))
+
+    def test_named_singleton_returns_exact_app_without_second_command(self):
+        self.setup_runner();self.turn("Chrome kholo")
+        result=self.turn("Return to Notepad")
+        self.assertEqual(result.verified_actions,("switch",));self.assertEqual(self.fg,[100])
+        self.assertEqual((self.authority.remaining_commands,self.authority.remaining_actions),(18,27))
+        self.assertEqual(self.switches,[(100,101),(101,100)])
+        self.assertEqual(self.requests,[])
+
+    def test_named_singleton_empty_browser_no_activation_claim(self):
+        self.setup_runner();self.turn("Switch to browser lane")
+        result=self.turn("Show Notepad")
+        self.assertEqual(result.verified_actions,());self.assertEqual(self.fg,[100]);self.assertEqual(self.switches,[])
+        self.assertEqual((self.authority.remaining_commands,self.authority.remaining_actions),(18,28))
+        self.assertIn("already foreground; no activation",result.message)
+
+    def test_named_singleton_mismatched_scope_identity_refused_at_arm(self):
+        self.setup_runner()
+        self.selected_scope._selected_route_identity=replace(self.target.identity,hwnd=999)
+        with self.assertRaisesRegex(Rejected,"Named selected-lane identity"):
+            UnifiedControlRunner(self.authority,self.browser_runner,self.selected_runner,switch_foreground=lambda *_:self.fail("No activation during arm"))
+
+    def test_natural_search_routes_and_returns_to_retained_browser(self):
+        self.setup_runner();result=self.turn("Search networking tutorials")
+        self.assertEqual(result.verified_actions,("launch","search"))
+        self.assertEqual(self.authority.remaining_commands,19)
+        self.assertEqual(self.authority.remaining_actions,27)
+        self.turn("Switch to selected lane")
+        result=self.turn("Search Java tutorials")
+        self.assertEqual(result.verified_actions,("switch","search"))
+        self.assertEqual(self.fake.calls,[("search","networking tutorials"),("search","Java tutorials")])
+        self.assertEqual(self.switches,[(100,101),(101,100),(100,101)])
+        self.assertEqual(self.authority.remaining_commands,17)
+
+    def test_natural_return_to_exact_existing_chrome_never_relaunches(self):
+        self.setup_runner();self.turn("Chrome kholo");self.turn("Search networking tutorials")
+        self.turn("Switch to selected lane")
+        prior=list(self.switches);before=self.authority.remaining_actions;commands=self.authority.remaining_commands
+        result=self.turn("Return to Chrome",launch_allowed=False)
+        self.assertEqual(result.verified_actions,("switch","switch")) # lane transition and exact app focus receipt
+        self.assertEqual(self.switches,prior+[(100,101)]) # exactly one physical activation
+        self.assertEqual((self.authority.remaining_actions,self.authority.remaining_commands),(before-2,commands-1))
+        self.assertIs(self.browser_runner.browser,self.fake);self.assertEqual(self.fake.calls,[("search","networking tutorials")])
+        self.assertEqual(self.authority.active_lane,"browser")
+
+    def test_natural_route_refuses_unrelated_foreground_before_launch(self):
+        self.setup_runner();self.fg[0]=999
+        with self.assertRaises(Rejected):self.turn("Open Chrome")
+        self.assertEqual(self.switches,[]);self.assertIsNone(self.browser_runner.browser)
+        self.assertEqual(self.authority.remaining_seconds,0)
+
+    def test_natural_route_reports_only_verified_focus_if_following_action_fails(self):
+        self.setup_runner();self.turn("Open Chrome");self.turn("Switch to selected lane")
+        calls=[]
+        def rejected_search(*args,**kwargs):
+            calls.append(1);raise Rejected("Synthetic native search refused")
+        self.fake.search=rejected_search
+        with self.assertRaisesRegex(Rejected,"foreground and retained state independently verified.*following task did not produce a verified result"):
+            self.turn("Search networking tutorials")
+        self.assertEqual(calls,[1]);self.assertEqual(self.fg,[101]);self.assertEqual(self.authority.remaining_seconds,0)
+
+    def test_natural_route_never_transfers_selected_summary_to_browser(self):
+        from unittest.mock import Mock
+        from skydive_assist.direct_summary_output import DirectSummaryOutput
+        from skydive_assist.workspace_output import WorkspaceEvidence
+        root=r"C:\Users\Fixture\NaturalSummary"
+        backend=Mock(root_path=root,_chain=[(123,(7,42),root)])
+        backend.check.return_value=True
+        backend.create_text.side_effect=lambda parts,text,**kw:WorkspaceEvidence(parts,"text",len(text.encode()),sha256(text.encode()).hexdigest())
+        with patch("skydive_assist.direct_summary_output.WorkspaceRoot",return_value=backend):
+            output=DirectSummaryOutput(root,confirmed=True)
+        self.addCleanup(output.close);self.setup_runner(output)
+        self.turn("Summarize this visible content");self.turn("Search networking tutorials")
+        self.assertIsNone(self.browser_scope.summary_text)
+        with self.assertRaises(Rejected):self.turn("Save summary directly as wrong.txt")
+        self.assertEqual(self.authority.active_lane,"browser");backend.create_text.assert_not_called()
+        self.turn("Switch to selected lane")
+        self.assertEqual(self.selected_scope.summary_text,"Reviewed content • अभ्यास")
+        self.assertTrue(self.turn("Save summary directly as exact.txt").saved)
+        self.assertEqual(backend.create_text.call_args.args,(("exact.txt",),"Reviewed content • अभ्यास"))
 
     def test_third_window_refuses_before_switch(self):
         self.setup_runner();self.fg[0]=999

@@ -266,6 +266,15 @@ def _valid_selected_summary_source(grant):
     return exe.is_absolute() and re.fullmatch(r"[A-Za-z]:",exe.drive) is not None and ".." not in exe.parts
 
 
+def _reviewed_app_name(identity):
+    """Known local native identity only; executable basename is not a grant."""
+    from .agent_session import _identity
+    if not _identity(identity):return None
+    exe=PureWindowsPath(identity.executable)
+    if not exe.is_absolute() or re.fullmatch(r"[A-Za-z]:",exe.drive) is None or ".." in exe.parts:return None
+    return {"mspaint.exe":"paint","calc.exe":"calculator","calculatorapp.exe":"calculator","notepad.exe":"notepad"}.get(exe.name.casefold())
+
+
 def _selected_summary_request(text):
     n=_norm(_addressed_text(text)).strip(" .!")
     n=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",n)
@@ -748,6 +757,19 @@ class UnifiedSwitchPermit:
     cancel: threading.Event = field(repr=False,compare=False)
 
 
+@dataclass(frozen=True)
+class UnifiedRoutedCommand:
+    """Exact local sealed user turn plus a one-use verified lane continuation."""
+    switch: UnifiedSwitchPermit
+    transcript: str = field(repr=False)
+    voice_revision: int
+    command_revision: int
+    destination_lane: str
+    selected_alias: str | None = None
+    @property
+    def cancel(self):return self.switch.cancel
+
+
 class UnifiedSessionAuthority:
     """Single local lease for two independently reviewed capability lanes.
 
@@ -766,6 +788,7 @@ class UnifiedSessionAuthority:
         self._max_commands=max_commands;self._max_actions=max_actions
         self._epoch=0;self._commands=0;self._actions=0;self._last_voice=-1;self._last_turn=-1
         self._lanes={};self._active=None;self._closed=False;self._pending=None;self._voice_current=None
+        self._route=None;self._admitting_route=None
         self._live_frames_opt_in=allow_live_frames
 
     def _register(self, lane, scope):
@@ -852,6 +875,22 @@ class UnifiedSessionAuthority:
         match=re.fullmatch(r"(?:switch to|return to) (browser|selected) lane",_norm(_addressed_text(transcript)).strip(" .!"))
         return match.group(1) if match else None
 
+    @staticmethod
+    def _named_request(transcript):
+        if not _plain(transcript,MAX_TRANSCRIPT,multiline=True):return None
+        match=re.fullmatch(r"(?:(?:switch|return) to|show) (paint|calculator|notepad)",
+                           _norm(_addressed_text(transcript)).strip(" .!"))
+        return match.group(1) if match else None
+
+    def _named_alias_for(self,transcript):
+        name=self._named_request(transcript)
+        selected=self._lanes.get("selected");browser=self._lanes.get("browser")
+        if name is None or selected is None or browser is None or (name=="notepad" and "notepad" in browser.approved_apps):return None
+        grants=tuple((grant.alias,grant.identity) for grant in selected.selected_targets) if selected.paired_selected else (
+            ("current window",selected.selected_route_identity),)
+        matches=tuple(alias for alias,identity in grants if _reviewed_app_name(identity)==name)
+        return matches[0] if len(matches)==1 else None
+
     def _admit_switch_turn(self, transcript, voice_revision, command_revision, voice_current):
         if (not self._live() or self._pending is not None or self._commands>=self.max_commands or self._actions>=self.max_actions or
                 not _plain(transcript,MAX_TRANSCRIPT,multiline=True) or type(voice_revision) is not int or voice_revision<=self._last_voice or
@@ -892,12 +931,86 @@ class UnifiedSessionAuthority:
 
     def finish_switch(self,permit,*,source_verified=False,target_verified=False):
         with self._lock:
+            if self._route is not None:
+                if self._pending is permit:self.close()
+                raise Rejected("Routed lane transition requires its exact sealed continuation.")
             if (not self.switch_current(permit) or source_verified is not True or target_verified is not True):
                 if self._pending is permit:self.close()
                 raise Rejected("Unified lane transition did not independently verify; re-arm both lanes.")
             self._active=permit.destination_lane;self._pending=None;self._voice_current=None
             self._epoch+=1;permit.cancel.set()
             return ControlReceipt("switch_lane",self._active,permit.sequence,True)
+
+    def _reserve_route(self,transcript,voice_revision,command_revision,*,voice_current,query):
+        self._admit_switch_turn(transcript,voice_revision,command_revision,voice_current)
+        browser=self._lanes["browser"]
+        interpreted=_addressed_text(transcript)
+        app,mode=_direct_app_request(interpreted)
+        if (self._active!="selected" or "chrome" not in browser.approved_apps or
+                _private_text(transcript) or "?" in transcript or _indirect(interpreted) or
+                (query is not None and not _imperative(interpreted)) or
+                ((app!="chrome" or mode not in ("open","switch") or
+                  (mode=="switch" and not browser._identities.get("chrome"))) if query is None else _direct_search_query(interpreted)!=query)):
+            raise Rejected("No exact independently authorized ordinary route.")
+        required=2+(1 if query is not None and not browser._identities.get("chrome") else 0)
+        if self.remaining_actions<required:
+            raise Rejected("Insufficient global action budget for the complete routed request.")
+        self._actions+=1
+        permit=UnifiedSwitchPermit(self._epoch,self._actions,self._active,"browser",voice_revision,command_revision,secrets.token_hex(24),threading.Event())
+        route=UnifiedRoutedCommand(permit,transcript,voice_revision,command_revision,"browser")
+        self._pending=permit;self._voice_current=voice_current;self._route=route
+        return route
+
+    def _reserve_named_route(self,transcript,voice_revision,command_revision,*,voice_current,alias):
+        self._admit_switch_turn(transcript,voice_revision,command_revision,voice_current)
+        selected=self._lanes["selected"]
+        active=selected.active_selected_alias if selected.paired_selected else "current window"
+        if self._active!="browser" or alias is None or self._named_alias_for(transcript)!=alias:
+            raise Rejected("The requested reviewed app name is unavailable or ambiguous; use an exact lane/window alias.")
+        if self.remaining_actions<(1 if alias==active else 2):
+            raise Rejected("Insufficient global action budget for the exact reviewed app return.")
+        self._actions+=1
+        permit=UnifiedSwitchPermit(self._epoch,self._actions,self._active,"selected",voice_revision,command_revision,secrets.token_hex(24),threading.Event())
+        route=UnifiedRoutedCommand(permit,transcript,voice_revision,command_revision,"selected",alias)
+        self._pending=permit;self._voice_current=voice_current;self._route=route
+        return route
+
+    def routed_switch_current(self,route):
+        with self._lock:
+            return type(route) is UnifiedRoutedCommand and self._route is route and self.switch_current(route.switch)
+
+    def finish_routed_switch(self,route,*,source_verified=False,target_verified=False):
+        """Atomically admit the original sealed command, never a second turn."""
+        with self._lock:
+            if not self.routed_switch_current(route) or source_verified is not True or target_verified is not True:
+                if self._route is route:self.close()
+                raise Rejected("Routed native transition did not verify.")
+            voice_current=self._voice_current
+            self._route=None;self._pending=None;self._voice_current=None
+            self._active=route.destination_lane;self._epoch+=1
+            child=self._lanes[route.destination_lane]
+            if route.destination_lane=="selected":
+                active=child.active_selected_alias if child.paired_selected else "current window"
+                if self._named_alias_for(route.transcript)!=route.selected_alias:
+                    self.close();raise Rejected("Reviewed app route no longer uniquely matches.")
+                if route.selected_alias==active:
+                    # Exact native destination already verified by the runner;
+                    # no additional child operation or second turn.
+                    return None
+            # Keep the envelope's cancel event alive until execution ends;
+            # the switch permit cannot replay because pending was consumed.
+            self._admitting_route=route
+            try:
+                return child._begin_command(route.transcript,route.voice_revision,route.command_revision,
+                    voice_current=voice_current,route=route)
+            except Exception:
+                self.close()
+                raise
+            finally:self._admitting_route=None
+
+    def fail_routed_switch(self,route):
+        with self._lock:
+            if self._route is route:self.close()
 
     def fail_switch(self,permit):
         with self._lock:
@@ -926,6 +1039,29 @@ class UnifiedSessionAuthority:
                  (_word(normalized,("switch","return","change")) and _word(normalized,("lane",)))))
             if self._switch_request(transcript) is not None or lane_directive or mixed_query:
                 return self.reserve_switch(transcript,voice_revision,command_revision,voice_current=voice_current)
+            if self._named_request(transcript) is not None:
+                alias=self._named_alias_for(transcript)
+                if self.active_lane=="browser":
+                    browser=self._lanes["browser"];selected=self._lanes["selected"]
+                    selected_names=tuple(_reviewed_app_name(grant.identity) for grant in selected.selected_targets) if selected.paired_selected else (
+                        _reviewed_app_name(selected.selected_route_identity),)
+                    # Preserve the existing exact native editor focus path
+                    # only when the reviewed selected lane is definitely not
+                    # another Notepad target. Never interpret Show as launch.
+                    if (self._named_request(transcript)=="notepad" and
+                            re.fullmatch(r"(?:switch|return) to notepad",normalized.strip(" .!")) and
+                            _direct_app_request(interpreted)==("notepad","switch") and
+                            "notepad" in browser.approved_apps and browser._identities.get("notepad") and
+                            all(name is not None and name!="notepad" for name in selected_names)):
+                        return browser.begin_command(transcript,voice_revision,command_revision,voice_current=voice_current)
+                    return self._reserve_named_route(transcript,voice_revision,command_revision,voice_current=voice_current,alias=alias)
+                child=self.active_scope
+                if child is not None and child.paired_selected and alias is not None and alias!=child.active_selected_alias:
+                    return child._begin_command(transcript,voice_revision,command_revision,voice_current=voice_current,named_alias=alias)
+                self._admit_switch_turn(transcript,voice_revision,command_revision,voice_current)
+                raise Rejected("Named reviewed target is unavailable, ambiguous, or already the selected lane's exact active window; no input sent.")
+            if self.active_lane=="selected" and (direct_query is not None or _direct_app_request(interpreted) in (("chrome","open"),("chrome","switch"))):
+                return self._reserve_route(transcript,voice_revision,command_revision,voice_current=voice_current,query=direct_query)
             child=self.active_scope
             if child is None:raise Rejected("No active reviewed unified lane.")
             return child.begin_command(transcript,voice_revision,command_revision,voice_current=voice_current)
@@ -936,6 +1072,7 @@ class UnifiedSessionAuthority:
     def current(self,command):
         with self._lock:
             if type(command) is UnifiedSwitchPermit:return self.switch_current(command)
+            if type(command) is UnifiedRoutedCommand:return self.routed_switch_current(command)
             child=self.active_scope
             return child is not None and child.current(command)
 
@@ -956,6 +1093,7 @@ class UnifiedSessionAuthority:
             self._closed=True
             if self._pending is not None:self._pending.cancel.set()
             self._pending=None;self._voice_current=None
+            self._route=None;self._admitting_route=None
             self._epoch+=1
             for child in self._lanes.values():child._close_locked()
             self._active=None
@@ -994,6 +1132,7 @@ class ControlSession:
                  workspace_identity=None, selected_targets=(), active_selected_alias=None,
                  selected_structural_direct_save=False, selected_summary_source=None,
                  selected_summary_aliases=(),
+                 selected_route_identity=None,
                  authority=None, lane=None,
                  clock=time.monotonic):
         if (authorized is not True or type(allow_provider_frames) is not bool or
@@ -1018,6 +1157,9 @@ class ControlSession:
                         not set(selected_summary_aliases).issubset({grant.alias for grant in selected_targets}))) or
                     (not selected_targets and (selected_summary_aliases or not _valid_selected_summary_source(selected_summary_source))))) or
                 (not selected_structural_direct_save and (selected_summary_source is not None or selected_summary_aliases)) or
+                (selected_route_identity is not None and (not selected_structural or selected_targets or
+                    _reviewed_app_name(selected_route_identity) is None or
+                    (selected_summary_source is not None and selected_summary_source.identity!=selected_route_identity))) or
                 (not (direct_file_save or selected_structural_direct_save) and workspace_identity is not None) or
                 (allow_live_frames and (not allow_provider_frames or not hands_free_consent or
                                         (not selected_structural and "chrome" not in approved_apps))) or
@@ -1062,6 +1204,8 @@ class ControlSession:
         self._direct_file_save=direct_file_save
         self._selected_structural_direct_save=selected_structural_direct_save
         self._selected_summary_source=selected_summary_source
+        self._selected_route_identity=selected_route_identity if selected_route_identity is not None else (
+            selected_summary_source.identity if selected_summary_source is not None else None)
         self._selected_summary_aliases=selected_summary_aliases
         self._selected_summaries={}
         self._selected_summary_pending=None
@@ -1142,6 +1286,8 @@ class ControlSession:
             return self._selected_grant(self._selected_active) if self.paired_selected and self._selected_active in self._selected_summary_aliases else self._selected_summary_source
     @property
     def selected_summary_aliases(self):return self._selected_summary_aliases
+    @property
+    def selected_route_identity(self):return self._selected_route_identity
     @property
     def workspace_identity(self):
         """Exact local pinned adapter key; never include in a provider payload."""
@@ -1620,31 +1766,49 @@ class ControlSession:
                                        voice_current=voice_current,local_intent=local_intent)
         if follow_up is not False or followup_offer is not None or local_intent is not None:
             raise Rejected("Malformed read-only follow-up provenance.")
+        return self._begin_command(transcript,voice_revision,command_revision,voice_current=voice_current)
+
+    def _begin_command(self,transcript,voice_revision,command_revision,*,voice_current,route=None,named_alias=None):
+        """Private admission shared with exact one-use native route handoff."""
         with self._lock:
             authority=getattr(self,"_authority",None)
             if authority is not None and not authority._lane_live(self):
                 raise Rejected("Inactive unified lane cannot consume a command or revoke active work.")
-            self._revoke_locked()
+            routed=(type(route) is UnifiedRoutedCommand and authority is not None and
+                    authority._admitting_route is route and authority.active_scope is self and
+                    self._lane==route.destination_lane and route.transcript==transcript and
+                    route.voice_revision==voice_revision==self._last_voice and route.command_revision==command_revision==self._last_turn and
+                    self._command is None and self._pending is None and not route.cancel.is_set())
+            if route is not None and not routed:
+                raise Rejected("No exact one-use sealed routed admission.")
+            mapped_alias=route.selected_alias if routed and route.destination_lane=="selected" else named_alias
+            if mapped_alias is not None and (authority is None or not self.paired_selected or
+                    authority.active_scope is not self or authority._named_alias_for(transcript)!=mapped_alias or
+                    mapped_alias==self.active_selected_alias):
+                raise Rejected("No exact independently mapped reviewed window alias.")
+            if routed:authority._admitting_route=None
+            else:self._revoke_locked()
             if self.selected_structural_direct_save and (not isinstance(transcript,str) or
                     (_direct_named_summary(_addressed_text(transcript)) is None and
-                     _selected_switch_request(_addressed_text(transcript)) is None)):
+                     _selected_switch_request(_addressed_text(transcript)) is None and mapped_alias is None)):
                 self._selected_summary=None
-            if (not self._live() or self._commands>=self.max_commands or self._actions>=self.max_actions or
+            if (not self._live() or (not routed and self._commands>=self.max_commands) or self._actions>=self.max_actions or
                     not _plain(transcript,MAX_TRANSCRIPT,multiline=True) or
-                    type(voice_revision) is not int or voice_revision<=self._last_voice or
-                    type(command_revision) is not int or command_revision<=self._last_turn or not callable(voice_current)):
+                    type(voice_revision) is not int or (not routed and voice_revision<=self._last_voice) or
+                    type(command_revision) is not int or (not routed and command_revision<=self._last_turn) or not callable(voice_current)):
                 raise Rejected("No new current sealed control command is authorized.")
             # Consume revisions even when the automatic capability filter
             # refuses a question/negative/ambiguous turn.
-            self._last_voice=voice_revision
-            self._last_turn=command_revision
-            self._commands+=1
+            if not routed:
+                self._last_voice=voice_revision
+                self._last_turn=command_revision
+                self._commands+=1
             try:
                 valid=voice_current() is True
             except Exception:
                 valid=False
             interpreted=_addressed_text(transcript)
-            selected_switch_alias=_selected_switch_request(interpreted)
+            selected_switch_alias=mapped_alias if mapped_alias is not None else _selected_switch_request(interpreted)
             if selected_switch_alias is not None and (not self.paired_selected or self._selected_grant(selected_switch_alias) is None):
                 raise Rejected("The exact requested local window is not in an armed reviewed pair.")
             if self.paired_selected and selected_switch_alias is None:
@@ -1668,7 +1832,7 @@ class ControlSession:
                           _word(_norm(transcript),("first","second","third","fourth","fifth","1st","2nd","3rd","4th","5th","1","2","3","4","5","pehla","pehli","dusra","doosra","teesra","पहला","पहली","दूसरा","दूसरी","तीसरा","चौथा","पाँचवाँ")))
             reference_only=(not read_only and direct_query is None and not ordinal_only and _reference_request(interpreted))
             candidate=_search_candidate(interpreted)
-            direct_app,direct_app_mode=_direct_app_request(interpreted)
+            direct_app,direct_app_mode=(None,None) if mapped_alias is not None else _direct_app_request(interpreted)
             if direct_app is not None and (direct_app not in self.approved_apps or
                     (direct_app_mode=="switch" and not self._identities.get(direct_app)) or
                     (direct_app=="notepad" and self.output_folder is not None and
@@ -1723,7 +1887,7 @@ class ControlSession:
                     (not read_only and not back_only and not reference_only and direct_app is None and selected_switch_alias is None and direct_query is None and not _positive(interpreted))):
                 raise Rejected("Command is not an exact deliberate authorized ordinary task.")
             command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,
-                self._clock(),secrets.token_hex(24),threading.Event(),direct_query,read_only,ordinal_only,reference_only,teaching_only,back_only,
+                self._clock(),secrets.token_hex(24),route.cancel if routed else threading.Event(),direct_query,read_only,ordinal_only,reference_only,teaching_only,back_only,
                 output_name=output_name,requested_rank=requested_rank,direct_app=direct_app,direct_app_mode=direct_app_mode,
                 save_only=save_only,summary_save=summary_save,direct_file_save=direct_save,
                 selected_switch_alias=selected_switch_alias,selected_summary_only=selected_summary_only)

@@ -3,7 +3,7 @@ from dataclasses import replace
 import unittest
 from skydive_assist.control_session import (ControlSession, ActionEvidence, VisibleLink, BackEvidence,
                                             OrganicResult,OrganicRankEvidence,DirectSaveEvidence,SelectedTargetGrant,SelectedSummarySaveEvidence,
-                                            UnifiedSessionAuthority,UnifiedSwitchPermit)
+                                            UnifiedSessionAuthority,UnifiedSwitchPermit,UnifiedRoutedCommand)
 from skydive_assist.workspace_output import WorkspaceEvidence
 from skydive_assist.session import Rejected
 
@@ -71,6 +71,126 @@ class ControlSessionTests(unittest.TestCase):
         self.assertEqual(authority.remaining_actions,8)
         p=self.command("Switch to browser lane")
         with self.assertRaises(Rejected):authority.finish_switch(p,source_verified=True,target_verified=False)
+        self.assertIsNone(authority.active_scope)
+
+    def test_unified_natural_search_route_single_sealed_command_and_action_budget(self):
+        authority,browser,selected=self._unified(max_commands=1,max_actions=3)
+        route=self.command("Search networking tutorials")
+        self.assertIsInstance(route,UnifiedRoutedCommand)
+        self.assertIsNone(authority.active_scope)
+        self.assertTrue(authority.routed_switch_current(route))
+        self.assertEqual((authority.remaining_commands,authority.remaining_actions),(0,2))
+        c=authority.finish_routed_switch(route,source_verified=True,target_verified=True)
+        self.assertEqual((c.transcript,c.voice_revision,c.command_revision,c.search_query),(route.transcript,1,1,"networking tutorials"))
+        self.assertTrue(browser.current(c))
+        self.assertFalse(authority.routed_switch_current(route))
+        with self.assertRaises(Rejected):authority.finish_routed_switch(route,source_verified=True,target_verified=True)
+        self.assertTrue(browser.current(c))
+        p=browser.authorize(c,"launch","chrome");browser.claim(p)
+        browser.finish(p,ActionEvidence("launch","chrome","exact-browser",True,url="about:blank",blank=True))
+        p=browser.authorize(c,"search","chrome",value="networking tutorials",target_verified=True);browser.claim(p)
+        browser.finish(p,ActionEvidence("search","chrome","exact-browser",True,url="https://www.google.com/search?q=networking+tutorials",query="networking tutorials"))
+        self.assertEqual((authority.remaining_commands,authority.remaining_actions),(0,0))
+
+    def test_unified_natural_route_rejects_underbudget_private_mixed_and_stale(self):
+        authority,browser,selected=self._unified(max_actions=2)
+        with self.assertRaises(Rejected):self.command("Search tutorials")
+        self.assertEqual(authority.active_lane,"selected")
+        self.assertEqual(authority.remaining_actions,2)
+        authority,browser,selected=self._unified()
+        for text in ("Search for my UPI PIN 1234","Search tutorials and switch to selected lane","How do I open Chrome?","Do not open Chrome"):
+            with self.subTest(text=text),self.assertRaises(Rejected):self.command(text)
+        self.assertEqual(authority.active_lane,"selected")
+        route=self.command("Chrome kholo")
+        self.assertIsInstance(route,UnifiedRoutedCommand)
+        self.live=False
+        with self.assertRaises(Rejected):authority.finish_routed_switch(route,source_verified=True,target_verified=True)
+        self.assertIsNone(authority.active_scope)
+
+    def test_unified_unique_reviewed_named_route_exact_alias_and_no_duplicate_or_collision(self):
+        targets,grants=self._numbered_set_ready(4)
+        authority=UnifiedSessionAuthority(authorized=True,max_commands=12,max_actions=10,clock=self.clock)
+        browser=ControlSession(authorized=True,approved_apps=("chrome",),allow_provider_frames=True,authority=authority,lane="browser")
+        selected=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,selected_structural=True,
+            selected_targets=grants,active_selected_alias="current window",authority=authority,lane="selected")
+        authority.arm();self.session=authority;self.rev=0
+        with self.assertRaises(Rejected):self.command("Switch to Calculator")  # two independently reviewed calculator windows
+        c=self.command("Show Paint")
+        self.assertEqual((c.transcript,c.selected_switch_alias),("Show Paint","pinned window 1"))
+        source=targets["current window"];target=targets["pinned window 1"]
+        p=selected.reserve_selected_switch(c,source.identity,target.identity,source_observation=source.observe(),source_verified=True,target_verified=True)
+        selected.finish_selected_switch(p,target.observe());selected.end_addressed_turn(c)
+        with self.assertRaises(Rejected):self.command("Show Paint")  # no fabricated same-window focus receipt
+        p=self.command("Switch to browser lane");authority.finish_switch(p,source_verified=True,target_verified=True)
+        route=self.command("Return to Notepad")
+        self.assertIsInstance(route,UnifiedRoutedCommand)
+        self.assertEqual((route.destination_lane,route.selected_alias),("selected","pinned window 3"))
+        c=authority.finish_routed_switch(route,source_verified=True,target_verified=True)
+        self.assertEqual((c.transcript,c.selected_switch_alias,c.command_revision),(route.transcript,"pinned window 3",route.command_revision))
+        named=targets["pinned window 3"]
+        p=selected.reserve_selected_switch(c,target.identity,named.identity,source_observation=target.observe(),source_verified=True,target_verified=True)
+        selected.finish_selected_switch(p,named.observe());selected.end_addressed_turn(c)
+        self.assertEqual(selected.active_selected_alias,"pinned window 3")
+        p=self.command("Switch to browser lane");authority.finish_switch(p,source_verified=True,target_verified=True)
+        route=self.command("Show Notepad")
+        self.assertIsNone(authority.finish_routed_switch(route,source_verified=True,target_verified=True))
+        self.assertEqual(authority.active_lane,"selected")
+
+    def test_unified_singleton_named_route_requires_exact_reviewed_identity_and_notepad_collision(self):
+        from tests.test_agent_session import IDENTITY
+        for exe,approved,name,expected in (("mspaint.exe",("chrome",),"Paint",True),
+                                          ("notepad.exe",("chrome","notepad"),"Notepad",False)):
+            with self.subTest(exe=exe):
+                authority=UnifiedSessionAuthority(authorized=True,clock=self.clock)
+                browser=ControlSession(authorized=True,approved_apps=approved,allow_provider_frames=True,authority=authority,lane="browser")
+                selected=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,selected_structural=True,
+                    selected_route_identity=replace(IDENTITY,executable=r"C:\Windows\System32"+"\\"+exe),authority=authority,lane="selected")
+                authority.arm();self.session=authority;self.rev=0
+                p=self.command("Switch to browser lane");authority.finish_switch(p,source_verified=True,target_verified=True)
+                if expected:
+                    route=self.command("Switch to "+name)
+                    self.assertEqual(route.selected_alias,"current window")
+                    self.assertIsNone(authority.finish_routed_switch(route,source_verified=True,target_verified=True))
+                else:
+                    with self.assertRaises(Rejected):self.command("Switch to "+name)
+                    self.assertEqual(authority.active_lane,"browser")
+
+    def test_unified_retained_browser_editor_switch_preserved_when_selected_paint_unique(self):
+        from tests.test_agent_session import IDENTITY
+        authority=UnifiedSessionAuthority(authorized=True,clock=self.clock)
+        browser=ControlSession(authorized=True,approved_apps=("chrome","notepad"),allow_provider_frames=True,authority=authority,lane="browser")
+        selected=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,selected_structural=True,
+            selected_route_identity=replace(IDENTITY,executable=r"C:\Windows\System32\mspaint.exe"),authority=authority,lane="selected")
+        authority.arm();self.session=authority
+        p=self.command("Switch to browser lane");authority.finish_switch(p,source_verified=True,target_verified=True)
+        c=self.command("Open Notepad")
+        p=browser.authorize(c,"launch","notepad");browser.claim(p)
+        browser.finish(p,ActionEvidence("launch","notepad","exact-editor",True,text="",blank=True))
+        browser.end_addressed_turn(c)
+        c=self.command("Switch to Notepad")
+        self.assertEqual((c.direct_app,c.direct_app_mode),("notepad","switch"))
+        p=browser.authorize(c,"switch","notepad",target_verified=True)
+        self.assertEqual(p.expected_identity,"exact-editor")
+
+    def test_unified_retained_chrome_switch_and_route_cancel_shared_with_child(self):
+        authority,browser,selected=self._unified()
+        with self.assertRaises(Rejected):self.command("Switch to Chrome")
+        route=self.command("Open Chrome")
+        c=authority.finish_routed_switch(route,source_verified=True,target_verified=True)
+        p=browser.authorize(c,"launch","chrome");browser.claim(p)
+        browser.finish(p,ActionEvidence("launch","chrome","exact-browser",True,url="about:blank",blank=True))
+        browser.end_addressed_turn(c)
+        p=self.command("Switch to selected lane");authority.finish_switch(p,source_verified=True,target_verified=True)
+        route=self.command("Return to Chrome")
+        c=authority.finish_routed_switch(route,source_verified=True,target_verified=True)
+        self.assertEqual((c.direct_app,c.direct_app_mode),("chrome","switch"))
+        self.assertIs(c.cancel,route.cancel)
+        route.cancel.set()
+        with self.assertRaises(Rejected):browser.authorize(c,"switch","chrome",target_verified=True)
+        self.live=True
+        authority,browser,selected=self._unified()
+        route=self.command("Open Chrome")
+        with self.assertRaises(Rejected):authority.finish_switch(route.switch,source_verified=True,target_verified=True)
         self.assertIsNone(authority.active_scope)
         with self.assertRaises(Rejected):self.command("Explain this screen")
         authority,browser,selected=self._unified()

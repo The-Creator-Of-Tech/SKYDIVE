@@ -454,6 +454,7 @@ class ConcurrentDesktopController(DesktopController):
                 selected_scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,
                     output_folder=folder if selected_export else None,allow_provider_frames=True,**limits,
                     hands_free_consent=getattr(choices,"allow_hands_free",False),allow_live_frames=selected_live,selected_targets=selected_targets,
+                    selected_route_identity=None if selected_targets else target.identity,
                     active_selected_alias="current window" if selected_targets else None,
                     selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source,selected_summary_aliases=export_aliases,
                     workspace_identity=direct_output.identity_key if direct_output is not None and selected_export else None,

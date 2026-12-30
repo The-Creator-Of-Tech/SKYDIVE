@@ -298,6 +298,36 @@ transition and requires re-review. Only active child scope may plan or
 execute; a lane-specific explicit summary remains bound to that lane's actual
 verified source, not a generic explanation or automatic cross-source export.
 One exact eligible output grant retains existing no-overwrite/readback policy.
+
+A deliberately addressed exact `Open Chrome`, `Switch to Chrome` or
+`Return to Chrome` (previously verified Chrome only), or literal public
+`Search for ...` from the reviewed lane may now route locally to the independently approved
+browser lane without speaking a lane name first. The original sealed transcript
+and revision are admitted exactly once, with sufficient shared action budget
+preflight. After actual verified lane transition, a one-use private continuation
+admits that same transcript to the existing destination policy; no new voice
+authority, model route choice, invented revision or automatic cross-source
+summary transfer. A currently unlaunched browser lane is not a claimed focus
+change; any actual launch/search has its own verified receipt and action debit.
+A prior editor foreground cannot be silently substituted for the requested
+browser, nor can unrelated focus, ambiguous or mixed requests authorize a route.
+An interrupted or uncertain transition invalidates the pending route. This is
+bounded local intent routing, not unrestricted multi-app task orchestration.
+
+The exact addressed forms `Switch to [app]`, `Return to [app]`, and
+`Show [app]` can identify a unique already reviewed Paint, Calculator, or
+Notepad identity. No model-generated name, document title, process enumeration,
+or new application launch is authorized. Two reviewed windows of the same
+app, or a Notepad name competing with the browser lane's approved editor,
+require clarification. A unique already verified editor in the active browser
+lane retains its ordinary exact Switch/Return to Notepad command when no
+reviewed selected Notepad competes. A verified cross-lane return may be sufficient when
+the retained selected target is the named one; otherwise a separately
+budgeted verified selected-set switch is required under the same sealed
+turn. Within a selected set, a unique different named target maps to its
+original exact reviewed alias. An already-active named target is not a new
+verified switch claim. No automatic retained summary transfer or save.
+
 Separately opted unified hands-free live frames are active-lane only. Local
 consent may independently permit isolated approved public Chrome frames or
 one exact ordinary reviewed nonexport selected app; no editor, multi-window

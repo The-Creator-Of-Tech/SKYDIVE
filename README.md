@@ -170,10 +170,20 @@ lanes in one deliberate voice session: an exact reviewed ordinary app/window
 set, and an isolated public Chrome lane. Explicitly consent to both types of
 current app frames, the exact hosts, and at most one eligible new-file output
 grant. “Switch to browser lane” or “Switch to selected lane” uses a local
-one-use transition, not a model permission. A lane with no launched browser
-can be selected without claiming foreground activation; then deliberately
-request “Open Chrome”. Switching between existing exact targets requires the
-normal verified Windows foreground transition and retained state. One shared
+one-use transition, not a model permission. For an exact addressed “Open
+Chrome”, “Return to Chrome” (when already verified), or literal public
+“Search for ...” command from the reviewed lane,
+the local authority can route to the already granted browser lane, verify
+the transition and run the requested browser action under the very same
+sealed turn. A lane with no launched browser is selected without claiming
+foreground activation; a subsequent verified launch is separately charged.
+An exact addressed “Switch to Paint”, “Return to Calculator” or “Show
+Notepad” may identify one uniquely reviewed known app, never launch an
+unreviewed window. Duplicate reviewed app names or a reviewed Notepad competing with
+an approved editor require clarification; a named target already active may refuse rather than claim a
+new focus change. Ambiguous or mixed directives are not automatically planned
+across lanes. Switching between existing exact targets requires the normal verified
+Windows foreground transition and retained state. One shared
 command/action/time budget, revocation and voice revision gate covers both.
 Optional hands-free active-lane live frames require additional independent
 streaming consent per eligible lane, at most 120 seconds and one shared

@@ -104,6 +104,45 @@ class ConcurrentControllerTests(unittest.TestCase):
         self.assertIsNone(c.control_reply_offer);self.assertFalse(scope.reply_offer_current(offer))
         self.assertTrue(scope._command.read_only);self.assertTrue(scope._command.follow_up)
         self.assertFalse(c._on_final_command(c.media_lease,reply))
+    def test_actual_sealed_controller_entry_routes_direct_search_and_correction_revokes(self):
+        from skydive_assist.control_session import ControlSession,UnifiedSessionAuthority,UnifiedRoutedCommand
+        from skydive_assist.command_turn import CommandTurn
+        from skydive_assist.live_guidance import FinalVoiceCommand
+        from tests.test_hands_free import candidate
+        c=self.controller();c.coordinator.finish(c.action_lease)
+        authority=UnifiedSessionAuthority(authorized=True,ttl_seconds=30,max_commands=4,max_actions=6)
+        ControlSession(authorized=True,approved_apps=('chrome',),allow_provider_frames=True,
+            authority=authority,lane="browser")
+        ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,
+            allow_provider_frames=True,authority=authority,lane="selected")
+        authority.arm(initial_lane="selected")
+        c.control_session=authority;c.control_runner=Mock()
+        c.control_reply_offer=None;c.control_final_pending=None
+        c.command_turn=CommandTurn(final_capture=True,hands_free=True)
+        cap=candidate(c.command_turn);item=cap.take_candidate()
+        self.assertTrue(c.command_turn.confirm_handsfree_candidate(item.revision,item.pcm,'cloudy'))
+        while (evt:=c.command_turn.next_wire()) is not None:c.command_turn.sent(evt)
+        sealed=c.command_turn.take_sealed();self.assertTrue(c.command_turn.complete_final(sealed,'Search for bike lane design'))
+        dto=FinalVoiceCommand(item.revision,'Search for bike lane design')
+        c.voice_revision=1
+        self.assertTrue(c._on_final_command(c.media_lease,dto))
+        original=authority.begin_command;admitted=[]
+        def admit(*args,**kwargs):
+            route=original(*args,**kwargs);admitted.append(route);return route
+        authority.begin_command=admit
+        c._start=Mock(return_value=True)
+        c.control_final_pending=(c.media_lease,dto,c.voice_revision)
+        c._dispatch_control_final()
+        c._start.assert_called_once();self.assertEqual(len(admitted),1)
+        route=admitted[0];self.assertIs(type(route),UnifiedRoutedCommand)
+        self.assertEqual(route.transcript,dto.transcript)
+        self.assertEqual(authority.remaining_commands,3)
+        self.assertTrue(authority.current(route))
+        c._on_user_event(c.media_lease,LiveUserEvent('onset'))
+        self.assertFalse(authority.current(route))
+        self.assertTrue(route.cancel.is_set())
+        c.control_runner.run.assert_not_called()
+
     def test_actual_input_revokes_action_not_voice_and_review_is_not_dispatch(self):
         c=self.controller()
         c._on_user_event(c.media_lease,LiveUserEvent("onset",""))

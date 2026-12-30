@@ -1,6 +1,7 @@
 """One native worker for two separately reviewed lanes; no model lane authority."""
 import threading
 import time
+from dataclasses import replace
 
 from .agent_session import same_observation, validate_observation
 from .control_runner import ControlRunner, ControlResult, _observation_same
@@ -28,6 +29,10 @@ class UnifiedControlRunner:
                 or getattr(selected_runner.scope,"_authority",None) is not authority
                 or browser_runner.browser is not None or browser_runner.notepad is not None):
             raise Rejected("Exactly two independently reviewed unified lane owners required before arm.")
+        if type(selected_runner) is StructuralControlRunner:
+            selected_identity=getattr(selected_runner.scope,"selected_route_identity",None)
+            if selected_identity is not None and selected_identity!=selected_runner.target.identity:
+                raise Rejected("Named selected-lane identity does not match its exact reviewed native target.")
         self.scope=authority
         self.browser_runner=browser_runner
         self.selected_runner=selected_runner
@@ -147,11 +152,31 @@ class UnifiedControlRunner:
         target=matches[0]
         self._retained_browser=(target,self._read_browser(target,cancel,guard))
 
-    def _switch(self,permit,cancel,guard_ok,emit):
+    def _switch(self,permit,cancel,guard_ok,emit,*,route=None):
         def guard():
             return (not self._closed and not cancel.is_set() and not permit.cancel.is_set()
-                    and guard_ok() is True and self.scope.switch_current(permit))
-        moved=False
+                    and guard_ok() is True and (self.scope.switch_current(permit) if route is None
+                    else self.scope.routed_switch_current(route)))
+        moved=False;verified=False
+        def finish(result):
+            nonlocal verified
+            if not guard():raise Rejected("Unified lane switch revoked before verification.")
+            verified=True
+            if route is None:
+                self.scope.finish_switch(permit,source_verified=True,target_verified=True)
+                return result
+            child_command=self.scope.finish_routed_switch(route,source_verified=True,target_verified=True)
+            if child_command is None:
+                selected_scope=self.selected_runner.scope
+                alias=selected_scope.active_selected_alias if selected_scope.paired_selected else "current window"
+                selected=self._selected()
+                if (route.destination_lane!="selected" or self.scope.active_lane!="selected"
+                        or route.selected_alias!=alias or (not selected_scope.paired_selected and
+                            selected_scope.selected_route_identity!=selected.target.identity)):
+                    raise Rejected("Named route did not end on its exact verified selected target.")
+                return result,None
+            if type(child_command) is not ControlCommand:raise Rejected("Missing exact authorized routed child command.")
+            return result,child_command
         try:
             if not guard():raise Rejected("Unified lane switch revoked.")
             child=self._selected()
@@ -162,12 +187,16 @@ class UnifiedControlRunner:
                     # No target to activate. The source remains exact and
                     # foreground; no app launch is implied by lane selection.
                     if not guard():raise Rejected("Unified lane selection revoked.")
-                    self.scope.finish_switch(permit,source_verified=True,target_verified=True)
-                    return ControlResult((),"Browser lane selected. No browser window opened or activated; request Open Chrome separately.")
+                    return finish(ControlResult((),"Browser lane selected. No browser window opened or activated; request Open Chrome separately."
+                        if route is None else "Browser lane selected without an initial window activation."))
                 if self._retained_browser is None:raise Rejected("No retained browser target for lane return.")
                 destination,prior=self._retained_browser
                 if destination not in (self.browser_runner.browser,self.browser_runner.notepad):
                     raise Rejected("Retained browser target no longer belongs to exact lane.")
+                if route is not None and destination is not self.browser_runner.browser:
+                    # Natural routing never silently foregrounds the retained
+                    # editor and then crosses another app on a guessed route.
+                    raise Rejected("The browser lane currently retains the editor. Re-arm both lanes, then use an explicit lane switch and exact app command.")
                 old=child.target;new=destination
                 emit("acting","Switching to the exact retained approved browser-lane window.")
                 if not guard() or self._switch_foreground(old,new,permit.cancel,guard) is not True:
@@ -182,8 +211,7 @@ class UnifiedControlRunner:
                 current=self._exact_browser(cancel,guard)
                 if current is None:
                     self._read_selected(child,guard)
-                    self.scope.finish_switch(permit,source_verified=True,target_verified=True)
-                    return ControlResult((),"Selected lane restored. Exact selected app was already foreground; no activation sent.")
+                    return finish(ControlResult((),"Selected lane restored. Exact selected app was already foreground; no activation sent."))
                 old,browser_frame=current;new=child.target
                 emit("acting","Switching to the exact previously reviewed selected window.")
                 if not guard() or self._switch_foreground(old,new,permit.cancel,guard) is not True:
@@ -193,11 +221,14 @@ class UnifiedControlRunner:
                 child.reviewed=actual
                 self._retained_browser=(old,browser_frame)
             else:raise Rejected("Invalid local lane transition.")
-            if not guard():raise Rejected("Unified lane switch revoked before verification.")
-            self.scope.finish_switch(permit,source_verified=True,target_verified=True)
-            return ControlResult(("switch",),"Exact requested lane window foreground and retained state independently verified.")
+            return finish(ControlResult(("switch",),"Exact requested lane window foreground and retained state independently verified."))
         except Exception:
-            self.scope.fail_switch(permit)
+            if route is None:self.scope.fail_switch(permit)
+            else:self.scope.fail_routed_switch(route)
+            if route is not None and verified:
+                self.scope.close()
+                raise Rejected(("Exact requested lane window foreground was independently verified. " if moved else "No new window activation was needed. ")+
+                               "The following routed command was not authorized; re-arm both lanes before continuing.") from None
             if moved:raise Rejected("Window foreground may have changed; retained state did not verify. Re-arm both lanes; no provider transfer or further input.") from None
             raise
 
@@ -205,8 +236,23 @@ class UnifiedControlRunner:
         if not self._native_lane.acquire(blocking=False):
             raise Rejected("Unified native lane is busy; no command queued.")
         try:
-            if type(command) is UnifiedSwitchPermit:
-                return self._switch(command,cancel,guard_ok,emit)
+            from .control_session import UnifiedRoutedCommand
+            if type(command) is UnifiedSwitchPermit:return self._switch(command,cancel,guard_ok,emit)
+            if type(command) is UnifiedRoutedCommand:
+                switch_result,child=self._switch(command.switch,cancel,guard_ok,emit,route=command)
+                if child is None:return switch_result
+                try:
+                    result=self._run_child(child,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
+                    if type(result) is not ControlResult:raise Rejected("Invalid routed child result.")
+                except Exception:
+                    self.scope.close()
+                    raise Rejected(switch_result.message+" The following task did not produce a verified result; re-arm both lanes. No retry sent.") from None
+                return replace(result,verified_actions=switch_result.verified_actions+result.verified_actions,
+                               message=switch_result.message+" "+result.message)
+            return self._run_child(command,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
+        finally:self._native_lane.release()
+
+    def _run_child(self,command,cancel,*,foreground,guard_ok,bind_broker,emit):
             if type(command) is not ControlCommand or not self.scope.current(command):
                 raise Rejected("No current sealed unified child command.")
             lane=self.scope.active_lane
@@ -251,5 +297,3 @@ class UnifiedControlRunner:
             except Exception:
                 self.scope.close()
                 raise
-        finally:
-            self._native_lane.release()
