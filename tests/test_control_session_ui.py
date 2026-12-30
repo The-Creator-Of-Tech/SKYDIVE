@@ -370,6 +370,22 @@ class LocalChoicesTests(unittest.TestCase):
             self.choices(**dict(unified,selected_structural_direct_save=True),
                          allow_compound_research=True)
 
+    def test_compound_comparison_is_separate_exact_research_opt_in(self):
+        folder=r"C:\Test\Output"
+        direct=dict(notepad=False,output_path=None,output_folder=folder,
+                    folder_check=lambda path:path==folder,direct_file_save=True)
+        self.assertFalse(self.choices(**direct,allow_compound_research=True).allow_compound_comparison)
+        self.assertTrue(self.choices(**direct,allow_compound_research=True,
+                                     allow_compound_comparison=True).allow_compound_comparison)
+        with self.assertRaises(Rejected):
+            self.choices(**direct,allow_compound_comparison=True)
+        with self.assertRaises(Rejected):
+            self.choices(**direct,allow_compound_research=True,allow_compound_comparison=1)
+        for change in ({"direct_file_save":False},{"frames":False},{"output_folder":None}):
+            with self.subTest(change=change),self.assertRaises(Rejected):
+                self.choices(**dict(direct,**change),allow_compound_research=True,
+                             allow_compound_comparison=True)
+
     def test_exact_local_new_txt_only(self):
         for path in (None, "", r"..\new.txt", r"\\server\result.txt",
                      r"C:\folder\result.exe", r"C:\folder\..\result.txt",
@@ -706,11 +722,13 @@ class ActualConsentModalTests(unittest.TestCase):
                                           and w.cget("text").startswith(caption))
             direct=find(ttk.Checkbutton,"Optional direct summary file")
             compound=find(ttk.Checkbutton,"Allow bounded compound public research")
+            comparison=find(ttk.Checkbutton,"Allow explicit compound research comparison")
             frames=find(ttk.Checkbutton,"Allow fresh frames")
             folder=find(ttk.Button,"Choose existing dedicated folder")
             cancel=find(ttk.Button,"Cancel")
             host=next(w for w in children if isinstance(w,ttk.Entry) and w.get()=="www.google.com")
             self.assertIn("disabled",compound.state())
+            self.assertIn("disabled",comparison.state())
             frames.invoke(); direct.invoke()
             self.assertIn("disabled",compound.state())
             with tempfile.TemporaryDirectory() as directory:
@@ -722,12 +740,21 @@ class ActualConsentModalTests(unittest.TestCase):
                 self.assertNotIn("selected",compound.state())
                 compound.invoke()
                 self.assertIn("selected",compound.state())
+                self.assertNotIn("disabled",comparison.state())
+                self.assertNotIn("selected",comparison.state())
+                comparison.invoke()
+                self.assertIn("selected",comparison.state())
                 host.insert("end",",docs.python.org")
                 self.assertNotIn("selected",compound.state())
+                self.assertIn("disabled",comparison.state())
+                self.assertNotIn("selected",comparison.state())
                 compound.invoke()
+                comparison.invoke()
                 frames.invoke()
                 self.assertIn("disabled",compound.state())
                 self.assertNotIn("selected",compound.state())
+                self.assertIn("disabled",comparison.state())
+                self.assertNotIn("selected",comparison.state())
                 cancel.invoke()
         self._modal_interaction(interact)
 

@@ -4,8 +4,10 @@ The Windows-only case performs actual pinned NTFS exclusive creation and
 independent readback. No browser, microphone, provider key or network used.
 """
 from dataclasses import replace
+from functools import partial
 from hashlib import sha256
 from io import BytesIO
+import json
 import os
 import threading
 import time
@@ -20,6 +22,9 @@ from skydive_assist.control_session import ControlSession, UnifiedSessionAuthori
 from skydive_assist.desktop_broker import DesktopIdentity, DesktopFrame, DesktopAffordance
 from skydive_assist.direct_summary_output import DirectSummaryOutput
 from skydive_assist.public_browser import BrowserLink, BrowserObservation, BrowserRankedResult
+from skydive_assist.research_comparison import compare_research_sources
+from skydive_assist.providers import GEMINI_URL
+from skydive_assist.semantic_guidance import MODEL
 from skydive_assist.session import Rejected
 from skydive_assist.workspace_output import WorkspaceEvidence
 from skydive_assist.control_structural import StructuralControlRunner
@@ -53,7 +58,7 @@ class NativeResearchFixture:
         self.identity=DesktopIdentity("chrome",101,50,123,r"C:\Program Files\Chrome\chrome.exe","compound-fixture")
         self.sources=TOPICS[topic][:2] if variant=="missing_source" else TOPICS[topic]
         self.by_url={url:(title,text) for title,url,text in self.sources};self.calls=[];self.pending=None
-        self.round=0;self.drift=False;self.closed=False;self.focus=None
+        self.round=0;self.drift=False;self.source_drift=False;self.closed=False;self.focus=None
 
     def _window(self):
         if self.closed:raise Rejected("Synthetic target closed")
@@ -86,7 +91,7 @@ class NativeResearchFixture:
         if self.url==self.search_url:
             links,cards=self._ranked();visible=("Synthetic search results",)
             if self.variant=="missing_rank":cards=()
-        elif self.url in self.by_url:visible=(self.by_url[self.url][1],)
+        elif self.url in self.by_url:visible=(self.by_url[self.url][1]+(" changed" if self.source_drift else ""),)
         img=BytesIO();color=sha256(self.url.encode()).digest()[:3];Image.new("RGB",(400,240),tuple(color)).save(img,format="PNG")
         state=sha256(repr((self.url,links,cards,visible)).encode()).hexdigest()
         frame=DesktopFrame(self.identity,str(self.rev),time.monotonic(),state,img.getvalue(),400,240,attrs,settled,"",self.url)
@@ -132,14 +137,15 @@ class CompoundResearchRunnerTests(unittest.TestCase):
             output=DirectSummaryOutput(root,confirmed=True)
         self.addCleanup(output.close);return output,backend
 
-    def setup_runner(self,output,topic,*,variant="",count=2,consent=True,max_actions=30,unified=False):
+    def setup_runner(self,output,topic,*,variant="",count=2,consent=True,max_actions=30,unified=False,
+                     comparison=False,comparison_consent=True,analysis_variant=""):
         self.topic=topic;self.variant=variant;self.count=count;self.cancel=threading.Event()
-        self.native=NativeResearchFixture(topic,variant);self.plans=[];self.offers=[];self.summarized=[]
+        self.native=NativeResearchFixture(topic,variant);self.plans=[];self.offers=[];self.summarized=[];self.comparison_calls=[]
         self.authority=UnifiedSessionAuthority(authorized=True,max_actions=max_actions) if unified else None
         authority_options=dict(authority=self.authority,lane="browser") if unified else {}
         self.scope=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=HOSTS,
             allow_provider_frames=True,direct_file_save=True,output_folder=output.root,workspace_identity=output.identity_key,
-            allow_compound_research=consent,max_actions=max_actions,**authority_options)
+            allow_compound_research=consent,allow_compound_comparison=comparison and comparison_consent,max_actions=max_actions,**authority_options)
         def planner(transcript,context,*,allowed_kinds,screen_parts,guard_ok,remote_consent,pre_send):
             self.assertTrue(remote_consent);self.assertTrue(guard_ok());self.assertTrue(pre_send())
             self.assertTrue(context["compound_research"]);self.assertEqual(context["research_topic"],topic)
@@ -163,9 +169,37 @@ class CompoundResearchRunnerTests(unittest.TestCase):
                 self.assertEqual(len(screen_parts),1);text=context["current_public_page"]["visible_text"][0]
                 result=summary_for(text);self.summarized.append((self.native.url,result));return ControlProposal("summarize",result)
             if "back" in allowed_kinds:return ControlProposal("back")
+            if "compare" in allowed_kinds:
+                self.assertTrue(comparison);self.assertEqual(screen_parts,());self.assertNotIn("current_public_page",context)
+                if analysis_variant=="stop":return ControlProposal("stop")
+                return ControlProposal("compare","unexpected argument" if analysis_variant=="planner_body" else "")
             if "direct_save" in allowed_kinds:return ControlProposal("direct_save","wrong.txt" if variant=="wrong_filename" else "")
             self.fail("Unexpected compound stage")
-        self.runner=ControlRunner(self.scope,direct_output=output,planner=planner)
+        def transport(url,payload,key):
+            self.assertTrue(comparison);self.assertEqual(len(self.summarized),count)
+            self.assertEqual(self.native.url,self.summarized[-1][0])
+            self.assertEqual((url,key),(GEMINI_URL+MODEL+":generateContent","synthetic-research-key"))
+            self.assertEqual(set(payload),{"systemInstruction","contents","generationConfig"})
+            self.assertEqual(len(payload["contents"]),1)
+            message=payload["contents"][0];self.assertEqual(set(message),{"role","parts"});self.assertEqual(message["role"],"user")
+            self.assertEqual(len(message["parts"]),1);self.assertEqual(set(message["parts"][0]),{"text"})
+            expected=[{"id":f"source {i}","text":text} for i,(_,text) in enumerate(self.summarized,1)]
+            self.assertEqual(json.loads(message["parts"][0]["text"]),{"topic":topic,"sources":expected})
+            self.comparison_calls.append((tuple(self.native.calls),expected))
+            response=dict(source_ids=[x["id"] for x in expected],comparison=self._COMPARISON,
+                          uncertainty=self._UNCERTAINTY,recommended_source_id="source 2",reason=self._REASON)
+            if analysis_variant=="wrong_ids":response["source_ids"].reverse()
+            elif analysis_variant=="wrong_recommendation":response["recommended_source_id"]="source 4"
+            elif analysis_variant=="invented_citation":response["comparison"]="Sources 1 and 99 agree; see [99]."
+            elif analysis_variant=="invented_url":response["reason"]="Read https://example.org/unknown"
+            elif analysis_variant=="invalid_result":response.pop("reason")
+            elif analysis_variant=="source_drift":self.native.source_drift=True
+            elif analysis_variant=="dropped":self.scope._compound["records"].pop()
+            elif analysis_variant=="revoked":self.scope.revoke_command()
+            elif analysis_variant=="no_recommendation":response["recommended_source_id"]=None;response["reason"]=self._NO_REASON
+            return {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(response)}]}}]}
+        comparison_options={"research_comparator":partial(compare_research_sources,transport=transport)} if comparison else {}
+        self.runner=ControlRunner(self.scope,direct_output=output,planner=planner,**comparison_options)
         self.owner=self.scope
         if unified:
             self.focus=[100];self.native.focus=self.focus;self.switches=[]
@@ -192,13 +226,31 @@ class CompoundResearchRunnerTests(unittest.TestCase):
     def run_turn(self,utterance):
         command=self.owner.begin_command(utterance,1,1,voice_current=lambda:True)
         self.assertTrue(type(command) is UnifiedRoutedCommand or command.compound_research)
-        with patch("skydive_assist.public_browser.launch_public_browser",return_value=self.native):
+        with patch("skydive_assist.public_browser.launch_public_browser",return_value=self.native),patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-research-key"}):
             return self.runner.run(command,self.cancel,foreground=lambda *_:None,guard_ok=lambda:True,
                 bind_broker=lambda _:self.fail("No editor/input broker in direct research"),emit=lambda *_:None)
 
     def _utterance(self,topic,count):
         return (f"Research {topic} and save summary directly as research.txt" if count==2 else
                 f"Research {topic} using {count} sources and save summary directly as research.txt")
+
+    @staticmethod
+    def _comparison_utterance(topic,count):
+        return f"Research {topic} using {count} sources and compare them and recommend one source and save summary directly as research.txt"
+
+    _COMPARISON="Source 1 and source 2 cover different fixture details, including 2026 and 15 examples • अभ्यास."
+    _UNCERTAINTY="Only earlier fixture summaries; facts not independently checked."
+    _REASON="Source 2 is useful for this fixture topic; confidence is limited."
+    _NO_REASON="The fixture snapshots do not establish a sufficiently reliable preference."
+
+    @classmethod
+    def _expected_comparison_text(cls,topic,count,*,no_recommendation=False):
+        reason=cls._NO_REASON if no_recommendation else cls._REASON
+        recommendation="None" if no_recommendation else "source 2"
+        return (cls._expected_text(topic,count)+"\n[Model-generated analysis | not independently fact-verified]\n"
+                f"Comparison UTF-8 bytes: {len(cls._COMPARISON.encode('utf-8'))}\n{cls._COMPARISON}\n\n"
+                f"Uncertainty UTF-8 bytes: {len(cls._UNCERTAINTY.encode('utf-8'))}\n{cls._UNCERTAINTY}\n\n"
+                f"Recommended source: {recommendation}\nReason UTF-8 bytes: {len(reason.encode('utf-8'))}\n{reason}\n")
 
     @staticmethod
     def _expected_text(topic,count):
@@ -258,6 +310,57 @@ class CompoundResearchRunnerTests(unittest.TestCase):
                 output,backend=self.synthetic_output();self.setup_runner(output,"Lunar geology",count=3,consent=consent,max_actions=max_actions)
                 with self.assertRaises(Rejected):self.run_turn(self._utterance(self.topic,3))
                 self.assertEqual(self.plans,[]);self.assertEqual(self.native.calls,[]);backend.create_text.assert_not_called()
+
+    def _positive_comparison(self,output,*,unified=False,no_recommendation=False):
+        topic="Lunar geology";count=3
+        self.setup_runner(output,topic,count=count,comparison=True,unified=unified,analysis_variant="no_recommendation" if no_recommendation else "")
+        result=self.run_turn(self._comparison_utterance(topic,count))
+        self.assertTrue(result.saved)
+        self.assertEqual(result.verified_actions,("launch","search","open_link","summarize","back","open_link","summarize","back","open_link","summarize","compare","direct_save"))
+        # Comparison is independently checked text provenance, not a native
+        # browser action receipt. It nevertheless consumes one global action.
+        self.assertEqual(tuple(r.kind for r in self.scope.receipts),tuple(x for x in result.verified_actions if x!="compare"))
+        self.assertEqual(len(self.comparison_calls),1);self.assertEqual(self.comparison_calls[0][0],tuple(self.native.calls))
+        self.assertEqual(self.owner.remaining_commands,self.owner.max_commands-1)
+        self.assertEqual(self.owner.remaining_actions,30-12-int(unified));self.assertEqual(len(self.plans),11)
+        self.assertIn("compare",self.plans[-1]);self.assertNotIn("direct_save",self.plans[-1])
+        if unified:self.assertEqual(self.switches,[(100,101)])
+
+    def test_actual_adapter_comparison_recommendation_report_exact_bytes(self):
+        output,backend=self.synthetic_output();self._positive_comparison(output,unified=True)
+        self.assertEqual(backend.create_text.call_count,1)
+        self.assertEqual(backend.create_text.call_args.args,(("research.txt",),self._expected_comparison_text(self.topic,3)))
+
+    def test_comparison_no_reliable_preference_truthful_report(self):
+        output,backend=self.synthetic_output();self._positive_comparison(output,no_recommendation=True)
+        self.assertEqual(backend.create_text.call_args.args,(("research.txt",),self._expected_comparison_text(self.topic,3,no_recommendation=True)))
+
+    def test_comparison_refused_invalid_or_revoked_result_no_output(self):
+        for variant in ("wrong_ids","wrong_recommendation","invented_citation","invented_url","invalid_result","source_drift","dropped","revoked","stop","planner_body"):
+            with self.subTest(variant=variant):
+                output,backend=self.synthetic_output();self.setup_runner(output,"Lunar geology",count=3,comparison=True,analysis_variant=variant)
+                if variant=="stop":self.assertFalse(self.run_turn(self._comparison_utterance(self.topic,3)).saved)
+                else:
+                    with self.assertRaises(Rejected):self.run_turn(self._comparison_utterance(self.topic,3))
+                backend.create_text.assert_not_called()
+                self.assertEqual(len(self.comparison_calls),0 if variant in ("stop","planner_body") else 1)
+
+    def test_comparison_requires_separate_consent_and_extra_budget_before_provider(self):
+        for consent,budget in ((False,30),(True,11)):
+            with self.subTest(consent=consent,budget=budget):
+                output,backend=self.synthetic_output();self.setup_runner(output,"Lunar geology",count=3,comparison=True,comparison_consent=consent,max_actions=budget)
+                with self.assertRaises(Rejected):self.run_turn(self._comparison_utterance(self.topic,3))
+                self.assertEqual(self.plans,[]);self.assertEqual(self.comparison_calls,[]);backend.create_text.assert_not_called()
+
+    @unittest.skipUnless(os.name=="nt","Actual pinned NTFS output requires Windows")
+    def test_actual_ntfs_compared_research_report_exact_bytes(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        tmp=TemporaryDirectory(prefix="AeroComparedResearch");self.addCleanup(tmp.cleanup)
+        folder=Path(tmp.name).resolve(strict=True)
+        output=DirectSummaryOutput(str(folder),confirmed=True);self.addCleanup(output.close)
+        self._positive_comparison(output,unified=True)
+        self.assertEqual((folder/"research.txt").read_bytes(),self._expected_comparison_text(self.topic,3).encode("utf-8"))
 
     @unittest.skipUnless(os.name=="nt","Actual pinned NTFS output requires Windows")
     def test_three_source_actual_ntfs_new_file(self):

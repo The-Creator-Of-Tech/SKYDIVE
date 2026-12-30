@@ -50,6 +50,7 @@ class ControlSessionChoices:
     unified_live_selected_frames: bool = False
     allow_retained_comparison: bool = False
     allow_compound_research: bool = False
+    allow_compound_comparison: bool = False
 
     @property
     def max_tasks(self):
@@ -122,14 +123,15 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   unified_selected_frames=False, unified_browser_frames=False,
                   selected_structural_export_aliases=(),
                   unified_live_browser_frames=False, unified_live_selected_frames=False,
-                  allow_retained_comparison=False, allow_compound_research=False):
+                  allow_retained_comparison=False, allow_compound_research=False,
+                  allow_compound_comparison=False):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
     public network eligibility, provider authorization or native scope.
     """
     if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply, direct_file_save, selected_structural_pair, selected_structural_set, selected_structural_direct_save, unified_control,
-                unified_selected_frames, unified_browser_frames, unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison, allow_compound_research)):
+                unified_selected_frames, unified_browser_frames, unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison, allow_compound_research, allow_compound_comparison)):
         raise Rejected("Invalid authorization choices.")
     if unified_control:
         if not (chrome and selected_structural and frames and unified_selected_frames and unified_browser_frames
@@ -148,6 +150,8 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
         if unified_live_selected_frames and (selected_structural_pair or selected_structural_set
                 or selected_structural_direct_save):
             raise Rejected("Unified selected live frames require one reviewed ordinary nonexport window only.")
+    if allow_compound_comparison and not allow_compound_research:
+        raise Rejected("Compound research comparison requires a separate explicit compound research grant.")
     if allow_compound_research and (not direct_file_save or not chrome or not frames
             or notepad or selected_structural_direct_save or output_folder is None
             or output_path is not None):
@@ -247,7 +251,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  selected_structural_set, selected_structural_direct_save, unified_control,
                                  unified_selected_frames, unified_browser_frames, selected_structural_export_aliases,
                                  unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison,
-                                 allow_compound_research)
+                                 allow_compound_research, allow_compound_comparison)
 
 
 def _eligible_label(label):
@@ -440,12 +444,25 @@ def review_control_session(parent, *, initial_directory=None,
         text="Optional direct summary file (without opening Notepad)")
     direct_choice.pack(anchor="w")
     compound_research=tk.BooleanVar(master=dialog,value=False)
+    compound_comparison=tk.BooleanVar(master=dialog,value=False)
     label("Off by default. Direct mode requires approved public Chrome frame consent and an explicitly chosen dedicated local folder, with Notepad excluded. Say Save summary directly as learning notes.txt. Creates one new named text file directly from the verified retained summary; no editor fallback, model-chosen filename, overwrite or other file access.")
     compound_choice=ttk.Checkbutton(body,variable=compound_research,
         text="Allow bounded compound public research and one direct summary file")
     compound_choice.pack(anchor="w")
     compound_choice.state(["disabled"])
     label("Off by default; requires approved isolated public Chrome frames, direct output and an exact local dedicated folder. Say Research networking basics using three sources and save summary directly as learning notes.txt; short form uses two sources, or explicitly request two or three distinct eligible approved public organic results. Only your exact topic and safe new .txt filename are accepted. Native result grouping and approved hosts are checked independently; no ads, unrelated navigation, arbitrary URL/action, model-chosen filename, login, form, external send, overwrite or other file. Model-generated source summaries are not independent factual verification; the output combines them locally in deterministic order, one file only. No automatic selected-app content transfer or additional provider disclosure beyond the approved current public frames and goal.")
+    compound_comparison_choice=ttk.Checkbutton(body,variable=compound_comparison,
+        text="Allow explicit compound research comparison and one-source recommendation")
+    compound_comparison_choice.pack(anchor="w")
+    compound_comparison_choice.state(["disabled"])
+    label("Off by default; requires the separate complete compound research grant. Say Research networking basics using three sources and compare them and recommend one source and save summary directly as learning notes.txt. One additional action-budget unit sends only the exact retained public model-generated source texts and literal topic together to Gemini; no raw/inactive pixels, native IDs or source URL metadata. The recommendation must stay among the verified source IDs or state uncertainty. This is not independent fact verification. Included in the same exact user-named new local report; no additional file or external action.")
+    def update_compound_comparison(*_):
+        enabled=compound_research.get()
+        compound_comparison_choice.state(["!disabled"] if enabled else ["disabled"])
+        if not enabled:
+            compound_comparison.set(False)
+    compound_research.trace_add("write",update_compound_comparison)
+    update_compound_comparison()
     structural_direct_choice=None
     export_alias_controls={}
     retained_comparison=tk.BooleanVar(master=dialog,value=False)
@@ -780,7 +797,7 @@ def review_control_session(parent, *, initial_directory=None,
         # Neither a standalone consent nor a previous output scope is reused.
         for flag in (chrome,notepad,structural,structural_pair,structural_set,
                      frames,unified_selected,unified_browser,direct_file,structural_direct,
-                     live_frames,unified_live_browser,unified_live_selected,followup_reply,voice,hands_free,local_speech,compound_research):
+                     live_frames,unified_live_browser,unified_live_selected,followup_reply,voice,hands_free,local_speech,compound_research,compound_comparison):
             flag.set(False)
         result_path.set("")
         result_folder.set("")
@@ -826,6 +843,7 @@ def review_control_session(parent, *, initial_directory=None,
                                   output_folder=result_folder.get() or None,
                                   direct_file_save=direct_file.get(),
                                   allow_compound_research=compound_research.get(),
+                                  allow_compound_comparison=compound_comparison.get(),
                                   selected_structural_direct_save=structural_direct.get(),
                                   selected_structural_export_aliases=tuple(alias for alias,(approved,_widget) in export_alias_controls.items() if approved.get()),
                                   allow_retained_comparison=retained_comparison.get(),

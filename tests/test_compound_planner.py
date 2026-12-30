@@ -31,12 +31,12 @@ class CompoundPlannerProposalTests(unittest.TestCase):
     def test_compound_only_operations_cannot_leak_into_generic_offering(self):
         transport=Mock()
         with patch.dict("os.environ",{"GEMINI_API_KEY":"synthetic-not-real"}):
-            for kind in ("back","direct_save"):
+            for kind in ("back","direct_save","compare"):
                 with self.assertRaises(Rejected):
                     plan_control_step("Open Chrome",{},allowed_kinds=(kind,),guard_ok=lambda:True,
                         remote_consent=True,transport=transport)
         transport.assert_not_called()
-        for kind,value in (("back","https://private.example"),("direct_save","C:\\Users\\Owner\\file.txt")):
+        for kind,value in (("back","https://private.example"),("direct_save","C:\\Users\\Owner\\file.txt"),("compare","invented source")):
             with self.assertRaises(Rejected):parse_control_proposal(json.dumps({"kind":kind,"argument":value}),(kind,))
         self.assertEqual(parse_control_proposal('{"kind":"direct_save","argument":""}',("direct_save",)),ControlProposal("direct_save",""))
 

@@ -14,7 +14,7 @@ from .session import Rejected
 
 MODEL = "gemini-3.5-flash-lite"
 KINDS = frozenset({"launch", "search", "open_link", "summarize", "save_summary",
-                   "reply", "done", "stop", "back", "direct_save"})
+                   "reply", "done", "stop", "back", "direct_save", "compare"})
 MAX_PROPOSAL = 2000
 SYSTEM = """You are a proposal-only planner for a deliberately activated desktop
 control session. The current utterance is the user's actual deliberate input.
@@ -68,6 +68,10 @@ from allowed_kinds, with kind and argument. You cannot execute an action.
   Do not invent hidden content or citations.
 - back: argument empty, only when offered; local policy will verify return to
   the exact previous committed search page, not arbitrary browser history.
+- compare: argument empty, only when offered for the user's separately
+  consented explicit compare-and-recommend-one-source research objective.
+  The local policy alone supplies exact retained source texts to a separate
+  text-only model comparison. Never propose a recommendation or body here.
 - direct_save: argument empty, only when offered after required source
   receipts. The local policy alone constructs and saves the exact document
   into the user-authorized new filename; never choose file path or body.
@@ -102,9 +106,9 @@ def parse_control_proposal(raw, allowed_kinds):
             or obj["kind"] not in allowed_kinds or not _plain(obj["argument"])):
         raise Rejected("CONTROL-PLAN: Proposal outside the offered action schema.")
     kind, value = obj["kind"], obj["argument"]
-    if kind in {"save_summary", "done", "stop", "back", "direct_save"} and value != "":
+    if kind in {"save_summary", "done", "stop", "back", "direct_save", "compare"} and value != "":
         raise Rejected("CONTROL-PLAN: Unexpected action argument.")
-    if kind not in {"save_summary", "done", "stop", "back", "direct_save"} and not value.strip():
+    if kind not in {"save_summary", "done", "stop", "back", "direct_save", "compare"} and not value.strip():
         raise Rejected("CONTROL-PLAN: Missing action argument.")
     if kind in {"launch", "open_link", "search"} and (len(value) > 200 or not value.isprintable() or value != value.strip()):
         raise Rejected("CONTROL-PLAN: Invalid bounded action argument.")
@@ -123,7 +127,7 @@ def plan_control_step(transcript, context, *, allowed_kinds, screen_parts=(),
             or type(screen_parts) is not tuple or len(screen_parts) > 1):
         raise Rejected("CONTROL-PLAN: Invalid local context.")
     compound=context.get("compound_research") is True
-    if not compound and any(k in ("back","direct_save") for k in allowed_kinds):
+    if not compound and any(k in ("back","direct_save","compare") for k in allowed_kinds):
         raise Rejected("CONTROL-PLAN: Compound-only proposal outside the exact local research context.")
     try:
         # Only the local runner produces context; never add arbitrary model

@@ -397,6 +397,9 @@ class ConcurrentDesktopController(DesktopController):
             export_aliases=getattr(choices,"selected_structural_export_aliases",())
             comparison=getattr(choices,"allow_retained_comparison",False)
             compound=getattr(choices,"allow_compound_research",False)
+            compound_comparison=getattr(choices,"allow_compound_comparison",False)
+            if type(compound_comparison) is not bool or (compound_comparison and compound is not True):
+                raise Rejected("CONTROL: Separate explicit research comparison consent requires the bounded research grant.")
             if type(compound) is not bool or (compound and (getattr(choices,"direct_file_save",False) is not True or selected_export
                     or choices.allow_provider_frames is not True or folder is None)):
                 raise Rejected("CONTROL: Separate bounded public research consent requires the exact Chrome direct output grant.")
@@ -456,7 +459,7 @@ class ConcurrentDesktopController(DesktopController):
                     output_folder=None if selected_export else folder,allow_provider_frames=True,**limits,
                     hands_free_consent=getattr(choices,"allow_hands_free",False),allow_live_frames=browser_live,
                     direct_file_save=getattr(choices,"direct_file_save",False) and not selected_export,
-                    allow_compound_research=compound,
+                    allow_compound_research=compound,allow_compound_comparison=compound_comparison,
                     workspace_identity=direct_output.identity_key if direct_output is not None and not selected_export else None,
                     authority=authority,lane="browser")
                 selected_scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,
@@ -495,7 +498,7 @@ class ConcurrentDesktopController(DesktopController):
                     allow_live_frames=getattr(choices,"allow_live_scoped_frames",False),hands_free_consent=getattr(choices,"allow_hands_free",False),
                     allow_reply_slot=getattr(choices,"allow_followup_reply",False),
                     direct_file_save=getattr(choices,"direct_file_save",False),
-                    allow_compound_research=compound,
+                    allow_compound_research=compound,allow_compound_comparison=compound_comparison,
                     workspace_identity=direct_output.identity_key if direct_output is not None else None,
                     selected_targets=selected_targets,active_selected_alias="current window" if selected_targets else None,
                     selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source,selected_summary_aliases=export_aliases,

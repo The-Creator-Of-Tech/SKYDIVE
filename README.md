@@ -217,9 +217,18 @@ native destinations, retains model-generated visible-page summaries with
 source title/URL, and creates one deterministic new file only after all
 required distinct sources verify. It may stop if no safe sources are
 available; no arbitrary query expansion, login, external send, unrelated
-window actions, model filename, overwrite, or partial file. This research
-slice is not unrestricted autonomous work or a semantic recommendation
-engine. The separate retained selected-source comparison remains read-only.
+window actions, model filename, overwrite, or partial file. With an additional
+separately unchecked research comparison permission, explicitly request
+“Research rainwater collection using three sources and compare them and
+recommend one source and save summary directly as rain notes.txt”.
+Only the already retained public summary texts, stable source IDs and exact
+topic are sent together for one bounded model comparison, uncertainty and
+recommendation among those sources (or no reliable choice). The same named
+report includes that clearly unverified analysis and original exact
+source-labelled text. No raw inactive pixels, native metadata, new action,
+additional file or arbitrary recommendation. This is a bounded class of
+public research, not unrestricted general autonomy. The separate retained
+selected-source comparison remains read-only.
 
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See

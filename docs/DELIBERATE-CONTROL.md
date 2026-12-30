@@ -419,7 +419,7 @@ deterministic source-labelled document (literal topic, independently
 verified exact source titles/URLs, untrusted retained model text with
 UTF-8 boundaries), independently verifies the current source and the
 exclusive new-file actual native readback. No model-chosen path or body,
-editor fallback, overwrite, partial file, automatic retry or cross-source
+editor fallback, overwrite, partial file, automatic retry or automatic cross-source
 comparison request. The provider receives the exact user objective and
 appropriate current approved public context, not an inactive-window
 recapture or automatically transferred prior summary text. A stop,
@@ -428,10 +428,36 @@ revokes pending authority; an in-flight native file operation cannot be
 recalled and is never falsely reported as verified. A unified grant
 using the browser direct-output child may route the same exact sealed
 objective locally after an independently verified lane transition and
-shared budget preflight. This is a bounded class of real multi-step
-public research objectives, not unrestricted general desktop autonomy,
-semantic comparison or recommendations. Actual ordinary-user Windows
-Chrome and live Gemini end-to-end acceptance still remains unverified.
+shared budget preflight.
+
+For an additional separately unchecked research comparison consent, the
+exact addressed compound form `Research <topic> using three sources
+and compare them and recommend one source and save summary directly as
+<safe new name>.txt` authorizes one additional bounded comparison
+step within the same sealed turn (default two sources also works).
+After every required independently retained source, a distinct one-use
+typed request binds the immutable complete research ledger and exact
+current native source to the literal public topic. The text-only Gemini
+request contains only that topic and the stable source IDs/exact retained
+model-generated texts, never raw inactive pixels, native IDs, URL/title
+metadata, local hashes, tools or action instructions. A valid structured
+response names exactly those source IDs, states comparison and uncertainty,
+and recommends at most one supplied source as useful reading for the
+topic (or explicitly no reliable recommendation with reason). Invented
+source IDs or URL citations are refused. A genuinely later actual current
+source recapture must match the independently verified same source, and
+the original ledger must still match before the exact local report can
+be created. The original source sections remain unchanged; the added
+model-generated comparison and source recommendation are explicitly
+unverified, with separate bounded framing. No automatic recommendation
+on plain research, no recommendation outside those sources, no further
+provider egress after the typed result, extra file, or external action.
+If the comparison is stale, invalid or unavailable, no partial report
+is verified or automatically saved. This is a bounded class of multi-step
+public research with an optional source comparison, not unrestricted
+general desktop autonomy or general advice/recommendation. Actual
+ordinary-user Windows Chrome and live Gemini end-to-end acceptance
+still remain unverified.
 
 ### Selected ordinary app and reviewed-set summary export
 

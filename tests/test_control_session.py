@@ -3,7 +3,7 @@ from dataclasses import replace
 import unittest
 from skydive_assist.control_session import (ControlSession, ActionEvidence, VisibleLink, BackEvidence,
                                             OrganicResult,OrganicRankEvidence,DirectSaveEvidence,SelectedTargetGrant,SelectedSummarySaveEvidence,
-                                            UnifiedSessionAuthority,UnifiedSwitchPermit,UnifiedRoutedCommand,RetainedComparisonResult)
+                                            UnifiedSessionAuthority,UnifiedSwitchPermit,UnifiedRoutedCommand,RetainedComparisonResult,ResearchComparisonResult)
 from skydive_assist.workspace_output import WorkspaceEvidence
 from skydive_assist.session import Rejected
 
@@ -211,10 +211,10 @@ class ControlSessionTests(unittest.TestCase):
         self.assertEqual(authority.remaining_seconds,0)
         with self.assertRaises(Rejected):browser.begin_command("Open Chrome",1,1,voice_current=lambda:True)
 
-    def _compound_ready(self,consent=True,actions=12):
+    def _compound_ready(self,consent=True,actions=12,comparison=False):
         self.session=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com","www.youtube.com"),
             allow_provider_frames=True,direct_file_save=True,output_folder=r"C:\Users\Owner\Desktop",workspace_identity="research-root",
-            allow_compound_research=consent,max_actions=actions,clock=self.clock)
+            allow_compound_research=consent,allow_compound_comparison=comparison,max_actions=actions,clock=self.clock)
         self.rev=0
 
     def test_compound_scope_independent_positive_rank_stage_and_no_partial_or_prior_summary_file(self):
@@ -332,6 +332,86 @@ class ControlSessionTests(unittest.TestCase):
                     self.assertEqual((c.transcript,c.voice_revision,c.command_revision),(transcript,1,1))
                     self.assertIs(c.cancel,route.cancel)
                     self.assertEqual((authority.remaining_actions,authority.remaining_commands),(8,0))
+
+    def test_compound_comparison_explicit_grammar_consent_and_extra_budget(self):
+        transcript="Research lunar geology using three sources and compare the sources and recommend the best source and save summary directly as report.txt"
+        self._compound_ready(actions=12)
+        with self.assertRaises(Rejected):self.command(transcript)
+        self._compound_ready(actions=11,comparison=True)
+        with self.assertRaises(Rejected):self.command(transcript)
+        self._compound_ready(actions=12,comparison=True)
+        c=self.command(transcript)
+        self.assertTrue(c.compound_compare);self.assertEqual(c.compound_source_count,3)
+        self.assertEqual(self.session.compound_allowed_kinds(c),("launch","reply","done","stop"))
+        self.assertIsNone(self.session.compound_output_text(c))
+        self._compound_ready(comparison=True)
+        with self.assertRaises(Rejected):self.command("Research lunar geology and compare them and recommend one source and send email and save summary directly as report.txt")
+        self._compound_ready(comparison=True)
+        with self.assertRaises(Rejected):self.command("Research my private notes and compare them and recommend one source and save summary directly as report.txt")
+
+    def test_compound_comparison_result_exact_ids_no_invented_links_or_source_refs(self):
+        ids=("source 1","source 2")
+        validate=ControlSession._research_result_valid
+        good=ResearchComparisonResult(ids,"Source 1 gives context; source 2 has more detail.","Earlier unverified snapshots.","source 2","More detail for the topic.")
+        self.assertTrue(validate(good,ids))
+        self.assertTrue(validate(replace(good,recommended_source_id=None,reason="Neither is sufficient."),ids))
+        for update in ({"source_ids":tuple(reversed(ids))},{"recommended_source_id":"source 3"},{"comparison":"Source 4 has facts"},
+                       {"uncertainty":"Source four says otherwise"},{"reason":"See https://example.com"},
+                       {"reason":"Read example.org"},{"comparison":"x"*1201},{"uncertainty":"x"*401},{"reason":"x"*501}):
+            with self.subTest(update=update):self.assertFalse(validate(replace(good,**update),ids))
+
+    def test_compound_research_freeform_source_reference_grammar_rejects_ambiguous_citations(self):
+        from skydive_assist.control_session import _research_source_references_valid
+        ids=("source 1","source 2")
+        for text in ("Sources 1 and 9 agree.","Source eleven proves this.","Sources 1, 4 and 5 agree.","Source_9 proves this.",
+                     "See [99].","See [#99].","Reference 99 confirms it.","citation #9", "Source-1 says so.","Source: 1 says so.",
+                     "Source #1 supports it.","Source 1 and 9 agree.","Source 1, 2 agree.","Source 1 and two agree.",
+                     "Source twenty reports it.","Source hundred reports it.","Source ninth reports it.","Source1 reports it.",
+                     "Sources (1 and 99) agree.","Source.9 reports this.","Source—9 reports this.","Source–9 reports this.",
+                     "Source ９ reports this.","Source Ⅸ reports this.","Source IX reports this.","Reference (99) confirms it.",
+                     "The 9th source claims this.","The ninth source claims this.","Source 1 and the 9th source agree.",
+                     "Source\u200b99 proves it.","Number 9 source proves it.","Source number 9 proves it.",
+                     "Source material is limited.","Two sources report 100 cases.","References were incomplete.","Citation is uncertain."):
+            with self.subTest(text=text):self.assertFalse(_research_source_references_valid(text,ids))
+        for text in ("Source 1 and source 2 discuss 99 cases.","Source 1, source 2 offer different details.",
+                     "Retained text is limited; 3 tests were reported in 2024.","Source 1 covers 20 examples while source 2 discusses 5.",
+                     "Two documents report 100 cases.","Open development resources may be useful."):
+            with self.subTest(text=text):self.assertTrue(_research_source_references_valid(text,ids))
+
+    def test_compound_comparison_boundary_unsettled_capture_and_substituted_result_fail_closed(self):
+        from io import BytesIO
+        from PIL import Image
+        from skydive_assist.desktop_broker import DesktopIdentity,DesktopFrame,DesktopAffordance
+        from skydive_assist.public_browser import BrowserObservation
+        for unsettled in (True,False):
+            with self.subTest(unsettled=unsettled):
+                self._compound_ready(comparison=True)
+                c=self.command("Research lunar geology and compare them and recommend one source and save summary directly as report.txt")
+                # Synthetic boundary state representing two verified receipts;
+                # actual end-to-end collection is covered in runner fixtures.
+                state=self.session._compound
+                urls=("https://www.youtube.com/watch?v=ABCDEFGHIJK","https://www.youtube.com/watch?v=LMNOPQRSTUV")
+                texts=("First retained text","Second retained text")
+                state["records"]=[(url,f"Title {index}",text,digest(text)) for index,(url,text) in enumerate(zip(urls,texts),1)]
+                state["visited_urls"]=list(urls);state["stage"]="compare"
+                identity=DesktopIdentity("chrome",101,50,123,r"C:\Program Files\Chrome\chrome.exe","native-fixture")
+                self.session._identities["chrome"]="chrome:101:50:123:native-fixture";self.session._browser_url=urls[-1]
+                img=BytesIO();Image.new("RGB",(20,20)).save(img,format="PNG")
+                self.clock.now+=.01
+                before=BrowserObservation(DesktopFrame(identity,"before-compare",self.clock.now,"state",img.getvalue(),20,20,
+                    (DesktopAffordance("chrome_address",(0,0,20,3),urls[-1]),DesktopAffordance("chrome_results",(0,3,20,20))),
+                    not unsettled,"",urls[-1]),visible_text=("Visible result",))
+                if unsettled:
+                    with self.assertRaises(Rejected):self.session.reserve_compound_comparison(c,observation=before)
+                    self.assertIsNone(self.session.compound_output_text(c));continue
+                request=self.session.reserve_compound_comparison(c,observation=before)
+                self.clock.now+=.01
+                after=replace(before,frame=replace(before.frame,revision="after-compare",captured_at=self.clock.now))
+                result=ResearchComparisonResult(("source 1","source 2"),"Source 2 provides more detail.","Unverified snapshots.","source 2","More detail.")
+                self.assertTrue(self.session.finish_compound_comparison(c,request,before,after,result))
+                self.assertIn("Source 2 provides more detail.",self.session.compound_output_text(c))
+                state["comparison_result"]=replace(result,comparison="Substituted model analysis")
+                self.assertIsNone(self.session.compound_output_text(c))
 
     def _unified_live(self,browser_live=True,selected_live=False):
         authority=UnifiedSessionAuthority(authorized=True,ttl_seconds=120,allow_live_frames=True,clock=self.clock)

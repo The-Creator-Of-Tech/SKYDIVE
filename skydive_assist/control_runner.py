@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .control_planner import ControlProposal, plan_control_step
+from .research_comparison import compare_research_sources
 from .control_session import ControlSession, ActionEvidence, VisibleLink, DirectSaveEvidence, _text_digest
 from .desktop_broker import _LinkedCancellation, DesktopAction, DesktopBroker, DesktopReceipt, TaskAuthorization, _same_path, _draft_hashes, _normalize_newlines
 from .document_workflow import _selected_path, _parent_snapshot, _verify_saved_bytes
@@ -53,7 +54,8 @@ def _observation_same(a, b):
 
 class ControlRunner:
     def __init__(self, scope: ControlSession, *, output_path=None, output_parents=None,
-                 planner=plan_control_step, switch_foreground=None, direct_output=None):
+                 planner=plan_control_step, switch_foreground=None, direct_output=None,
+                 research_comparator=compare_research_sources):
         if type(scope) is not ControlSession:
             raise Rejected("CONTROL: Actual local session grant required.")
         from .direct_summary_output import DirectSummaryOutput
@@ -67,6 +69,8 @@ class ControlRunner:
         self.output_path = output_path
         self.output_parents = output_parents
         self.planner = planner
+        if not callable(research_comparator):raise Rejected("CONTROL: Invalid bounded research comparison adapter.")
+        self.research_comparator=research_comparator
         self.switch_foreground = switch_foreground
         self.browser = None
         self.notepad = None
@@ -555,16 +559,17 @@ class ControlRunner:
             """
             from .control_session import OrganicRankEvidence, OrganicResult, BackEvidence
             from .control_screen import prepare_control_screen
-            def fresh_after(previous):
+            def fresh_after(previous,*,later_than=None):
                 # Actual later clock tick, never synthesized capture time.
+                watermark=max(previous.frame.captured_at,later_than) if later_than is not None else previous.frame.captured_at
                 for _ in range(21):
                     check()
-                    if time.monotonic()>previous.frame.captured_at:break
+                    if time.monotonic()>watermark:break
                     if native_cancel.wait(.005):raise Rejected("CONTROL: Research observation cancelled.")
                 else:raise Rejected("CONTROL: Could not establish a genuinely later research observation.")
                 current=browser_observation(activate=False)
                 if (current is None or current.revision==previous.revision
-                        or current.frame.captured_at<=previous.frame.captured_at
+                        or current.frame.captured_at<=watermark
                         or not _observation_same(previous,current)
                         or current.ranked_results!=previous.ranked_results):
                     raise Rejected("CONTROL: Exact public research source changed; no action or summary accepted.")
@@ -603,6 +608,7 @@ class ControlRunner:
                 visited=local.get("visited_urls",())
                 context={"compound_research":True,"research_topic":command.compound_topic,
                          "required_sources":command.compound_source_count,
+                         "explicit_compare_and_recommend":command.compound_compare,
                          "retained_sources":local.get("retained_sources",0),
                          "remaining_actions":self.scope.remaining_actions,
                          "approved_public_hosts":list(self.scope.approved_hosts),
@@ -639,10 +645,18 @@ class ControlRunner:
                             and self.scope.compound_allowed_kinds(command)==kinds)
                 def presend():
                     return plan_guard() and (screen is None or screen.check_delivery(screen_guard))
-                report("thinking","Planning the next bounded research operation against the verified current state.")
                 if not plan_guard():raise Rejected("CONTROL: Research topic or stage is no longer current; no provider transfer.")
-                proposal=self.planner(command.transcript,context,allowed_kinds=kinds,screen_parts=screen_parts,
-                    guard_ok=plan_guard,remote_consent=True,pre_send=presend)
+                if command.compound_compare and "direct_save" in kinds:
+                    # The sealed user objective already requests this exact
+                    # one-file output once typed comparison is accepted.
+                    # No further provider egress or model choice of file/body.
+                    if self.scope.compound_output_text(command) is None:
+                        raise Rejected("CONTROL: Explicit research comparison output is not current.")
+                    proposal=ControlProposal("direct_save","")
+                else:
+                    report("thinking","Planning the next bounded research operation against the verified current state.")
+                    proposal=self.planner(command.transcript,context,allowed_kinds=kinds,screen_parts=screen_parts,
+                        guard_ok=plan_guard,remote_consent=True,pre_send=presend)
                 if not plan_guard():raise Rejected("CONTROL: Stale research proposal discarded before native authorization.")
                 if type(proposal) is not ControlProposal or proposal.kind not in kinds:
                     raise Rejected("CONTROL: Research proposal outside the current independently offered operations.")
@@ -721,6 +735,26 @@ class ControlRunner:
                             url=result.url,source_url=actual.url))
                     except Exception:self.scope.fail(p);raise
                     continue
+                if kind=="compare":
+                    if value!="" or not command.compound_compare:
+                        raise Rejected("CONTROL: Model cannot expand research comparison authority.")
+                    from .control_session import ResearchComparisonRequest,ResearchComparisonResult
+                    before=stage_observation()
+                    request=self.scope.reserve_compound_comparison(command,observation=before)
+                    if type(request) is not ResearchComparisonRequest:
+                        raise Rejected("CONTROL: Exact one-use retained research comparison request unavailable.")
+                    def comparison_guard():
+                        return browser_guard() and self.scope.compound_comparison_current(command,request)
+                    if not comparison_guard():raise Rejected("CONTROL: Research comparison revoked before text transfer.")
+                    report("thinking","Comparing explicitly permitted retained public source texts and recommending among those source IDs only.")
+                    result=self.research_comparator(request,remote_consent=True,guard_ok=comparison_guard)
+                    if type(result) is not ResearchComparisonResult or not comparison_guard():
+                        raise Rejected("CONTROL: Research comparison result invalid or revoked.")
+                    after=fresh_after(before,later_than=request.reserved_at)
+                    if not comparison_guard() or self.scope.finish_compound_comparison(command,request,before,after,result) is not True:
+                        raise Rejected("CONTROL: Research comparison ledger or current source failed independent recheck.")
+                    actions.append("compare")
+                    continue
                 if kind=="direct_save":
                     if value!="":raise Rejected("CONTROL: Model cannot choose research filename or document body.")
                     text=self.scope.compound_output_text(command)
@@ -742,7 +776,10 @@ class ControlRunner:
                         fresh_after(before)
                         finish(p,DirectSaveEvidence(self.direct_output.identity_key,evidence))
                         return ControlResult(tuple(actions),"Verified new research file saved: "+leaf+
-                            ". "+str(command.compound_source_count)+" distinct approved public source snapshots, exact UTF-8 bytes verified. Model summaries are not independently verified facts.",saved=True)
+                            ". "+str(command.compound_source_count)+" distinct approved public source snapshots, exact UTF-8 bytes verified. "+
+                            ("Includes the explicitly requested model comparison and source recommendation or stated uncertainty. "
+                             if command.compound_compare else "")+
+                            "Model-generated analysis and summaries are not independently verified facts.",saved=True)
                     except Exception:
                         self.scope.fail(p)
                         if native_started:
