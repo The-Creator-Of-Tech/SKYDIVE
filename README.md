@@ -258,3 +258,14 @@ on Linux. On Windows the native returned-handle directory operation is separatel
 verified by the actual host tests. This is genuine local
 file output, not Notepad/browser automation, autonomous folder management, or
 verified end-to-end voice/task parity. See [local file output scope](docs/WORKSPACE-OUTPUT.md).
+
+### Optional exact native Tab focus traversal
+
+In the explicitly reviewed scoped agent, optional reviewed native effects now
+also include one Tab or Shift+Tab focus transition **only** when Windows proves
+native adjacency between the actual currently focused structural control and
+one exact visible destination. Each transition requires local review and fresh
+independent verification; no arbitrary keyboard shortcuts, editor typing or
+unknown-app keyboard control. Modern apps without supported actual native HWND
+tab order remain outside this operation. A genuine owned Windows fixture is
+not proof of arbitrary external-app or full voice-to-action acceptance.

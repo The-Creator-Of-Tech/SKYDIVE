@@ -50,7 +50,7 @@ class AgentPanel(SemanticPanel):
         ttk.Label(buttons,text="Seconds").pack(side="left",padx=(8,2))
         ttk.Combobox(buttons,textvariable=self.ttl_var,values=("120","300","600","1800"),state="readonly",width=5).pack(side="left")
         self.review_effects=tk.BooleanVar(master=self.window,value=False)
-        ttk.Checkbutton(task_row,text="Offer separately reviewed toggle / pointer movement / exact stateful left-click",variable=self.review_effects).pack(anchor="w",padx=5,pady=2)
+        ttk.Checkbutton(task_row,text="Offer separately reviewed toggle / pointer / exact click / native Tab focus",variable=self.review_effects).pack(anchor="w",padx=5,pady=2)
         self.draft_mode=tk.BooleanVar(master=self.window,value=False)
         ttk.Checkbutton(task_row,text="Allow unverified working notes and local draft preview across approved apps",variable=self.draft_mode).pack(anchor="w",padx=5,pady=2)
         self.draft_button=ttk.Button(task_row,text="Copy local draft into exact editor-text box (review first)",command=self.use_draft,state="disabled")
@@ -281,7 +281,7 @@ class AgentPanel(SemanticPanel):
             return False
         allowed_ops=("scroll","expand","collapse","select","focus","wait")
         if hasattr(self,"review_effects") and self.review_effects.get():
-            allowed_ops+=("toggle","move","click")
+            allowed_ops+=("toggle","move","click","tab_focus")
         app_pairs=tuple(getattr(self,"pinned",()))+((target,reviewed),)
         from .agent_task import MAX_REVIEW_AGE,MAX_GRANTS
         if (not 1<=len(app_pairs)<=MAX_GRANTS or any(t.identity!=f.identity or not 0<=time.monotonic()-f.captured_at<=MAX_REVIEW_AGE for t,f in app_pairs)
@@ -307,7 +307,7 @@ class AgentPanel(SemanticPanel):
             "\nThe separate exact literal box is not sent; the goal and initial reviewed image are sent, so do not include private text in the goal. The planner may only propose the verified editor operation. "
             "No Save As, existing document edit, other control, or second write."
             if edit_mode else "Scoped routine semantic scroll, expand, collapse, focus, tab selection and bounded wait. "
-            "List/radio selection and any enabled toggle, pointer movement or observed-stateful left-click require separate exact local approval. "
+            "List/radio selection and any enabled toggle, pointer movement, observed-stateful left-click or exact native adjacent Tab/Shift+Tab focus require separate exact local approval. "
             "Unknown effects, arbitrary clicks/typing, file edits, online/account or sensitive actions excluded. ")
         if len(app_pairs)>1:
             action_description+=" The planner may switch only between these exact pinned/current windows using normal verified Windows activation. "
@@ -468,7 +468,14 @@ class AgentPanel(SemanticPanel):
         dialog.title("Approve one exact observed control action")
         dialog.geometry("900x640")
         dialog.transient(self.window)
-        ttk.Label(dialog,text="App: "+request.identity.label+"\nControl: "+request.control.role+" "+request.control.name+
+        source=None; tab_detail=""
+        if request.action.kind=="tab_focus":
+            source_id=getattr(request.control,"tab_forward_from" if request.action.direction=="forward" else "tab_backward_from",None)
+            source=next((control for control in request.observation.controls if control.id==source_id),None)
+            if source is None:
+                ticket["done"].set(); dialog.destroy(); return
+            tab_detail="\nFrom focused "+source.role+" "+source.name+" via "+("Tab" if request.action.direction=="forward" else "Shift+Tab")
+        ttk.Label(dialog,text="App: "+request.identity.label+"\nControl: "+request.control.role+" "+request.control.name+tab_detail+
                   "\nOperation: "+request.action.kind+" • observed result: "+request.action.expected+
                   "\nThis action may change app state. Review the exact fresh local image below. No input while reviewing. "
                   "Stop or new voice input cancels; approval expires shortly and requires unchanged native state.",
@@ -490,6 +497,8 @@ class AgentPanel(SemanticPanel):
             canvas.configure(scrollregion=(0,0,request.observation.width,request.observation.height))
             l,t,r,b=request.control.bounds
             canvas.create_rectangle(l,t,r,b,outline="#50e6bc",width=2)
+            if source is not None:
+                canvas.create_rectangle(*source.bounds,outline="#ffb454",width=2)
         except Exception:
             ticket["done"].set()
             dialog.destroy()

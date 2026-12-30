@@ -132,3 +132,24 @@ alias. Native click stages and fixture setup report fixed diagnostic labels.
 The latter is a candidate correction, not proof of the previous generic error's
 root cause. Both changes require a fresh actual Windows run, with the original
 assertions retained; no real external app or provider acceptance is implied.
+
+### Exact native keyboard focus traversal (development)
+
+One optional `tab_focus` proposal identifies a visible exact destination control,
+with `forward` (Tab) or `backward` (Shift+Tab) and a trusted source control ID.
+The operation is offered only when the current sole focus and destination are
+ordinary supported structural controls with exact native HWNDs and Windows
+`GetNextDlgTabItem` independently proves that destination's native adjacency.
+UI Automation enumeration order is not treated as tab order. Unknown apps,
+editors, password controls, unrelated/ambiguous windows and unavailable native
+adjacency do not gain keyboard authority. The user sees the actual source and
+destination in the exact local action review, and must explicitly authorize
+that one focused transition. Fresh local identity, foreground, modifiers,
+geometry, current focused element and adjacency are checked immediately before
+the bounded paired physical key input, with no generic key strings, arbitrary
+shortcuts, text, or unsupported fallback. Any uncertain/wrong result stops;
+there is no blind retry. The local independent postcondition requires the
+source to lose focus and exact destination to gain it without other trusted
+semantic/layout changes. Actual owned native fixture evidence is distinguished
+from external app or end-to-end provider acceptance. Not all modern UIA controls
+provide native HWND tab order; the feature remains unavailable there.

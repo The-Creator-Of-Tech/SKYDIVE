@@ -463,4 +463,144 @@ class ScopedCapabilitiesTests(unittest.TestCase):
             with self.subTest(ids=ids),self.assertRaises(Rejected):validate_scope(replace(b.scope,allowed_control_ids=ids),c())
 
 
+class ExactTabFocusTests(unittest.TestCase):
+    def setup_tab(self,*,approval=None,control_ids=(SID,TID,EID),review_all=False):
+        clock=Clock();target=TestNative(clock)
+        target.controls=(
+            AgentControl(SID,"checkbox","Source",(0,0,30,12),("focus",),focused=True,toggled=False),
+            AgentControl(TID,"radio-button","Forward",(1,20,30,32),("focus","tab_focus"),selected=False,
+                         focused=False,tab_forward_from=SID),
+            AgentControl(EID,"tab-item","Backward",(1,40,30,52),("focus","tab_focus"),selected=False,
+                         focused=False,tab_backward_from=SID),
+            AgentControl(BID,"button","Unrelated",(110,0,150,20),(),focused=False),
+        )
+        scope=AgentSession(target.identity,"Move keyboard focus only",7,clock(),allowed_ops=("tab_focus",),
+                           allowed_control_ids=control_ids,review_all_actions=review_all)
+        return PolicyBroker(scope,target,guard_ok=lambda:True,clock=clock,approval=approval),target,clock
+
+    @staticmethod
+    def apply_exact_focus(target,action,_cancel):
+        # Simulated native boundary: exact source loses focus, destination
+        # gains it; traversal metadata is recomputed for the new source.
+        out=[]
+        for c in target.controls:
+            if c.id==SID:
+                c=replace(c,focused=False,capabilities=("focus","tab_focus"),
+                          tab_forward_from=action.control_id,tab_backward_from=None)
+            elif c.id==action.control_id:
+                c=replace(c,focused=True,capabilities=("focus",),tab_forward_from=None,tab_backward_from=None)
+            elif c.role in {"radio-button","tab-item"}:
+                c=replace(c,capabilities=("focus",),tab_forward_from=None,tab_backward_from=None)
+            out.append(c)
+        target.controls=tuple(out)
+
+    def test_forward_backward_exact_source_destination_review_and_verified_focus(self):
+        for direction,dest in (("forward",TID),("backward",EID)):
+            reviews=[]
+            b,t,_=self.setup_tab(approval=lambda review:reviews.append(review) or True)
+            t.on_execute=self.apply_exact_focus
+            f=b.observe()
+            self.assertEqual(permitted_actions(b.scope,f),{TID:("tab_focus",),EID:("tab_focus",)})
+            action=NextAction("tab_focus",dest,direction,1,"tab_focused")
+            receipt=b.step(action,f)
+            self.assertTrue(receipt.verified and receipt.native_dispatched)
+            self.assertEqual(t.executed,[action])
+            self.assertEqual(len(reviews),1)
+            review=reviews[0]
+            self.assertEqual(review.control.id,dest)
+            self.assertEqual(getattr(review.control,"tab_"+direction+"_from"),SID)
+            self.assertEqual(review.action,action)
+            self.assertEqual(tuple(c.id for c in receipt.observation.controls if c.focused is True),(dest,))
+            self.assertFalse(receipt.completed)  # no independent final objective supplied
+
+    def test_unreviewed_wrong_direction_and_ungranted_source_destination_rejected(self):
+        for mode in ("no-approval","declined","wrong-direction","no-source-grant","no-target-grant","unknown-mode","unknown-role","arbitrary-key"):
+            with self.subTest(mode=mode):
+                kwargs={"approval":lambda _:True}
+                if mode=="no-approval":kwargs["approval"]=None
+                if mode=="declined":kwargs["approval"]=lambda _:False
+                if mode=="no-source-grant":kwargs["control_ids"]=(TID,EID)
+                if mode=="no-target-grant":kwargs["control_ids"]=(SID,EID)
+                if mode=="unknown-mode":kwargs["review_all"]=True
+                b,t,_=self.setup_tab(**kwargs)
+                action=NextAction("tab_focus",BID if mode=="unknown-role" else TID,
+                                  "backward" if mode=="wrong-direction" else "alt-tab" if mode=="arbitrary-key" else "forward",1,"tab_focused")
+                with self.assertRaises(Rejected):b.step(action,b.observe())
+                self.assertEqual(t.executed,[])
+
+    def test_tab_metadata_rejects_forged_missing_unsafe_or_ambiguous_focus(self):
+        for mode in ("missing-source","other-source","same-control","ambiguous-focus","unsafe-source","focused-dest","no-capability","no-direction","malformed-source"):
+            with self.subTest(mode=mode):
+                b,t,c=self.setup_tab()
+                f=t.observe();controls=list(f.controls)
+                if mode=="missing-source": controls[1]=replace(controls[1],tab_forward_from="ui-"+"e"*24)
+                elif mode=="other-source": controls[1]=replace(controls[1],tab_forward_from=EID)
+                elif mode=="same-control": controls[1]=replace(controls[1],tab_forward_from=TID)
+                elif mode=="ambiguous-focus": controls[3]=replace(controls[3],focused=True)
+                elif mode=="unsafe-source": controls[0]=replace(controls[0],role="button",toggled=None)
+                elif mode=="focused-dest": controls[1]=replace(controls[1],focused=True)
+                elif mode=="no-capability": controls[1]=replace(controls[1],capabilities=("focus",))
+                elif mode=="no-direction": controls[1]=replace(controls[1],tab_forward_from=None)
+                else: controls[1]=replace(controls[1],tab_forward_from=123)
+                with self.assertRaises(Rejected):validate_observation(replace(f,controls=tuple(controls)),b.scope,c())
+
+    def test_conflicting_native_destinations_same_source_direction_rejected_before_dispatch(self):
+        for direction in ("forward","backward"):
+            with self.subTest(direction=direction):
+                reviews=[]
+                b,t,c=self.setup_tab(approval=lambda r:reviews.append(r) or True)
+                t.controls=tuple(replace(control,tab_forward_from=SID if direction=="forward" else None,
+                    tab_backward_from=SID if direction=="backward" else None)
+                    if control.id in (TID,EID) else control for control in t.controls)
+                with self.assertRaisesRegex(Rejected,"ambiguous"):
+                    validate_observation(t.observe(),b.scope,c())
+                with self.assertRaises(Rejected):
+                    b.step(NextAction("tab_focus",TID,direction,1,"tab_focused"),t.observe())
+                self.assertEqual(t.executed,[])
+                self.assertEqual(reviews,[])
+
+    def test_tab_review_fresh_source_changed_or_stop_never_dispatch(self):
+        for mode in ("stop","source-changed"):
+            def review(_request):
+                if mode=="stop":b.stop()
+                else:
+                    # A different safe source now has focus. The old action
+                    # cannot be repurposed for it even if destination is same.
+                    t.controls=(replace(t.controls[0],focused=False),
+                                replace(t.controls[1],tab_forward_from=EID),
+                                replace(t.controls[2],focused=True,capabilities=("focus",),tab_backward_from=None),
+                                t.controls[3])
+                return True
+            b,t,_=self.setup_tab(approval=review)
+            with self.subTest(mode=mode),self.assertRaises(Rejected):
+                b.step(NextAction("tab_focus",TID,"forward",1,"tab_focused"),b.observe())
+            self.assertEqual(t.executed,[])
+
+    def test_tab_postcondition_rejects_nonfocus_changes_or_ambiguous_focus(self):
+        for mode in ("selected","toggled","pointer","geometry","name","dropped-control","other-focus","source-still-focused","wrong-destination"):
+            b,t,_=self.setup_tab(approval=lambda _:True)
+            def effect(target,action,cancel):
+                self.apply_exact_focus(target,action,cancel)
+                controls=list(target.controls)
+                if mode=="selected":controls[1]=replace(controls[1],selected=True)
+                elif mode=="toggled":controls[0]=replace(controls[0],toggled=True)
+                elif mode=="pointer":controls[1]=replace(controls[1],pointer_here=True)
+                elif mode=="geometry":controls[1]=replace(controls[1],bounds=(1,21,30,33))
+                elif mode=="name":controls[1]=replace(controls[1],name="Unexpected")
+                elif mode=="dropped-control":controls.pop()
+                elif mode=="other-focus":controls[3]=replace(controls[3],focused=True)
+                elif mode=="source-still-focused":controls[0]=replace(controls[0],focused=True,
+                                                                capabilities=("focus",),tab_forward_from=None)
+                else:
+                    controls[0]=replace(controls[0],capabilities=("focus",),tab_forward_from=None)
+                    controls[1]=replace(controls[1],focused=False)
+                    controls[2]=replace(controls[2],focused=True)
+                target.controls=tuple(controls)
+            t.on_execute=effect
+            with self.subTest(mode=mode),self.assertRaises(Rejected):
+                b.step(NextAction("tab_focus",TID,"forward",1,"tab_focused"),b.observe())
+            self.assertEqual(len(t.executed),1)  # may have dispatched; never report verified
+            self.assertFalse(b.completed)
+
+
 if __name__=="__main__":unittest.main()

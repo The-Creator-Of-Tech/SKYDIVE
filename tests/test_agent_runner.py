@@ -118,3 +118,26 @@ class AgentRunnerTests(unittest.TestCase):
         wire=json.dumps(transport.call_args.args[1])
         self.assertNotIn(literal,wire)
         self.assertIn("local_literal_authorized",wire)
+
+    def test_tab_focus_planner_metadata_exact_direction_and_scope(self):
+        from skydive_assist.agent_session import AgentControl
+        target=fixture.TestNative(time.monotonic)
+        target.controls=(
+            AgentControl(fixture.SID,"checkbox","First",(10,10,50,35),("focus","toggle"),focused=True,toggled=False),
+            AgentControl(fixture.TID,"checkbox","Second",(60,20,120,45),("focus","toggle","tab_focus"),focused=False,toggled=False,tab_forward_from=fixture.SID),
+        )
+        scope=AgentSession(target.identity,"Move keyboard focus to second",1,time.monotonic(),allowed_ops=("tab_focus",))
+        frame=target.observe(); seen=[]
+        def transport(url,payload,key):
+            seen.append(json.loads(payload['contents'][0]['parts'][0]['text']))
+            return answer('tab_focus',fixture.TID,'forward','tab_focused')
+        with patch.dict('os.environ',{'GEMINI_API_KEY':'synthetic-test-key'}):
+            proposed=plan_step(scope,frame,remote_consent=True,transport=transport)
+            self.assertEqual((proposed.kind,proposed.control_id,proposed.direction),('tab_focus',fixture.TID,'forward'))
+            for invalid in (answer('tab_focus',fixture.TID,'backward','tab_focused'),answer('tab_focus',fixture.SID,'forward','tab_focused'),answer('tab_focus',fixture.TID,'ctrl+tab','tab_focused')):
+                with self.assertRaises(Rejected):
+                    plan_step(scope,frame,remote_consent=True,transport=lambda *_:invalid)
+        dest=next(item for item in seen[0]['controls'] if item['id']==fixture.TID)
+        self.assertEqual(dest['tab_forward_from'],fixture.SID)
+        self.assertIsNone(dest['tab_backward_from'])
+        self.assertFalse(target.executed)

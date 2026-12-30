@@ -32,9 +32,9 @@ MAX_APPROVAL_AGE = 45.0
 MAX_TTL = 1800
 MAX_CONTROLS = 96
 MAX_OBSERVATIONS = 6 * MAX_ACTIONS + 8
-OPS = frozenset({"scroll", "expand", "collapse", "select", "edit", "focus", "toggle", "move", "wait", "click"})
+OPS = frozenset({"scroll", "expand", "collapse", "select", "edit", "focus", "toggle", "move", "wait", "click", "tab_focus"})
 EMPTY_HASH = sha256(b"").hexdigest()
-EXPECTED = {"scroll": "scroll_changed", "expand": "expanded", "collapse": "collapsed", "select": "selected", "edit": "literal_verified", "focus": "focused", "toggle": "toggled", "move": "pointer_here", "wait": "state_changed", "click": "clicked_verified"}
+EXPECTED = {"scroll": "scroll_changed", "expand": "expanded", "collapse": "collapsed", "select": "selected", "edit": "literal_verified", "focus": "focused", "toggle": "toggled", "move": "pointer_here", "wait": "state_changed", "click": "clicked_verified", "tab_focus": "tab_focused"}
 SCROLL_ROLES = frozenset({"pane", "document", "list", "tree", "group", "table", "scrollbar"})
 EXPAND_ROLES = frozenset({"tree-item", "group"})
 SELECT_ROLES = frozenset({"tab-item", "list-item", "radio-button"})
@@ -44,6 +44,7 @@ FOCUS_ROLES = frozenset({"pane", "document", "list", "tree", "group", "table",
                          "list-item", "slider", "spinner", "text"})
 TOGGLE_ROLES = frozenset({"checkbox"})
 CLICK_ROLES = frozenset({"checkbox", "list-item", "radio-button"})
+TAB_FOCUS_ROLES = frozenset({"checkbox", "radio-button", "list-item", "tab-item"})
 ROLES = SCROLL_ROLES | EXPAND_ROLES | SELECT_ROLES | frozenset({
     "button", "checkbox", "combobox", "editor", "hyperlink", "menu-item",
     "radio-button", "slider", "spinner", "tab", "list-item", "text"})
@@ -65,6 +66,11 @@ class AgentControl:
     focused: bool | None = None
     toggled: bool | None = None
     pointer_here: bool | None = None
+    # Native proof of a single exact keyboard traversal FROM the currently
+    # focused structural control TO this observed destination, not UIA order
+    # guesses or model-selected shortcut sequences.
+    tab_forward_from: str | None = None
+    tab_backward_from: str | None = None
 
 
 @dataclass(frozen=True)
@@ -273,6 +279,10 @@ def validate_observation(obs, scope_or_identity, now=None, *, max_age=MAX_AGE):
                 or (c.focused is not None and type(c.focused) is not bool)
                 or (c.toggled is not None and (type(c.toggled) is not bool or c.role not in TOGGLE_ROLES))
                 or (c.pointer_here is not None and type(c.pointer_here) is not bool)
+                or (c.tab_forward_from is not None and (not _cid(c.tab_forward_from) or c.tab_forward_from == c.id))
+                or (c.tab_backward_from is not None and (not _cid(c.tab_backward_from) or c.tab_backward_from == c.id))
+                or ((c.tab_forward_from is not None or c.tab_backward_from is not None) != ("tab_focus" in c.capabilities))
+                or ("tab_focus" in c.capabilities and (c.role not in TAB_FOCUS_ROLES or c.focused is not False))
                 or ("move" in c.capabilities and c.pointer_here is None)
                 or ("click" in c.capabilities and (c.role not in CLICK_ROLES or c.pointer_here is None
                     or (c.role == "checkbox" and type(c.toggled) is not bool)
@@ -294,6 +304,19 @@ def validate_observation(obs, scope_or_identity, now=None, *, max_age=MAX_AGE):
         if not 0 <= l < r <= obs.width or not 0 <= t < b <= obs.height:
             raise Rejected("Native navigation control is outside the visible selected app.")
         seen.add(c.id)
+    # Native traversal metadata is only valid if it identifies the sole
+    # currently focused, visible, observed safe structural control. A source
+    # in another window, absent from this snapshot or ambiguous fails closed.
+    tab_edges=set()
+    for c in obs.controls:
+        if "tab_focus" in c.capabilities:
+            for direction,source_id in (("forward",c.tab_forward_from),("backward",c.tab_backward_from)):
+                if source_id is None:
+                    continue
+                edge=(source_id,direction)
+                if edge in tab_edges or _tab_source(obs,c,direction) is None:
+                    raise Rejected("Native keyboard focus traversal evidence is ambiguous.")
+                tab_edges.add(edge)
 
 
 def same_observation(a, b):
@@ -311,6 +334,28 @@ _WAIT_FIELDS = ("expanded", "selected", "toggled", "scroll_vertical", "scroll_ho
 
 def _waitable(control):
     return any(getattr(control,field) is not None for field in _WAIT_FIELDS)
+
+
+def _tab_source(observation, destination, direction, scope=None):
+    if (type(destination) is not AgentControl or destination.role not in TAB_FOCUS_ROLES
+            or destination.focused is not False or direction not in {"forward","backward"}
+            or "tab_focus" not in destination.capabilities):
+        return None
+    source_id=(destination.tab_forward_from if direction=="forward" else destination.tab_backward_from)
+    if not _cid(source_id) or source_id==destination.id:
+        return None
+    focused=tuple(c for c in observation.controls if c.focused is True)
+    if len(focused)!=1 or focused[0].id!=source_id or focused[0].role not in TAB_FOCUS_ROLES:
+        return None
+    if scope is not None:
+        # Unknown-app mutation is never expanded to keyboard traversal,
+        # even under the separate review-every-action opt-in.
+        if scope.review_all_actions is True:
+            return None
+        if (scope.allowed_control_ids is not None and
+                (source_id not in scope.allowed_control_ids or destination.id not in scope.allowed_control_ids)):
+            return None
+    return focused[0]
 
 
 def permitted_actions(scope, observation):
@@ -341,6 +386,8 @@ def permitted_actions(scope, observation):
         if ("click" in caps and c.role in CLICK_ROLES and type(c.pointer_here) is bool
                 and (type(c.toggled) is bool if c.role == "checkbox" else c.selected is False)):
             ops.append("click")
+        if "tab_focus" in caps and any(_tab_source(observation,c,d,scope) is not None for d in ("forward","backward")):
+            ops.append("tab_focus")
         if "wait" in allowed and _waitable(c):
             # Wait is a broker-local observation, not a native mutation
             # capability. The model cannot invent a delay or execute code.
@@ -382,8 +429,11 @@ def validate_action(action, scope, observation):
         value = c.scroll_vertical if action.direction in {"up","down"} else c.scroll_horizontal
         if value is None or (action.direction in {"up","left"} and value <= 0) or (action.direction in {"down","right"} and value >= 100):
             raise Rejected("Observed scroll direction is unavailable or at boundary.")
+    elif action.kind == "tab_focus":
+        if _tab_source(observation,c,action.direction,scope) is None:
+            raise Rejected("Exact reviewed keyboard focus traversal is unavailable in this direction.")
     elif action.direction:
-        raise Rejected("Only scrolling accepts a direction.")
+        raise Rejected("Only scrolling and exact keyboard focus traversal accept a direction.")
 
 
 def needs_action_review(action, observation, scope=None):
@@ -396,7 +446,7 @@ def needs_action_review(action, observation, scope=None):
     c = _control(observation, action.control_id)
     return ((type(scope) is AgentSession and scope.review_all_actions is True
              and action.kind in OPS and action.kind != "wait") or
-            action.kind in {"toggle", "move", "click"} or
+            action.kind in {"toggle", "move", "click", "tab_focus"} or
             (action.kind == "select" and (c is None or c.role != "tab-item")))
 
 
@@ -448,6 +498,36 @@ def verify_transition(action, before, after, scope=None):
         if old.role in {"list-item", "radio-button"}:
             return old.selected is False and new.selected is True
         return False
+    if action.kind == "tab_focus":
+        # One focus traversal is verified only if the sole exact source loses
+        # focus and the exact destination gains it. No other trusted control
+        # state, identity, layout, or native capability may change; only the
+        # focus-dependent traversal metadata may be recalculated. A change in
+        # selection, toggle, scroll position, text, pointer or a new dialog is
+        # not the authorized effect and must be reported uncertain.
+        source=_tab_source(before,old,action.direction,scope)
+        if (source is None or new.focused is not True or before.identity!=after.identity
+                or (before.width,before.height)!=(after.width,after.height)
+                or tuple(c.id for c in before.controls)!=tuple(c.id for c in after.controls)):
+            return False
+        if tuple(c.id for c in after.controls if c.focused is True)!=(new.id,):
+            return False
+        for prior,current in zip(before.controls,after.controls):
+            expected_focus=(False if prior.id==source.id else True if prior.id==old.id else prior.focused)
+            if current.focused is not expected_focus:
+                return False
+            # All non-focus state remains equal; ignore solely the traversal
+            # metadata whose direction/source changes with keyboard focus.
+            if (prior.role,prior.name,prior.bounds,prior.expanded,prior.selected,
+                prior.scroll_vertical,prior.scroll_horizontal,prior.text_length,
+                prior.text_sha256,prior.toggled,prior.pointer_here,
+                tuple(op for op in prior.capabilities if op!="tab_focus")) != (
+                current.role,current.name,current.bounds,current.expanded,current.selected,
+                current.scroll_vertical,current.scroll_horizontal,current.text_length,
+                current.text_sha256,current.toggled,current.pointer_here,
+                tuple(op for op in current.capabilities if op!="tab_focus")):
+                return False
+        return True
     if action.kind == "wait":
         # Wait reports an actual trusted control-state change, not a model
         # completion declaration or a screenshot/name-only change. Neither

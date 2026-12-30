@@ -238,6 +238,55 @@ class NativeBoundary(unittest.TestCase):
             self.assertEqual([event.flags for event in second.args[1]],[4])
             self.assertEqual([call.args[0] for call in mouse.call_args_list],[2,4,4])
 
+    def test_tab_direction_and_fresh_adjacency_guard_no_arbitrary_input(self):
+        source_id="ui-"+"b"*24
+        destination=AgentControl(CID,"checkbox","Target",(10,20,30,40),("focus","tab_focus"),
+            focused=False,tab_forward_from=source_id)
+        run=Mock()
+        adapter._perform(NextAction("tab_focus",CID,"forward",1,"tab_focused"),destination,
+                         {"tab_focus":run},lambda:None)
+        run.assert_called_once()
+        for direction in ("backward","left",""):
+            with self.assertRaises(Rejected):
+                adapter._perform(NextAction("tab_focus",CID,direction,1,"tab_focused"),
+                                 destination,{"tab_focus":run},lambda:None)
+        run.assert_called_once()
+        source=(Mock(),Mock(),(1,),11)
+        target=(Mock(),Mock(),(2,),22)
+        with patch.object(adapter,"_tab_relation",side_effect=[44,Rejected("Layout changed")]),patch.object(
+                adapter,"_tab_keys_released"),patch.object(adapter,"_insert_tab") as insert:
+            with self.assertRaisesRegex(Rejected,"Layout changed"):
+                adapter._tab_control(None,None,source,target,1,2,(0,0,300,200),"forward",lambda:None)
+            insert.assert_not_called()
+        with patch.object(adapter,"_tab_relation",return_value=44),patch.object(
+                adapter,"_tab_keys_released"),patch.object(adapter,"_insert_tab") as insert:
+            guard=Mock(side_effect=[None,None,Rejected("Stopped")])
+            with self.assertRaisesRegex(Rejected,"Stopped"):
+                adapter._tab_control(None,None,source,target,1,2,(0,0,300,200),"forward",guard)
+            insert.assert_not_called()
+
+    def test_partial_shift_tab_releases_only_own_inserted_keys_no_retry(self):
+        import ctypes as C
+        class TestEvent(C.Structure):
+            _fields_=[("vk",C.c_int),("flags",C.c_int)]
+        self.assertEqual(adapter._tab_key_sequence("forward"),((9,0),(9,2)))
+        self.assertEqual(adapter._tab_key_sequence("backward"),((16,0),(9,0),(9,2),(16,2)))
+        for inserted,release in ((1,[(16,2)]),(2,[(9,2),(16,2)]),(3,[(16,2)])):
+            with self.subTest(inserted=inserted),patch.object(adapter.native,"_Input",TestEvent,create=True),patch.object(
+                    adapter.native,"_keyboard",side_effect=lambda vk,flags:TestEvent(vk,flags)),patch.object(
+                    adapter.native,"_SendInput",side_effect=[inserted,len(release)],create=True) as send:
+                with self.assertRaisesRegex(Rejected,"partial tab input"):
+                    adapter._insert_tab("backward")
+                first,second=send.call_args_list
+                self.assertEqual([(e.vk,e.flags) for e in first.args[1]],[(16,0),(9,0),(9,2),(16,2)])
+                self.assertEqual([(e.vk,e.flags) for e in second.args[1]],release)
+        with patch.object(adapter.native,"_Input",TestEvent,create=True),patch.object(
+                adapter.native,"_keyboard",side_effect=lambda vk,flags:TestEvent(vk,flags)),patch.object(
+                adapter.native,"_SendInput",return_value=0,create=True) as send:
+            with self.assertRaises(Rejected):
+                adapter._insert_tab("forward")
+            send.assert_called_once()
+
     def test_actual_pattern_availability_and_partial_states(self):
         e=Mock(CurrentIsKeyboardFocusable=False)
         e.GetCurrentPropertyValue.return_value=True
@@ -436,6 +485,175 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
         close()
         self.assertFalse(thread.is_alive(),"Owned fixture worker did not stop")
         self.assertFalse(win.IsWindow(hwnd),"Owned fixture HWND was not destroyed")
+
+
+@unittest.skipUnless(sys.platform=="win32","Actual owned Win32 physical Tab primitive test")
+class OwnedNativeTabTests(unittest.TestCase):
+    def test_actual_forward_backward_tab_and_changed_adjacency_rejected(self):
+        """Real native SendInput and dialog keyboard navigation on owned HWNDs."""
+        import ctypes as C
+        from ctypes import wintypes as W
+        import secrets
+        from skydive_assist import native_popup as popup,win32 as win
+        win.set_dpi_awareness()
+        ready,stop=threading.Event(),threading.Event()
+        result={}
+        @win.WNDPROC
+        def proc(hwnd,msg,wp,lp):
+            if msg==0x0010:  # owned test window only
+                stop.set()
+                return 0
+            return popup._DefProc(hwnd,msg,wp,lp)
+        name="AeroOwnedTabPrimitiveTest_"+secrets.token_hex(8)
+        def run():
+            stage="REGISTER"
+            root=None
+            registered=False
+            instance=popup._GetModuleHandle(None)
+            try:
+                klass=popup._WNDCLASS(0,proc,0,0,instance,None,None,None,None,name)
+                if not instance or not popup._RegisterClass(C.byref(klass)):
+                    raise RuntimeError(stage)
+                registered=True
+                stage="ROOT"
+                root=popup._CreateWindow(0,name,"Aero native Tab fixture",0x10CF0000,
+                                         90,90,420,260,None,None,instance,None)
+                if not root:
+                    raise RuntimeError(stage)
+                stage="CONTROLS"
+                first=popup._CreateWindow(0,"BUTTON","Synthetic first checkbox",0x50010003,
+                    24,20,240,34,root,win.HANDLE(61),instance,None)
+                middle=popup._CreateWindow(0,"BUTTON","Synthetic intervening checkbox",0x40010003,
+                    24,70,240,34,root,win.HANDLE(62),instance,None)  # initially hidden
+                last=popup._CreateWindow(0,"BUTTON","Synthetic last checkbox",0x50010003,
+                    24,120,240,34,root,win.HANDLE(63),instance,None)
+                if not first or not middle or not last:
+                    raise RuntimeError(stage)
+                stage="FOCUS"
+                popup._ShowWindow(root,5)
+                win.bind(win.u,"SetForegroundWindow",W.BOOL,win.HWND)(root)
+                win.bind(win.u,"SetFocus",win.HWND,win.HWND)(first)
+                popup._UpdateWindow(root)
+                is_dialog=win.bind(win.u,"IsDialogMessageW",W.BOOL,win.HWND,C.POINTER(popup._MSG))
+                translate=win.bind(win.u,"TranslateMessage",W.BOOL,C.POINTER(popup._MSG))
+                result.update(root=root,first=first,middle=middle,last=last)
+                ready.set()
+                stage="PUMP"
+                msg=popup._MSG()
+                while not stop.is_set():
+                    for _ in range(64):
+                        if not popup._PeekMessage(C.byref(msg),None,0,0,1):
+                            break
+                        # Actual Win32 dialog navigation, not fixture-specific
+                        # keyboard event emulation or a direct focus change.
+                        if not is_dialog(root,C.byref(msg)):
+                            translate(C.byref(msg))
+                            popup._DispatchMessage(C.byref(msg))
+                    stop.wait(.005)
+            except BaseException as exc:
+                result["error"]="OWNED-TAB-"+stage+" ("+type(exc).__name__+")"
+            finally:
+                ready.set()
+                if root:
+                    popup._ShowWindow(root,0)
+                    popup._DestroyWindow(root)
+                if registered:
+                    popup._UnregisterClass(name,instance)
+        thread=threading.Thread(target=run,daemon=True)
+        thread.start()
+        def close():
+            stop.set()
+            thread.join(1.5)
+        self.addCleanup(close)
+        self.assertTrue(ready.wait(3),"Owned Tab fixture timed out")
+        self.assertNotIn("error",result,result.get("error"))
+        hwnd,first,middle,last=(result[k] for k in ("root","first","middle","last"))
+        self.assertEqual(win.GetForegroundWindow(),hwnd)
+        for handle in (first,middle,last):
+            self.assertEqual(win.owner(handle),os.getpid())
+            self.assertEqual(win.GetAncestor(handle,2),hwnd)
+            self.assertEqual(win.send(handle,0x00F0),0)
+        self.assertFalse(win.IsWindowVisible(middle))
+        stage=["UIA-SETUP"]
+        def work(uia,module,cancelled):
+            try:
+                return exercise(uia,module,cancelled)
+            except Rejected:
+                raise
+            except Exception as exc:
+                raise Rejected("OWNED-TAB-"+stage[0]+" ("+type(exc).__name__+")") from None
+        def exercise(uia,module,cancelled):
+            from hashlib import sha256
+            geometry=adapter.native._geometry(hwnd)
+            def guard():
+                if (cancelled() or stop.is_set() or win.GetForegroundWindow()!=hwnd
+                        or win.owner(hwnd)!=os.getpid() or adapter.native._geometry(hwnd)!=geometry):
+                    raise Rejected("Owned Tab fixture scope changed.")
+            def record(handle):
+                element=uia.ElementFromHandle(handle)
+                runtime=adapter.native._runtime(element)
+                self.assertEqual(element.CurrentControlType,50002)
+                cap,_,_,_,_,focused,toggled,_=adapter._capabilities(element,module,"checkbox",True)
+                self.assertIs(toggled,False)
+                cid="ui-"+sha256(repr(runtime).encode("ascii")).hexdigest()[:24]
+                control=AgentControl(cid,"checkbox",adapter.sem._label(element,50002),
+                    adapter.native._bounds(element,geometry),cap,focused=focused,toggled=toggled)
+                return control,element,runtime,handle
+            def check_focus(handle):
+                self.assertEqual(adapter._tab_gui_focus(hwnd,os.getpid())[1],handle)
+                self.assertEqual(uia.GetFocusedElement().CurrentNativeWindowHandle,handle)
+            def step(src,dst,direction):
+                controls=[src[0],dst[0]]
+                resolved={r[0].id:r[:3]+({},) for r in (src,dst)}
+                handles={r[0].id:r[3] for r in (src,dst)}
+                actual=adapter._tab_links(uia,module,controls,resolved,handles,hwnd,os.getpid(),geometry,guard)
+                self.assertIn(direction,actual[dst[0].id])
+                self.assertEqual(actual[dst[0].id][direction][0][3],src[3])
+                from dataclasses import replace
+                dest=replace(dst[0],capabilities=dst[0].capabilities+("tab_focus",),
+                     tab_forward_from=src[0].id if direction=="forward" else None,
+                     tab_backward_from=src[0].id if direction=="backward" else None)
+                adapter._perform(NextAction("tab_focus",dest.id,direction,1,"tab_focused"),dest,
+                    {"tab_focus":lambda d,g:adapter._tab_control(uia,module,src,dst,hwnd,os.getpid(),geometry,d,g)},guard)
+            check_focus(first)
+            source,destination=record(first),record(last)
+            stage[0]="FORWARD"
+            self.assertEqual(adapter._tab_adjacent(hwnd,first,"forward"),last)
+            step(source,destination,"forward")
+            check_focus(last)
+            stage[0]="BACKWARD"
+            self.assertEqual(adapter._tab_adjacent(hwnd,last,"backward"),first)
+            step(record(last),record(first),"backward")
+            check_focus(first)
+            stage[0]="STALE-ADJACENCY"
+            source,destination=record(first),record(last)
+            for direction in ("forward","backward"):
+                self.assertEqual(adapter._tab_adjacent(hwnd,first,direction),last)
+            # A real layout change: expose a previously hidden tab stop.
+            # Source/destination remain the same visible, exact controls.
+            # Derive which native direction changed, independent of the
+            # window manager's insertion order for dynamically made children.
+            popup._ShowWindow(middle,8)  # SW_SHOWNA, owned fixture only
+            self.assertTrue(win.IsWindowVisible(middle))
+            by_direction={d:adapter._tab_adjacent(hwnd,first,d) for d in ("forward","backward")}
+            self.assertEqual(set(by_direction.values()),{middle,last})
+            changed=next(d for d,h in by_direction.items() if h==middle)
+            with patch.object(adapter,"_insert_tab",wraps=adapter._insert_tab) as insert:
+                with self.assertRaisesRegex(Rejected,"adjacent control"):
+                    adapter._tab_control(uia,module,source,destination,hwnd,os.getpid(),geometry,changed,guard)
+                insert.assert_not_called()
+            check_focus(first)
+            guard()
+            for handle in (first,middle,last):
+                self.assertEqual(win.send(handle,0x00F0),0)
+            return True
+        try:
+            self.assertIs(adapter.native._run_uia(work),True)
+        except Rejected as exc:
+            self.fail("Actual owned native Tab stage "+stage[0]+": "+str(exc))
+        close()
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(win.IsWindow(hwnd))
 
 
 @unittest.skipUnless(sys.platform=="win32" and os.environ.get("AERO_TEST_AGENT_NATIVE")=="1",

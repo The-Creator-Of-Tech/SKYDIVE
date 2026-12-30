@@ -4,12 +4,14 @@ UIA pattern contract:
 https://learn.microsoft.com/windows/win32/winauto/uiauto-control-pattern-availability-propids
 https://learn.microsoft.com/windows/win32/api/uiautomationclient/nn-uiautomationclient-iuiautomationscrollpattern
 """
+from dataclasses import replace
 from hashlib import sha256
 import ctypes as C
 from ctypes import wintypes as W
 import math
 import ntpath
 import secrets
+import sys
 import threading
 import time
 
@@ -293,11 +295,193 @@ def _pointer_here(uia, module, element, hwnd, pid, bounds, geometry, cursor):
     return cursor == center
 
 
+# Physical Tab is exposed only for a verified native dialog adjacency,
+# not as a general keyboard shortcut or arbitrary UIA focus fallback.
+_TAB_ROLES = frozenset({"checkbox","radio-button","list-item","tab-item"})
+
+if sys.platform == "win32":
+    class _GuiThreadInfo(C.Structure):
+        _fields_ = [("size", W.DWORD), ("flags", W.DWORD),
+                    ("active", W.HWND), ("focus", W.HWND), ("capture", W.HWND),
+                    ("menu", W.HWND), ("move", W.HWND), ("caret", W.HWND),
+                    ("rect", W.RECT)]
+    _GetGuiThreadInfo = native.native.bind(native.native.u,"GetGUIThreadInfo",
+        W.BOOL,W.DWORD,C.POINTER(_GuiThreadInfo))
+    _GetNextDlgTabItem = native.native.bind(native.native.u,"GetNextDlgTabItem",
+        W.HWND,W.HWND,W.HWND,W.BOOL)
+    _WindowEnabled = native.native.bind(native.native.u,"IsWindowEnabled",W.BOOL,W.HWND)
+
+
+def _tab_gui_focus(hwnd,pid):
+    with native._native_stage("DESKTOP-TAB-GUI","Native dialog keyboard focus could not be read."):
+        actual_pid=W.DWORD()
+        tid=native.native.GetPid(hwnd,C.byref(actual_pid))
+        info=_GuiThreadInfo()
+        info.size=C.sizeof(info)
+        if (not tid or actual_pid.value!=pid or native._Foreground()!=hwnd
+                or not _GetGuiThreadInfo(tid,C.byref(info)) or info.active!=hwnd
+                or not info.focus or info.flags & 0x1E
+                or info.capture or info.menu or info.move):
+            raise Rejected("Native dialog is not in an ordinary foreground keyboard state.")
+        return tid,info.focus
+
+
+def _tab_item(uia,module,record,hwnd,pid,geometry,tid):
+    """Read an exact real Win32 child, never a virtual or shared HWND."""
+    control,element,runtime,handle=record
+    with native._native_stage("DESKTOP-TAB-ITEM","Native dialog control identity could not be read."):
+        owner=W.DWORD()
+        if (control.role not in _TAB_ROLES or type(handle) is not int or not handle or handle==hwnd
+                or element.CurrentNativeWindowHandle!=handle or native._runtime(element)!=runtime
+                or element.CurrentProcessId!=pid or _ROLES.get(element.CurrentControlType)!=control.role
+                or sem._label(element,element.CurrentControlType)!=control.name
+                or sem._uia_bool(element.CurrentIsPassword) or sem._uia_bool(element.CurrentIsOffscreen)
+                or not sem._uia_bool(element.CurrentIsEnabled)
+                or not sem._uia_bool(element.CurrentIsKeyboardFocusable)
+                or native._bounds(element,geometry)!=control.bounds
+                or not native.native.IsWindow(handle) or not native.native.IsWindowVisible(handle)
+                or not _WindowEnabled(handle) or native._Ancestor(handle,2)!=hwnd
+                or native.native.GetPid(handle,C.byref(owner))!=tid or owner.value!=pid):
+            raise Rejected("Native tab control identity, role or visibility changed.")
+        exact=uia.ElementFromHandle(handle)
+        if (not exact or native._runtime(exact)!=runtime
+                or exact.CurrentNativeWindowHandle!=handle or exact.CurrentProcessId!=pid
+                or sem._uia_bool(exact.CurrentIsPassword)):
+            raise Rejected("Native tab control does not have its own exact HWND.")
+        _control_hit(uia,module,element,hwnd,pid,_control_center(control.bounds,geometry))
+        return sem._uia_bool(element.CurrentHasKeyboardFocus)
+
+
+def _tab_focused_uia(uia,record,pid):
+    _,_,runtime,handle=record
+    with native._native_stage("DESKTOP-TAB-FOCUS","UI Automation focused element could not be read."):
+        focused=uia.GetFocusedElement()
+        return bool(focused and native._runtime(focused)==runtime
+                    and focused.CurrentNativeWindowHandle==handle and focused.CurrentProcessId==pid
+                    and not sem._uia_bool(focused.CurrentIsPassword)
+                    and sem._uia_bool(focused.CurrentHasKeyboardFocus))
+
+
+def _tab_adjacent(hwnd,source,direction):
+    with native._native_stage("DESKTOP-TAB-ORDER","Native dialog tab order could not be read."):
+        if direction not in {"forward","backward"}:
+            raise Rejected("Native tab direction is not supported.")
+        return _GetNextDlgTabItem(hwnd,source,direction=="backward")
+
+
+def _tab_relation(uia,module,source,destination,hwnd,pid,geometry,direction):
+    if source[0].id==destination[0].id or source[3]==destination[3]:
+        raise Rejected("Native tab relation must have two different exact controls.")
+    tid,focused=_tab_gui_focus(hwnd,pid)
+    if (source[0].focused is not True or destination[0].focused is not False
+            or focused!=source[3] or not _tab_focused_uia(uia,source,pid)
+            or not _tab_item(uia,module,source,hwnd,pid,geometry,tid)
+            or _tab_item(uia,module,destination,hwnd,pid,geometry,tid)
+            or _tab_adjacent(hwnd,source[3],direction)!=destination[3]):
+        raise Rejected("Native tab destination is not the exact current adjacent control.")
+    return tid
+
+
+def _tab_keys_released():
+    native._modifiers_released()
+    with native._native_stage("DESKTOP-TAB-KEYSTATE","Native tab key state could not be read."):
+        if native._KeyState(0x09)&0x8000:
+            raise Rejected("Release the Tab key before the scoped action.")
+
+
+def _tab_key_sequence(direction):
+    if direction=="forward":
+        return ((0x09,0),(0x09,2))
+    if direction=="backward":
+        return ((0x10,0),(0x09,0),(0x09,2),(0x10,2))
+    raise Rejected("Native tab direction is not supported.")
+
+
+def _insert_tab(direction):
+    """One paired Tab or Shift+Tab sequence; release only our partial keys."""
+    with native._native_stage("DESKTOP-TAB-INSERT","Windows tab input insertion failed."):
+        sequence=_tab_key_sequence(direction)
+        events=(native._Input*len(sequence))(*(native._keyboard(vk,flags=flags) for vk,flags in sequence))
+        inserted=native._SendInput(len(events),events,C.sizeof(native._Input))
+        if inserted==len(events):
+            return
+        if type(inserted) is int and 0<inserted<len(events):
+            held=[]
+            for vk,flags in sequence[:inserted]:
+                if flags==2:
+                    held.remove(vk)
+                else:
+                    held.append(vk)
+            if held:
+                release=(native._Input*len(held))(*(native._keyboard(vk,flags=2) for vk in reversed(held)))
+                if native._SendInput(len(release),release,C.sizeof(native._Input))!=len(release):
+                    raise Rejected("Windows inserted partial tab input and refused key release. Release the keys manually. No retry.")
+            raise Rejected("Windows inserted partial tab input; held keys released. Inspect the selected app. No retry.")
+        raise Rejected("Windows refused the full scoped tab input. No retry.")
+
+
+def _tab_control(uia,module,source,destination,hwnd,pid,geometry,direction,guard):
+    """One real keyboard step after fresh native order and focus proofs."""
+    guard()
+    _tab_relation(uia,module,source,destination,hwnd,pid,geometry,direction)
+    _tab_keys_released()
+    guard()
+    tid=_tab_relation(uia,module,source,destination,hwnd,pid,geometry,direction)
+    _tab_keys_released()
+    guard()
+    _insert_tab(direction)
+    # SendInput is global and cannot be undone; no retry. Only readbacks
+    # are polled. Abort if native focus reaches an unexpected third control.
+    deadline=time.monotonic()+.6
+    while True:
+        guard()
+        thread,focused=_tab_gui_focus(hwnd,pid)
+        if thread!=tid or focused not in {source[3],destination[3]}:
+            raise Rejected("Native Tab moved focus outside the exact expected controls. No retry.")
+        old_state=_tab_item(uia,module,source,hwnd,pid,geometry,tid)
+        new_state=_tab_item(uia,module,destination,hwnd,pid,geometry,tid)
+        if (focused==destination[3] and old_state is False and new_state is True
+                and _tab_focused_uia(uia,destination,pid)):
+            guard()
+            return
+        if time.monotonic()>=deadline:
+            raise Rejected("Native Tab did not show the exact independently verified focus transition. No retry.")
+        time.sleep(.015)
+
+
+def _tab_links(uia,module,controls,resolved,handles,hwnd,pid,geometry,guard):
+    """Map only exact real native adjacency; absent/ambiguous means no action."""
+    focused=[c for c in controls if c.focused is True]
+    if len(focused)!=1 or focused[0].role not in _TAB_ROLES:
+        return {}
+    source=resolved[focused[0].id][:3]+(handles[focused[0].id],)
+    links={}
+    for direction in ("forward","backward"):
+        guard()
+        try:
+            tid,current=_tab_gui_focus(hwnd,pid)
+            if (current!=source[3] or not _tab_item(uia,module,source,hwnd,pid,geometry,tid)
+                    or not _tab_focused_uia(uia,source,pid)):
+                return {}
+            next_handle=_tab_adjacent(hwnd,source[3],direction)
+            matching=[c for c in controls if c.id!=source[0].id and c.role in _TAB_ROLES
+                      and c.focused is False and next_handle and handles[c.id]==next_handle]
+            if len(matching)!=1:
+                continue
+            destination=resolved[matching[0].id][:3]+(next_handle,)
+            _tab_relation(uia,module,source,destination,hwnd,pid,geometry,direction)
+        except Rejected:
+            continue
+        links.setdefault(destination[0].id,{})[direction]=(source,destination)
+    guard()
+    return links
+
+
 def _perform(action, control, patterns, guard):
     if (action.kind not in control.capabilities or action.kind not in patterns or
         action.expected != EXPECTED.get(action.kind) or action.text or
         type(action.amount) is not int or action.amount != 1 or
-        (action.kind != "scroll" and action.direction)):
+        (action.kind not in {"scroll","tab_focus"} and action.direction)):
         raise Rejected("No verified native navigation pattern for this control.")
     pattern = patterns[action.kind]
     if action.kind in {"expand", "collapse"}:
@@ -333,6 +517,14 @@ def _perform(action, control, patterns, guard):
             raise Rejected("Physical click requires a verified stateful control.")
         guard()
         pattern(guard)
+    elif action.kind == "tab_focus":
+        source_id = (control.tab_forward_from if action.direction=="forward" else
+                     control.tab_backward_from if action.direction=="backward" else None)
+        if (control.role not in _TAB_ROLES or control.focused is not False
+                or not source_id or source_id==control.id):
+            raise Rejected("Native Tab requires exact observed adjacent structural controls.")
+        guard()
+        pattern(action.direction,guard)
     elif action.kind == "move":
         if control.pointer_here is not False:
             raise Rejected("Native cursor is already on the target or unknown.")
@@ -384,7 +576,7 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
         geometry, base_digest, _ = self._observe(uia, cancelled)
         root = uia.ElementFromHandle(hwnd)
         walker = uia.RawViewWalker
-        seen, controls, resolved = set(), [], {}
+        seen, controls, resolved, handles = set(), [], {}, {}
         known = self._known_navigation and _navigation_app(self.identity)
         structural_only = not known and self.requires_action_review
         allow = known or structural_only
@@ -447,6 +639,7 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
                 if uid in resolved:
                     raise Rejected("Ambiguous native control identity.")
                 resolved[uid] = (control, element, runtime, patterns)
+                handles[uid] = handle
             child = walker.GetFirstChildElement(element)
             while child:
                 visit(child, depth + 1)
@@ -455,10 +648,28 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
         if root.CurrentNativeWindowHandle != hwnd or root.CurrentProcessId != self.identity.pid:
             raise Rejected("Native navigation root identity changed.")
         visit(root, 0, True)
+        if known:
+            links=_tab_links(uia,module,controls,resolved,handles,hwnd,self.identity.pid,geometry,guard)
+            for index,control in enumerate(controls):
+                directions=links.get(control.id)
+                if not directions:
+                    continue
+                updated=replace(control,capabilities=control.capabilities+("tab_focus",),
+                    tab_forward_from=directions["forward"][0][0].id if "forward" in directions else None,
+                    tab_backward_from=directions["backward"][0][0].id if "backward" in directions else None)
+                _,element,runtime,patterns=resolved[control.id]
+                def step(direction,final_guard,options=directions):
+                    if direction not in options:
+                        raise Rejected("Native tab direction was not observed.")
+                    source,destination=options[direction]
+                    _tab_control(uia,module,source,destination,hwnd,self.identity.pid,geometry,direction,final_guard)
+                patterns["tab_focus"]=step
+                resolved[control.id]=(updated,element,runtime,patterns)
+                controls[index]=updated
         after_geometry, after_digest, _ = self._observe(uia, cancelled)
         if (geometry, base_digest) != (after_geometry, after_digest):
             raise Rejected("Native navigation tree changed during verification.")
-        digest = sha256(repr((base_digest, geometry, controls)).encode("utf-8")).hexdigest()
+        digest = sha256(repr((base_digest, geometry, controls, tuple(sorted(handles.items())))).encode("utf-8")).hexdigest()
         if execute is not None:
             action, observed = execute
             if digest != observed.state_digest or tuple(controls) != observed.controls or geometry[2:] != (observed.width, observed.height):
@@ -477,7 +688,7 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
                     or sem._label(element, element.CurrentControlType) != control.name):
                     raise Rejected("Native navigation control changed.")
                 native_handle = element.CurrentNativeWindowHandle
-                if type(native_handle) is not int or native_handle < 0 or (native_handle and (
+                if native_handle != handles[control.id] or type(native_handle) is not int or native_handle < 0 or (native_handle and (
                     not native.native.IsWindow(native_handle) or sem.checks._owner_pid(native_handle) != self.identity.pid
                     or native._Ancestor(native_handle,2) != hwnd)):
                     raise Rejected("Native navigation control window changed.")
