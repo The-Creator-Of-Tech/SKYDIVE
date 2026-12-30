@@ -1,0 +1,6 @@
+# Exact MIT upstream source and notices remain byte-identical on every host,
+# including Windows checkouts configured to convert line endings.
+third_party/freefall/LICENSE -text
+skydive_assist/vendor_freefall_audio/LICENSE -text
+skydive_assist/vendor_freefall_audio/vad.py -text
+skydive_assist/vendor_freefall_audio/utterance.py -text

@@ -4,6 +4,7 @@ import os
 import secrets
 import sys
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -146,9 +147,18 @@ class ManualActivityTests(unittest.TestCase):
         self.assertEqual(win.owner(hwnd),os.getpid())
         geometry=native._geometry(hwnd)
         x,y,w,h=geometry
-        first=(x+w//3,y+h//3)
-        second=(x+2*w//3,y+2*h//3)
+        candidates=((x+w//3,y+h//3),(x+2*w//3,y+2*h//3),(x+w//2,y+h//2))
+        self.assertEqual(len(set(candidates)),3,"Owned fixture needs distinct client points")
         desktop=tuple(native._SystemMetrics(metric) for metric in (76,77,78,79))
+        def cursor():
+            point=W.POINT()
+            self.assertTrue(native._GetCursorPos(C.byref(point)),"Actual native cursor readback unavailable")
+            return point.x,point.y
+        def await_cursor(target):
+            deadline=time.monotonic()+.6
+            while cursor()!=target and time.monotonic()<deadline:
+                time.sleep(.01)
+            return cursor()==target
         class GuiInfo(C.Structure):
             _fields_=[("size",W.DWORD),("flags",W.DWORD),("active",win.HWND),
                       ("focus",win.HWND),("capture",win.HWND),("menu",win.HWND),
@@ -161,7 +171,7 @@ class ManualActivityTests(unittest.TestCase):
         def scope(point=None):
             self.assertEqual(win.GetForegroundWindow(),hwnd)
             self.assertEqual(win.owner(hwnd),os.getpid())
-            self.assertEqual(native._geometry(hwnd),geometry)
+            self.assertTrue(native._geometry(hwnd)==geometry,"Owned client geometry changed")
             info=GuiInfo()
             info.size=C.sizeof(info)
             self.assertTrue(get_gui(tid,C.byref(info)))
@@ -169,53 +179,91 @@ class ManualActivityTests(unittest.TestCase):
             self.assertEqual(info.focus,hwnd)
             native._modifiers_released()
             if point is not None:
-                self.assertEqual(tuple(native._SystemMetrics(m) for m in (76,77,78,79)),desktop)
+                self.assertTrue(tuple(native._SystemMetrics(m) for m in (76,77,78,79))==desktop,
+                                "Owned virtual desktop changed")
                 hit=native._WindowFromPoint(W.POINT(*point))
                 self.assertTrue(hit)
                 self.assertEqual(native._Ancestor(hit,2),hwnd)
 
         cancelled=threading.Event()
         own_mouse,own_key,foreign=threading.Event(),threading.Event(),threading.Event()
+        counters={kind+"_"+field:0 for kind in ("mouse","keyboard")
+                  for field in ("seen","injected","marker","lower","own")}
+        counts_lock=threading.Lock()
         class ProbeGuard(ManualActivityGuard):
             def _physical(self,flags,injected_flag,extra=0):
-                # Test records only classification bits, not native event
+                # Test records only classification counters, not native event
                 # payload, pointer coordinates, keys, timestamps or raw tags.
-                if own_injected_event(flags,injected_flag,extra):
+                kind="keyboard" if injected_flag==0x10 else "mouse"
+                owned=own_injected_event(flags,injected_flag,extra)
+                with counts_lock:
+                    counters[kind+"_seen"]+=1
+                    counters[kind+"_injected"]+=int(bool(flags&injected_flag))
+                    counters[kind+"_marker"]+=int(extra==OUR_TAG)
+                    counters[kind+"_lower"]+=int(bool(flags&0x02))
+                    counters[kind+"_own"]+=int(owned)
+                if owned:
                     (own_key if injected_flag==0x10 else own_mouse).set()
                 elif flags & injected_flag and extra==0:
                     foreign.set()
                 super()._physical(flags,injected_flag,extra)
         guard=ProbeGuard(cancelled.set)
+        def diagnostic(target=None):
+            with counts_lock:
+                summary=" ".join(k+"="+str(v) for k,v in counters.items())
+            try:
+                at_target=str(cursor()==target) if target is not None else "not_checked"
+            except Exception:
+                at_target="unavailable"
+            return (summary+" cancelled="+str(cancelled.is_set())+
+                    " hook_available="+str(guard.available)+" cursor_at_target="+at_target)
         try:
-            self.assertTrue(guard.start(),"Actual input attribution hook unavailable")
-            self.assertFalse(cancelled.is_set(),"Unexpected input before owned test")
+            # Do not assume initial cursor position on the hosted desktop:
+            # choose two owned, distinct interior points before registration,
+            # then recheck current cursor immediately before input.
+            initial=cursor()
+            first=next(p for p in candidates if p!=initial)
+            second=next(p for p in candidates if p!=first)
             scope(first)
+            scope(second)
+            self.assertTrue(guard.start(),"Actual input attribution hook unavailable")
+            self.assertFalse(cancelled.is_set(),"Unexpected input before owned test "+diagnostic())
+            if cursor()==first:
+                first,second=second,first
+            scope(first)
+            self.assertTrue(cursor()!=first,"Owned synthetic move would not change cursor position")
             dx,dy=native._absolute_point(*first,desktop)
             move=(native._Input*1)(native._mouse(0xC001,dx,dy))
+            self.assertTrue(move[0].mouse.extra==OUR_TAG,"Owned native input marker missing before dispatch")
             self.assertEqual(native._SendInput(1,move,C.sizeof(native._Input)),1)
-            self.assertTrue(own_mouse.wait(1.5),"Actual own mouse provenance absent")
-            self.assertFalse(cancelled.is_set(),"Own mouse incorrectly stopped the task")
+            self.assertTrue(own_mouse.wait(1.5),"Actual own mouse provenance absent "+diagnostic(first))
+            self.assertTrue(await_cursor(first),"Actual owned mouse did not reach verified point "+diagnostic(first))
+            self.assertFalse(cancelled.is_set(),"Own mouse incorrectly stopped the task "+diagnostic(first))
             # Real paired key sequence into the exact blank owned root.
             scope()
             self.assertFalse(native._KeyState(0x09)&0x8000)
             keys=(native._Input*2)(native._keyboard(0x09),native._keyboard(0x09,flags=2))
+            self.assertTrue(all(key.keyboard.extra==OUR_TAG for key in keys),
+                            "Owned native keyboard marker missing before dispatch")
             sent=native._SendInput(2,keys,C.sizeof(native._Input))
             if sent==1:
                 release=(native._Input*1)(native._keyboard(0x09,flags=2))
                 self.assertEqual(native._SendInput(1,release,C.sizeof(native._Input)),1,
                                  "Owned fixture partial key release failed")
             self.assertEqual(sent,2)
-            self.assertTrue(own_key.wait(1.5),"Actual own keyboard provenance absent")
-            self.assertFalse(cancelled.is_set(),"Own keyboard incorrectly stopped the task")
+            self.assertTrue(own_key.wait(1.5),"Actual own keyboard provenance absent "+diagnostic(first))
+            self.assertFalse(cancelled.is_set(),"Own keyboard incorrectly stopped the task "+diagnostic(first))
             scope(second)
+            self.assertTrue(cursor()!=second,"Owned foreign synthetic move would not change cursor position")
             dx,dy=native._absolute_point(*second,desktop)
             event=native._mouse(0xC001,dx,dy)
             # Test-only nonlocal attribution; no product route exposes this.
             event.mouse.extra=0
             unknown=(native._Input*1)(event)
             self.assertEqual(native._SendInput(1,unknown,C.sizeof(native._Input)),1)
-            self.assertTrue(foreign.wait(1.5),"Actual unknown injected event not seen")
-            self.assertTrue(cancelled.wait(1.5),"Unknown injected event did not cancel")
+            self.assertTrue(foreign.wait(1.5),"Actual unknown injected event not seen "+diagnostic(second))
+            self.assertTrue(cancelled.wait(1.5),"Unknown injected event did not cancel "+diagnostic(second))
+            self.assertTrue(await_cursor(second),"Actual owned foreign mouse did not reach verified point "+diagnostic(second))
         finally:
             guard.close()
         self.assertFalse(guard.available)
