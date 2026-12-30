@@ -3,7 +3,7 @@ from dataclasses import replace
 import unittest
 from skydive_assist.control_session import (ControlSession, ActionEvidence, VisibleLink, BackEvidence,
                                             OrganicResult,OrganicRankEvidence,DirectSaveEvidence,SelectedTargetGrant,SelectedSummarySaveEvidence,
-                                            UnifiedSessionAuthority,UnifiedSwitchPermit,UnifiedRoutedCommand)
+                                            UnifiedSessionAuthority,UnifiedSwitchPermit,UnifiedRoutedCommand,RetainedComparisonResult)
 from skydive_assist.workspace_output import WorkspaceEvidence
 from skydive_assist.session import Rejected
 
@@ -1025,12 +1025,12 @@ class ControlSessionTests(unittest.TestCase):
         self.assertEqual(self.session.remaining_actions,0)
         with self.assertRaises(Rejected):self.command("Switch to current window")
 
-    def _set_export_ready(self,aliases=("current window","pinned window 1")):
+    def _set_export_ready(self,aliases=("current window","pinned window 1"),comparison=False):
         targets,grants=self._numbered_set_ready(4)
         self.session=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,
             selected_structural=True,selected_targets=grants,active_selected_alias="current window",max_actions=16,
             max_commands=20,clock=self.clock,selected_structural_direct_save=True,selected_summary_aliases=aliases,
-            output_folder=r"C:\Users\Owner\Desktop",workspace_identity="local-root")
+            output_folder=r"C:\Users\Owner\Desktop",workspace_identity="local-root",allow_retained_comparison=comparison)
         return targets,grants
 
     def _export_switch(self,targets,destination):
@@ -1101,12 +1101,69 @@ class ControlSessionTests(unittest.TestCase):
         self.session.invalidate_selected_summary()
         self.assertFalse(self.session._selected_summaries)
 
-    def _combined_ready(self):
-        targets,grants=self._set_export_ready()
+    def _combined_ready(self,comparison=False):
+        targets,grants=self._set_export_ready(comparison=comparison)
         self._retain_selected_summary(targets["current window"],"Current retained text")
         self._export_switch(targets,"pinned window 1")
         self._retain_selected_summary(targets["pinned window 1"],"Pinned retained text")
         return targets
+
+    def test_retained_comparison_explicit_consent_raw_source_hash_typed_result_and_no_export_authority(self):
+        targets,grants=self._set_export_ready(comparison=True)
+        first="Current line\r\nSecond line"
+        self._retain_selected_summary(targets["current window"],first)
+        self._export_switch(targets,"pinned window 1")
+        active=targets["pinned window 1"];second="Pinned retained text"
+        self._retain_selected_summary(active,second)
+        c=self.command("Compare all retained summaries")
+        self.assertTrue(c.read_only and c.compare_retained_only)
+        before=active.observe()
+        with self.assertRaises(Rejected):self.session.reserve_read_only(c,target_identity=active.identity,observation=before)
+        budget=self.session.remaining_actions
+        request=self.session.reserve_retained_comparison(c,target_identity=active.identity,observation=before)
+        self.assertEqual(self.session.remaining_actions,budget-1)
+        self.assertEqual(tuple((s.alias,s.text,s.sha256) for s in request.sources),(("pinned window 1",second,digest(second)),("current window",first,digest(first))))
+        self.assertTrue(self.session.retained_comparison_current(c,request))
+        self.assertIsNone(self.session.save_command_path(c))
+        with self.assertRaises(Rejected):self.session.authorize(c,"direct_save","workspace",target_verified=True,workspace_identity="local-root")
+        self.clock.now+=.01
+        result=RetainedComparisonResult(tuple(s.alias for s in request.sources),"Model comparison", "Unverified earlier snapshots")
+        self.assertTrue(self.session.finish_retained_comparison(c,request,before,active.observe(),result))
+        self.assertFalse(self.session.retained_comparison_current(c,request))
+        self.session.end_addressed_turn(c)
+        self.assertEqual(self.session.summary_text,second)
+        self._export_switch(targets,"current window")
+        self.assertEqual(self.session.summary_text,first)
+
+    def test_retained_comparison_default_off_missing_sources_unapproved_alias_and_mixed_rejected(self):
+        self._combined_ready()
+        with self.assertRaises(Rejected):self.command("Compare retained summaries")
+        targets,grants=self._set_export_ready(comparison=True)
+        self._retain_selected_summary(targets["current window"])
+        with self.assertRaises(Rejected):self.command("Compare retained summaries")
+        targets=self._combined_ready(comparison=True)
+        with self.assertRaises(Rejected):self.command("Compare retained summaries and save report.txt")
+        targets=self._combined_ready(comparison=True)
+        self._export_switch(targets,"pinned window 3")
+        with self.assertRaises(Rejected):self.command("Compare retained summaries")
+        with self.assertRaises(Rejected):self._set_export_ready(aliases=("current window",),comparison=True)
+
+    def test_retained_comparison_fails_closed_on_stale_revoked_changed_ledger_or_wrong_result(self):
+        for variant in ("stale","revoked","changed-ledger","wrong-alias","oversize","same-tick","reserve-tick"):
+            with self.subTest(variant=variant):
+                targets=self._combined_ready(comparison=True);active=targets["pinned window 1"]
+                c=self.command("Compare retained summaries");before=active.observe()
+                if variant=="reserve-tick":self.clock.now+=.01
+                request=self.session.reserve_retained_comparison(c,target_identity=active.identity,observation=before)
+                if variant=="stale":self.clock.now+=20
+                elif variant=="revoked":self.session.invalidate_selected_summary()
+                elif variant=="changed-ledger":self.session._selected_summaries.pop("current window")
+                elif variant not in ("same-tick","reserve-tick"):self.clock.now+=.01
+                aliases=tuple(s.alias for s in request.sources)
+                result=RetainedComparisonResult(tuple(reversed(aliases)) if variant=="wrong-alias" else aliases,
+                    "x"*1201 if variant=="oversize" else "Comparison", "Uncertain")
+                with self.assertRaises(Rejected):self.session.finish_retained_comparison(c,request,before,active.observe(),result)
+                self.assertIsNone(self.session.summary_text)
 
     def test_combined_export_exact_labelled_snapshot_one_file_and_no_source_substitution(self):
         targets=self._combined_ready();active=targets["pinned window 1"]

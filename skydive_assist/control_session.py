@@ -71,6 +71,7 @@ class ControlCommand:
     selected_switch_alias: str | None = None
     selected_summary_only: bool = False
     combined_summary_save: bool = False
+    compare_retained_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,29 @@ class _CombinedSummarySnapshot:
     text: str = field(repr=False)
     digest: str = field(repr=False)
     active_captured_at: float
+
+
+@dataclass(frozen=True)
+class RetainedComparisonSource:
+    alias: str
+    text: str = field(repr=False)
+    sha256: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class RetainedComparisonRequest:
+    sources: tuple[RetainedComparisonSource,...] = field(repr=False)
+    token: str = field(repr=False)
+    active_alias: str
+    reserved_at: float
+    cancel: threading.Event = field(repr=False,compare=False)
+
+
+@dataclass(frozen=True)
+class RetainedComparisonResult:
+    aliases: tuple[str,...]
+    comparison: str = field(repr=False)
+    uncertainty: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -342,6 +366,13 @@ def _combined_named_summary(text):
     value=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",value,flags=re.I)
     match=re.fullmatch(r"save\s+combined\s+retained\s+summaries\s+directly\s+as\s+"+_FILENAME+r"[.!]?",value,re.I)
     return _validated_filename(match.group("stem")) if match is not None else None
+
+
+def _compare_retained_request(text):
+    if not _plain(text,MAX_TRANSCRIPT,multiline=True):return False
+    n=_norm(_addressed_text(text)).strip(" .!")
+    n=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",n)
+    return n in ("compare retained summaries","compare all retained summaries")
 
 
 def _save_word(text):
@@ -1152,6 +1183,7 @@ class ControlSession:
                  workspace_identity=None, selected_targets=(), active_selected_alias=None,
                  selected_structural_direct_save=False, selected_summary_source=None,
                  selected_summary_aliases=(),
+                 allow_retained_comparison=False,
                  selected_route_identity=None,
                  authority=None, lane=None,
                  clock=time.monotonic):
@@ -1168,6 +1200,9 @@ class ControlSession:
                                        not _plain(workspace_identity,256))) or
                 type(selected_structural_direct_save) is not bool or
                 type(selected_summary_aliases) is not tuple or
+                type(allow_retained_comparison) is not bool or
+                (allow_retained_comparison and (not selected_structural_direct_save or not selected_targets or
+                    len(selected_summary_aliases)<2 or not allow_provider_frames)) or
                 any(type(alias) is not str for alias in selected_summary_aliases) or
                 len(set(selected_summary_aliases))!=len(selected_summary_aliases) or
                 (selected_structural_direct_save and (direct_file_save or not selected_structural or approved_apps or approved_hosts or
@@ -1227,9 +1262,14 @@ class ControlSession:
         self._selected_route_identity=selected_route_identity if selected_route_identity is not None else (
             selected_summary_source.identity if selected_summary_source is not None else None)
         self._selected_summary_aliases=selected_summary_aliases
+        self._allow_retained_comparison=allow_retained_comparison
         self._selected_summaries={}
         self._combined_snapshot=None
         self._combined_command=None
+        self._comparison_snapshot=None
+        self._comparison_command=None
+        self._comparison_request=None
+        self._comparison_before=None
         self._selected_summary_pending=None
         self._selected_save_started=None
         self._workspace_identity=workspace_identity
@@ -1308,6 +1348,8 @@ class ControlSession:
             return self._selected_grant(self._selected_active) if self.paired_selected and self._selected_active in self._selected_summary_aliases else self._selected_summary_source
     @property
     def selected_summary_aliases(self):return self._selected_summary_aliases
+    @property
+    def allow_retained_comparison(self):return self._allow_retained_comparison
     @property
     def selected_route_identity(self):return self._selected_route_identity
     @property
@@ -1441,6 +1483,60 @@ class ControlSession:
             return (snapshot.token,snapshot.text,snapshot.digest,snapshot.active_captured_at) if snapshot is not None else None
         return self._selected_summary if self.selected_structural_direct_save else self._summary
 
+    def _current_comparison_snapshot(self,command):
+        snapshot=self._comparison_snapshot
+        if (type(command) is not ControlCommand or not command.compare_retained_only or not self.allow_retained_comparison or
+                self._comparison_command is not command or not self._current_locked(command) or snapshot is None or
+                snapshot.active_alias!=self._selected_active or self.selected_summary_source is None or
+                snapshot.records!=self._combined_records()):return None
+        return snapshot
+
+    def reserve_retained_comparison(self,command,*,target_identity,observation):
+        """One separately consented text-only snapshot request; no native authority."""
+        with self._lock:
+            snapshot=self._current_comparison_snapshot(command)
+            source=self.selected_summary_source
+            if (snapshot is None or source is None or self._comparison_request is not None or
+                    self._observation_reserved or self._pending is not None or self._actions>=self.max_actions or
+                    target_identity!=source.identity or not self._selected_summary_matches(observation) or
+                    observation.captured_at<max(command.issued_at,snapshot.active_captured_at)):
+                if type(command) is ControlCommand and command is self._command and command.compare_retained_only:self.invalidate_selected_summary()
+                raise Rejected("No current exact separately consented retained comparison source.")
+            sources=tuple(RetainedComparisonSource(alias,text,sha256(text.encode("utf-8")).hexdigest())
+                          for alias,_,text,_,_ in snapshot.records)
+            request=RetainedComparisonRequest(sources,snapshot.token,snapshot.active_alias,self._clock(),command.cancel)
+            self._comparison_before=observation;self._comparison_request=request
+            self._actions+=1;self._observation_reserved=True
+            return request
+
+    def retained_comparison_current(self,command,request):
+        with self._lock:
+            snapshot=self._current_comparison_snapshot(command)
+            valid=(type(request) is RetainedComparisonRequest and self._comparison_request is request and snapshot is not None and
+                   request.token==snapshot.token and request.active_alias==self._selected_active and not request.cancel.is_set() and
+                   request.sources==tuple(RetainedComparisonSource(alias,text,sha256(text.encode("utf-8")).hexdigest())
+                                          for alias,_,text,_,_ in snapshot.records))
+            if not valid and type(request) is RetainedComparisonRequest and self._comparison_request is request:self.invalidate_selected_summary()
+            return valid
+
+    def finish_retained_comparison(self,command,request,before,after,result):
+        """Accept exactly typed model comparison after fresh same-source proof.
+
+        No source receipt or exportable summary is created from model output.
+        """
+        with self._lock:
+            if (not self.retained_comparison_current(command,request) or self._comparison_before is not before or
+                    not self._selected_summary_matches(before) or not self._selected_summary_matches(after) or
+                    before.revision==after.revision or after.captured_at<=before.captured_at or after.captured_at<=request.reserved_at or
+                    type(result) is not RetainedComparisonResult or type(result.aliases) is not tuple or
+                    result.aliases!=tuple(source.alias for source in request.sources) or
+                    not _plain(result.comparison,1200,multiline=True) or not _plain(result.uncertainty,400,multiline=True)):
+                if type(request) is RetainedComparisonRequest and self._comparison_request is request:self.invalidate_selected_summary()
+                raise Rejected("Retained comparison result/source did not independently verify.")
+            self._comparison_request=None;self._comparison_before=None
+            self._comparison_snapshot=None;self._comparison_command=None
+            return True
+
     def invalidate_selected_summary(self):
         """Manual takeover/source loss or uncertain safety invalidates export."""
         with self._lock:
@@ -1463,6 +1559,11 @@ class ControlSession:
         self._selected_save_started=None
         self._combined_snapshot=None
         self._combined_command=None
+        if self._comparison_request is not None:self._selected_summaries.clear()
+        self._comparison_snapshot=None
+        self._comparison_command=None
+        self._comparison_request=None
+        self._comparison_before=None
         if self._selected_switch_pending is not None or self._selected_step_pending is not None:
             # A focus transition or native action may have been dispatched.
             # The exact retained selected-window state cannot silently recover.
@@ -1739,7 +1840,7 @@ class ControlSession:
         """Consume one selected-app description step; never native authority."""
         with self._lock:
             if (not self.selected_structural or not self.allow_provider_frames or
-                    not self._current_locked(command) or not command.read_only or command.ordinal_only or command.reference_only or self._observation_reserved or
+                    not self._current_locked(command) or not command.read_only or command.compare_retained_only or command.ordinal_only or command.reference_only or self._observation_reserved or
                     command.search_query is not None or self._pending is not None or
                     self._actions >= self.max_actions):
                 raise Rejected("No current selected read-only observation budget.")
@@ -1863,6 +1964,7 @@ class ControlSession:
             if self.selected_structural_direct_save and (not isinstance(transcript,str) or
                     (_direct_named_summary(_addressed_text(transcript)) is None and
                      _combined_named_summary(_addressed_text(transcript)) is None and
+                     not _compare_retained_request(_addressed_text(transcript)) and
                      _selected_switch_request(_addressed_text(transcript)) is None and mapped_alias is None)):
                 self._selected_summary=None
             if (not self._live() or (not routed and self._commands>=self.max_commands) or self._actions>=self.max_actions or
@@ -1893,7 +1995,13 @@ class ControlSession:
             selected_summary_only=self.selected_structural_direct_save and _selected_summary_request(interpreted)
             if selected_summary_only and self.selected_summary_source is None:
                 raise Rejected("This exact reviewed window has no explicit summary-export consent.")
-            read_only=teaching_only or selected_summary_only or _read_only_request(interpreted)
+            compare_retained_only=_compare_retained_request(interpreted)
+            comparison_snapshot=None
+            if compare_retained_only:
+                if self.allow_retained_comparison:comparison_snapshot=self._create_combined_snapshot()
+                if comparison_snapshot is None:
+                    raise Rejected("Retained comparison requires separate explicit provider consent and at least two retained selected sources including the exact active source.")
+            read_only=teaching_only or selected_summary_only or compare_retained_only or _read_only_request(interpreted)
             back_only=_back_request(interpreted)
             direct_query=_direct_search_query(interpreted)
             correction_query=_correction_query(interpreted)
@@ -1970,11 +2078,13 @@ class ControlSession:
                 output_name=output_name,requested_rank=requested_rank,direct_app=direct_app,direct_app_mode=direct_app_mode,
                 save_only=save_only,summary_save=summary_save,direct_file_save=direct_save,
                 selected_switch_alias=selected_switch_alias,selected_summary_only=selected_summary_only,
-                combined_summary_save=combined_snapshot is not None)
+                combined_summary_save=combined_snapshot is not None,compare_retained_only=compare_retained_only)
             self._command=command
             self._voice_current=voice_current
             if combined_snapshot is not None:
                 self._combined_snapshot=combined_snapshot;self._combined_command=command
+            if comparison_snapshot is not None:
+                self._comparison_snapshot=comparison_snapshot;self._comparison_command=command
             return command
 
     @staticmethod

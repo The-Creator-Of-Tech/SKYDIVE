@@ -395,7 +395,10 @@ class ConcurrentDesktopController(DesktopController):
             selected_summary_source=None
             selected_export=getattr(choices,"selected_structural_direct_save",False)
             export_aliases=getattr(choices,"selected_structural_export_aliases",())
+            comparison=getattr(choices,"allow_retained_comparison",False)
             if type(export_aliases) is not tuple:raise Rejected("CONTROL: Exact explicit selected summary alias consent required.")
+            if type(comparison) is not bool or (comparison and (selected_export is not True or len(export_aliases)<2)):
+                raise Rejected("CONTROL: Separate explicit retained-summary comparison consent requires at least two export sources.")
             if selected_export:
                 export_set=(getattr(choices,"selected_structural_pair",False) or getattr(choices,"selected_structural_set",False))
                 if selected_export is not True or not eligible() or (export_set and (not export_aliases or not set_eligible())) or (not export_set and export_aliases):
@@ -457,6 +460,7 @@ class ConcurrentDesktopController(DesktopController):
                     selected_route_identity=None if selected_targets else target.identity,
                     active_selected_alias="current window" if selected_targets else None,
                     selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source,selected_summary_aliases=export_aliases,
+                    allow_retained_comparison=comparison,
                     workspace_identity=direct_output.identity_key if direct_output is not None and selected_export else None,
                     authority=authority,lane="selected")
                 browser_runner=ControlRunner(browser_scope,output_path=None if selected_export else choices.output_path,
@@ -488,7 +492,8 @@ class ConcurrentDesktopController(DesktopController):
                     direct_file_save=getattr(choices,"direct_file_save",False),
                     workspace_identity=direct_output.identity_key if direct_output is not None else None,
                     selected_targets=selected_targets,active_selected_alias="current window" if selected_targets else None,
-                    selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source,selected_summary_aliases=export_aliases)
+                    selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source,selected_summary_aliases=export_aliases,
+                    allow_retained_comparison=comparison)
                 if choices.selected_structural:
                     if not eligible():
                         scope.close()

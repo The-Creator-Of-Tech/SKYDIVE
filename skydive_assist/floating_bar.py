@@ -111,12 +111,13 @@ def _control_display_text(value, limit, *, multiline=False):
 
 def _control_result_text(explanation=None, source=None, choices=()):
     """Return local-only display text; reject malformed or oversized inputs."""
-    if source == "Selected app":
+    if source in ("Selected app", "Retained snapshots"):
         label = source
     else:
         from .public_browser import _public_host
         label = source if type(source) is str and _public_host(source) else None
-    if label is None or type(choices) is not tuple or len(choices) > MAX_CONTROL_CHOICES:
+    if (label is None or type(choices) is not tuple or len(choices) > MAX_CONTROL_CHOICES
+            or (source == "Retained snapshots" and choices)):
         return None
     if explanation is not None:
         explanation = _control_display_text(explanation, MAX_CONTROL_RESULT, multiline=True)
@@ -126,7 +127,9 @@ def _control_result_text(explanation=None, source=None, choices=()):
     if any(title is None for title in titles) or not (explanation or titles):
         return None
     sections = ["Source: " + label,
-                "Observed-screen context only. AI interpretation may be incomplete. Not proof of an action or a spoken reply."]
+                ("Earlier model-generated text snapshots only. Inactive content may have changed; this is not factual or live-screen verification."
+                 if source == "Retained snapshots" else
+                 "Observed-screen context only. AI interpretation may be incomplete. Not proof of an action or a spoken reply.")]
     if explanation:
         sections.append(explanation)
     if titles:

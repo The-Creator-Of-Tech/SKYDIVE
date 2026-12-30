@@ -13,7 +13,7 @@ from .session import Rejected
 
 
 class StructuralControlPairRunner:
-    def __init__(self,scope,pinned,current,*,switch_foreground,planner=None,explainer=None,additional_pins=(),direct_output=None):
+    def __init__(self,scope,pinned,current,*,switch_foreground,planner=None,explainer=None,comparator=None,additional_pins=(),direct_output=None):
         if type(additional_pins) is not tuple or not 0<=len(additional_pins)<=2:
             raise Rejected("Only one to three exact reviewed pins are supported.")
         pins=(pinned,)+additional_pins
@@ -25,6 +25,7 @@ class StructuralControlPairRunner:
         self.direct_output=direct_output
         if planner is not None:options["planner"]=planner
         if explainer is not None:options["explainer"]=explainer
+        if comparator is not None:options["comparator"]=comparator
         self.scope=scope
         self._children={}
         for alias,pair in entries:

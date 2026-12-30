@@ -48,6 +48,7 @@ class ControlSessionChoices:
     selected_structural_export_aliases: tuple[str,...] = ()
     unified_live_browser_frames: bool = False
     unified_live_selected_frames: bool = False
+    allow_retained_comparison: bool = False
 
     @property
     def max_tasks(self):
@@ -119,14 +120,15 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   selected_structural_direct_save=False, unified_control=False,
                   unified_selected_frames=False, unified_browser_frames=False,
                   selected_structural_export_aliases=(),
-                  unified_live_browser_frames=False, unified_live_selected_frames=False):
+                  unified_live_browser_frames=False, unified_live_selected_frames=False,
+                  allow_retained_comparison=False):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
     public network eligibility, provider authorization or native scope.
     """
     if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply, direct_file_save, selected_structural_pair, selected_structural_set, selected_structural_direct_save, unified_control,
-                unified_selected_frames, unified_browser_frames, unified_live_browser_frames, unified_live_selected_frames)):
+                unified_selected_frames, unified_browser_frames, unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison)):
         raise Rejected("Invalid authorization choices.")
     if unified_control:
         if not (chrome and selected_structural and frames and unified_selected_frames and unified_browser_frames
@@ -163,6 +165,10 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
             raise Rejected("Explicitly select at least one distinct reviewed window alias for export.")
     elif selected_structural_export_aliases:
         raise Rejected("Per-window export aliases are only for an explicitly approved multi-window export scope.")
+    if allow_retained_comparison and (not selected_structural_direct_save
+            or not (selected_structural_pair or selected_structural_set)
+            or len(selected_structural_export_aliases)<2):
+        raise Rejected("Retained summary comparison requires explicit export consent for at least two reviewed aliases.")
     if selected_structural_pair and selected_structural_set:
         raise Rejected("Choose one exact reviewed window set, not both pair and larger set.")
     if selected_structural_pair:
@@ -235,7 +241,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  output_folder, direct_file_save, selected_structural_pair,
                                  selected_structural_set, selected_structural_direct_save, unified_control,
                                  unified_selected_frames, unified_browser_frames, selected_structural_export_aliases,
-                                 unified_live_browser_frames, unified_live_selected_frames)
+                                 unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison)
 
 
 def _eligible_label(label):
@@ -430,6 +436,8 @@ def review_control_session(parent, *, initial_directory=None,
     label("Off by default. Direct mode requires approved public Chrome frame consent and an explicitly chosen dedicated local folder, with Notepad excluded. Say Save summary directly as learning notes.txt. Creates one new named text file directly from the verified retained summary; no editor fallback, model-chosen filename, overwrite or other file access.")
     structural_direct_choice=None
     export_alias_controls={}
+    retained_comparison=tk.BooleanVar(master=dialog,value=False)
+    comparison_choice=None
     if _eligible_label(selected_structural_label):
         structural_direct_choice=ttk.Checkbutton(body,variable=structural_direct,
             text="Optional direct visible-content summary from this exact reviewed app")
@@ -449,6 +457,12 @@ def review_control_session(parent, *, initial_directory=None,
                 check.pack(anchor="w")
                 check.state(["disabled"])
                 export_alias_controls[alias]=(approved,check)
+        if export_alias_controls:
+            comparison_choice=ttk.Checkbutton(body,variable=retained_comparison,
+                text="Allow explicit comparison of retained summaries from approved sources")
+            comparison_choice.pack(anchor="w")
+            comparison_choice.state(["disabled"])
+            label("Off by default; requires at least two independently selected export sources. Say Compare retained summaries to send the exact previously retained AI-generated text snapshots from approved sources together to Gemini. No new inactive pixels, raw windows, native IDs, native action or file output. This is a comparison of retained text, not live fact verification. No automatic comparison; combined local file export is separate and sends no additional provider request.")
     exact_mode_choice=ttk.Radiobutton(body,text="Choose the exact new filename now (default)",
                     variable=output_mode,value="exact")
     exact_mode_choice.pack(anchor="w")
@@ -500,6 +514,7 @@ def review_control_session(parent, *, initial_directory=None,
     changing_output=[False]
     export_shape=[(False,False)]
     def clear_export_aliases():
+        retained_comparison.set(False)
         for approved,_widget in export_alias_controls.values():
             approved.set(False)
 
@@ -536,6 +551,12 @@ def review_control_session(parent, *, initial_directory=None,
                     approved.set(False)
             selected_export_ready=(structural_direct_eligible and structural_direct.get()
                 and (not is_multi or any(approved.get() for approved,_ in export_alias_controls.values())))
+            comparison_eligible=(selected_export_ready and is_multi
+                and sum(bool(approved.get()) for approved,_ in export_alias_controls.values())>=2)
+            if comparison_choice is not None:
+                comparison_choice.state(["!disabled"] if comparison_eligible else ["disabled"])
+            if not comparison_eligible:
+                retained_comparison.set(False)
             is_direct=direct_file.get() or structural_direct.get()
             if is_direct:
                 notepad.set(False)
@@ -569,8 +590,11 @@ def review_control_session(parent, *, initial_directory=None,
             clear_export_aliases()
             direct_changed()
         structural_direct_choice.configure(command=select_structural_direct)
+    def alias_changed():
+        retained_comparison.set(False)
+        direct_changed()
     for approved,widget in export_alias_controls.values():
-        widget.configure(command=direct_changed)
+        widget.configure(command=alias_changed)
     for variable in (output_mode,notepad,chrome,frames,structural,structural_pair,structural_set,unified):
         variable.trace_add("write",output_mode_changed)
     output_mode_changed()
@@ -780,6 +804,7 @@ def review_control_session(parent, *, initial_directory=None,
                                   direct_file_save=direct_file.get(),
                                   selected_structural_direct_save=structural_direct.get(),
                                   selected_structural_export_aliases=tuple(alias for alias,(approved,_widget) in export_alias_controls.items() if approved.get()),
+                                  allow_retained_comparison=retained_comparison.get(),
                                   unified_control=unified.get(),
                                   unified_selected_frames=unified_selected.get(),
                                   unified_browser_frames=unified_browser.get(),

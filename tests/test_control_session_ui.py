@@ -304,6 +304,24 @@ class LocalChoicesTests(unittest.TestCase):
             self.choices(**dict(unified,direct_file_save=True),
                          selected_structural_export_aliases=("pinned window 2",))
 
+    def test_retained_comparison_consent_requires_at_least_two_exact_export_aliases(self):
+        opts=dict(chrome=False,notepad=False,output_path=None,output_folder=r"C:\Test\Output",
+                  folder_check=lambda _:True,selected_structural=True,selected_structural_label="Reader",
+                  selected_structural_pair=True,pinned_structural_label="Clock",
+                  selected_structural_direct_save=True)
+        aliases=("current window","pinned window")
+        self.assertFalse(self.choices(**opts,selected_structural_export_aliases=aliases).allow_retained_comparison)
+        self.assertTrue(self.choices(**opts,selected_structural_export_aliases=aliases,
+                                     allow_retained_comparison=True).allow_retained_comparison)
+        for invalid in ((),("current window",),("current window","current window"),("invalid","current window")):
+            with self.subTest(invalid=invalid),self.assertRaises(Rejected):
+                self.choices(**opts,selected_structural_export_aliases=invalid,allow_retained_comparison=True)
+        with self.assertRaises(Rejected):
+            self.choices(**opts,selected_structural_export_aliases=aliases,allow_retained_comparison=1)
+        with self.assertRaises(Rejected):
+            self.choices(**dict(opts,selected_structural_pair=False,pinned_structural_label=None),
+                         allow_retained_comparison=True)
+
     def test_unified_active_lane_stream_separate_permissions_and_shared_limit(self):
         opts=dict(unified_control=True,selected_structural=True,selected_structural_label="Reviewed Reader",
                   unified_browser_frames=True,unified_selected_frames=True,
@@ -536,6 +554,16 @@ class ActualConsentModalTests(unittest.TestCase):
             self.assertIn("selected",pinned_export.state())
             self.assertNotIn("disabled",folder.state())
             self.assertIn("disabled",live.state())
+            compare=find(ttk.Checkbutton,"Allow explicit comparison of retained summaries")
+            self.assertIn("disabled",compare.state())
+            current_export.invoke()
+            self.assertNotIn("disabled",compare.state())
+            self.assertNotIn("selected",compare.state())
+            compare.invoke()
+            self.assertIn("selected",compare.state())
+            current_export.invoke()
+            self.assertIn("disabled",compare.state())
+            self.assertNotIn("selected",compare.state())
             pair.invoke()
             self.assertNotIn("selected",direct.state())
             self.assertNotIn("selected",pinned_export.state())

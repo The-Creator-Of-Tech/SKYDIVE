@@ -417,7 +417,24 @@ changed. The active source is independently checked again before and after
 the exclusive native new-file create/readback. The exact immutable retained
 ledger and body are tied to the one-use shared output permit. No inactive
 window recapture, provider call, cross-lane source transfer or overwrite;
-no semantic comparison is performed.
+the local combined file performs no semantic comparison.
+
+A separate default-off retained-comparison consent is available only with at
+least two explicitly export-consented selected aliases. Deliberately say
+`Compare retained summaries` after retaining at least two eligible sources,
+including the current one. The local request binds the exact immutable
+ledger, source IDs and active reviewed state to a one-use shared budget.
+Only the stable reviewed alias IDs and their exact previously generated
+summary texts are sent together to the fixed Gemini endpoint; no pixels,
+inactive recapture, native IDs, paths, hashes, tools or action requests.
+A bounded structured response must reference exactly the supplied source IDs
+and include uncertainty; active state and source ledger are independently
+rechecked after the response. The Result panel labels the output as earlier
+model-generated snapshots, not current inactive content or verified facts.
+No native action, file output, automatic follow-up, or comparison retention
+for export; subsequent local summary saves still use the original source
+receipts. Provider interruption or source drift rejects the result. This
+is a read-only model comparison, not a general compound autonomous task.
 
 The single-app form has no numbered aliases:
 

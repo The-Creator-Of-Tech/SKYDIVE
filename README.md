@@ -199,6 +199,12 @@ as learning notes.txt” to create a single source-labelled local document of
 all retained eligible snapshots. No inactive capture, new model request,
 semantic comparison, overwrite or automatic export. Inactive content may
 have changed; verified file bytes do not verify model-generated facts.
+Optional, separately unchecked retained-comparison consent allows an exact
+addressed “Compare retained summaries” to send only those approved retained
+source IDs and model-generated texts to Gemini together. The result is a
+read-only labelled comparison with uncertainty, not current inactive pixels,
+verified facts, native action or a new file; the local combined export remains
+separate.
 
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See

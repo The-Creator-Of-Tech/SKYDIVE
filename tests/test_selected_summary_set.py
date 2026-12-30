@@ -37,10 +37,10 @@ class SelectedSummarySetTests(unittest.TestCase):
         self.addCleanup(output.close)
         return output,backend
 
-    def setup_runner(self,output,*,unified=False,named=False):
+    def setup_runner(self,output,*,unified=False,named=False,compare=False,comparator_hook=None,comparator_impl=None):
         aliases=("pinned window 1","pinned window 2","pinned window 3","current window")
         self.targets={};entries=[];self.focused=104;self.requests=[];self.switches=[];self.revision=0
-        self.cancel=threading.Event()
+        self.cancel=threading.Event();self.comparisons=[]
         for i,alias in enumerate(aliases,1):
             t=NativeBoundary(time.monotonic)
             t.identity=replace(t.identity,hwnd=100+i,pid=200+i,executable=r"C:\Windows\System32\notepad.exe",window_class="Notepad")
@@ -52,6 +52,7 @@ class SelectedSummarySetTests(unittest.TestCase):
             frame=t.observe();self.targets[alias]=t;entries.append((alias,t,frame))
         self.authority=UnifiedSessionAuthority(authorized=True,max_actions=25,max_commands=20) if unified else None
         authority_options=dict(authority=self.authority,lane="selected") if unified else {}
+        if compare:authority_options["allow_retained_comparison"]=True
         self.scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,
             selected_structural=True,selected_targets=tuple(SelectedTargetGrant(a,t.identity,f.state_digest,sha256(f.png).hexdigest()) for a,t,f in entries),
             active_selected_alias="current window",selected_structural_direct_save=True,
@@ -66,8 +67,17 @@ class SelectedSummarySetTests(unittest.TestCase):
             return SemanticExplanation((f"Summary source {frame.identity.hwnd} • अभ्यास" if objective.startswith("Summarize") else f"Explanation {frame.identity.hwnd}"),None)
         pins=tuple((t,f) for _,t,f in entries[:3]);current=(entries[-1][1],entries[-1][2])
         p=patch("skydive_assist.control_structural.AgentNativeTarget",NativeBoundary);p.start();self.addCleanup(p.stop)
+        comparison_options={}
+        if compare:
+            def comparator(request,*,remote_consent,guard_ok):
+                from skydive_assist.control_session import RetainedComparisonResult
+                self.assertTrue(remote_consent);self.assertTrue(guard_ok())
+                self.comparisons.append(tuple((s.alias,s.text,s.sha256) for s in request.sources))
+                if comparator_hook is not None:return comparator_hook(request)
+                return RetainedComparisonResult(tuple(s.alias for s in request.sources),"Synthetic comparison only.","Different earlier snapshots; facts not verified.")
+            comparison_options["comparator"]=comparator_impl if comparator_impl is not None else comparator
         self.runner=StructuralControlPairRunner(self.scope,pins[0],current,additional_pins=pins[1:],switch_foreground=switch,
-            direct_output=output,explainer=explain,planner=lambda *_a,**_kw:self.fail("Read-only export must not invoke structural planner"))
+            direct_output=output,explainer=explain,planner=lambda *_a,**_kw:self.fail("Read-only export must not invoke structural planner"),**comparison_options)
         self.owner=self.scope
         if unified:
             self.browser_scope=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com",),allow_provider_frames=True,
@@ -212,8 +222,8 @@ class SelectedSummarySetTests(unittest.TestCase):
                     "[Current window | retained UTF-8 bytes: 41]\nSummary source 104 • अभ्यास\n")
     _COMBINED_REQUEST="Save combined retained summaries directly as combined.txt"
 
-    def _prepare_combined(self,output,*,unified=False):
-        self.setup_runner(output,unified=unified)
+    def _prepare_combined(self,output,*,unified=False,compare=False,comparator_hook=None,comparator_impl=None):
+        self.setup_runner(output,unified=unified,compare=compare,comparator_hook=comparator_hook,comparator_impl=comparator_impl)
         # Capture in reverse of stable reviewed-grant order to prove output
         # order is locally deterministic rather than order of model replies.
         self.turn("Summarize this visible content")
@@ -298,6 +308,107 @@ class SelectedSummarySetTests(unittest.TestCase):
         with self.assertRaises(Rejected):self.runner.run(cmd,self.cancel,foreground=lambda *_:self.fail("No activation"),
             guard_ok=lambda:True,bind_broker=lambda _:self.fail("No editor"),emit=lambda *_:None)
         backend.create_text.assert_not_called();self.assertIsNone(self.scope.summary_text)
+
+    _COMPARE_REQUEST="Compare retained summaries"
+
+    def _clean_comparison(self,output,backend,*,unified):
+        self._prepare_combined(output,unified=unified,compare=True)
+        requests=list(self.requests);switches=list(self.switches);before=self.owner.remaining_actions
+        with ExitStack() as spies:
+            for alias,target in self.targets.items():
+                if alias=="pinned window 1":continue
+                for method in ("observe","capture"):
+                    spies.enter_context(patch.object(target,method,side_effect=lambda: self.fail("Inactive comparison source recaptured")))
+            result=self.turn(self._COMPARE_REQUEST)
+        self.assertEqual(result.verified_actions,());self.assertFalse(result.saved);self.assertIsNone(result.guide)
+        self.assertEqual(result.source,"Retained snapshots")
+        self.assertIn("Synthetic comparison only.",result.summary)
+        self.assertIn("Different earlier snapshots; facts not verified.",result.summary)
+        self.assertEqual(self.owner.remaining_actions,before-1)
+        self.assertEqual((self.requests,self.switches),(requests,switches));backend.create_text.assert_not_called()
+        expected=(("pinned window 1","Summary source 101 • अभ्यास"),("current window","Summary source 104 • अभ्यास"))
+        self.assertEqual(self.comparisons,[tuple((alias,text,sha256(text.encode("utf-8")).hexdigest()) for alias,text in expected)])
+        self.assertEqual(self.scope.summary_text,expected[0][1]) # comparator output never replaces source ledger
+        self.turn("Switch to current window");self.assertEqual(self.scope.summary_text,expected[1][1])
+        saved=self.turn("Save summary directly as original.txt")
+        self.assertTrue(saved.saved)
+        self.assertEqual(backend.create_text.call_count,1)
+        self.assertEqual(backend.create_text.call_args.args,(("original.txt",),expected[1][1]))
+
+    def test_consented_comparison_no_inactive_recapture_or_export(self):
+        output,backend=self.synthetic_output();self._clean_comparison(output,backend,unified=False)
+
+    def test_unified_consented_comparison_retains_only_original_summary(self):
+        output,backend=self.synthetic_output();self._clean_comparison(output,backend,unified=True)
+
+    def test_actual_comparison_adapter_runner_exact_text_only_transport(self):
+        """Actual request/decode adapter and runner; transport is synthetic, no network/key."""
+        from functools import partial
+        import json
+        from skydive_assist.retained_comparison import compare_retained
+        from skydive_assist.providers import GEMINI_URL
+        from skydive_assist.semantic_guidance import MODEL
+        output,backend=self.synthetic_output();calls=[]
+        expected=[{"id":"pinned window 1","text":"Summary source 101 • अभ्यास"},
+                  {"id":"current window","text":"Summary source 104 • अभ्यास"}]
+        def transport(url,payload,key):
+            calls.append(1)
+            self.assertEqual((url,key),(GEMINI_URL+MODEL+":generateContent","synthetic-test-key"))
+            self.assertEqual(set(payload),{"systemInstruction","contents","generationConfig"})
+            self.assertEqual(len(payload["contents"]),1)
+            message=payload["contents"][0];self.assertEqual(set(message),{"role","parts"});self.assertEqual(message["role"],"user")
+            self.assertEqual(len(message["parts"]),1);self.assertEqual(set(message["parts"][0]),{"text"})
+            self.assertEqual(json.loads(message["parts"][0]["text"]),{"sources":expected,"request":"Compare the retained summaries."})
+            return {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps({"aliases":[s["id"] for s in expected],"comparison":"Adapter parsed result", "uncertainty":"Synthetic response; no live facts."})}]}}]}
+        self._prepare_combined(output,compare=True,comparator_impl=partial(compare_retained,transport=transport))
+        requests=list(self.requests);switches=list(self.switches)
+        with patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-test-key"}), ExitStack() as spies:
+            for alias,target in self.targets.items():
+                if alias=="pinned window 1":continue
+                for method in ("observe","capture"):
+                    spies.enter_context(patch.object(target,method,side_effect=lambda: self.fail("Inactive adapter source recaptured")))
+            result=self.turn(self._COMPARE_REQUEST)
+        self.assertEqual(calls,[1]);self.assertEqual(result.verified_actions,());self.assertFalse(result.saved)
+        self.assertEqual(result.source,"Retained snapshots");self.assertIn("Adapter parsed result",result.summary)
+        self.assertIn("Synthetic response; no live facts.",result.summary)
+        self.assertEqual((self.requests,self.switches),(requests,switches));backend.create_text.assert_not_called()
+        self.assertEqual(self.scope.summary_text,expected[0]["text"])
+
+    def test_comparison_without_separate_consent_refused(self):
+        output,backend=self.synthetic_output();self._prepare_combined(output)
+        with self.assertRaises(Rejected):self.turn(self._COMPARE_REQUEST)
+        self.assertEqual(self.comparisons,[]);backend.create_text.assert_not_called()
+
+    def test_comparison_requires_two_retained_and_current_eligible(self):
+        output,backend=self.synthetic_output();self.setup_runner(output,compare=True)
+        self.turn("Summarize this visible content")
+        with self.assertRaises(Rejected):self.turn(self._COMPARE_REQUEST)
+        self.turn("Switch to pinned window 1");self.turn("Summarize this visible content")
+        self.turn("Switch to pinned window 2")
+        with self.assertRaises(Rejected):self.turn(self._COMPARE_REQUEST)
+        self.assertEqual(self.comparisons,[]);backend.create_text.assert_not_called()
+
+    def _reject_comparison_after_provider(self,variant):
+        from skydive_assist.control_session import RetainedComparisonResult
+        output,backend=self.synthetic_output()
+        def mutate(request):
+            aliases=tuple(s.alias for s in request.sources)
+            if variant=="drop":self.scope._selected_summaries.pop("current window")
+            elif variant=="revoke":self.scope.invalidate_selected_summary()
+            elif variant=="drift":
+                image=BytesIO();Image.new("RGB",(200,100),"black").save(image,format="PNG")
+                self.targets["pinned window 1"].png=image.getvalue()
+            elif variant=="wrong_alias":aliases=tuple(reversed(aliases))
+            return RetainedComparisonResult(aliases,"Unacceptable comparison.","Invalidated result.")
+        self._prepare_combined(output,compare=True,comparator_hook=mutate)
+        with self.assertRaises(Rejected):self.turn(self._COMPARE_REQUEST)
+        self.assertEqual(len(self.comparisons),1);backend.create_text.assert_not_called()
+        self.assertEqual([t.executed for t in self.targets.values()],[[],[],[],[]])
+
+    def test_comparison_dropped_source_during_provider_no_result(self):self._reject_comparison_after_provider("drop")
+    def test_comparison_revocation_during_provider_no_result(self):self._reject_comparison_after_provider("revoke")
+    def test_comparison_active_source_drift_during_provider_no_result(self):self._reject_comparison_after_provider("drift")
+    def test_comparison_wrong_provider_alias_order_no_result(self):self._reject_comparison_after_provider("wrong_alias")
 
     @unittest.skipUnless(os.name=="nt","Actual pinned NTFS output requires Windows")
     def test_combined_unified_actual_ntfs_exact_bytes(self):

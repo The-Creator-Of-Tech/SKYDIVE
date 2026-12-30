@@ -18,6 +18,7 @@ from .control_session import ControlSession, _norm, _contains_literal, selected_
 from .control_runner import ControlResult
 from .session import Rejected
 from .semantic_guidance import explain_semantic, SemanticExplanation
+from .retained_comparison import compare_retained
 
 
 
@@ -46,11 +47,12 @@ class StructuralControlRunner:
     reported when there is no independently specified final goal.
     """
 
-    def __init__(self, scope, target, reviewed, *, planner=plan_step, explainer=explain_semantic, paired=False, direct_output=None):
+    def __init__(self, scope, target, reviewed, *, planner=plan_step, explainer=explain_semantic,
+                 comparator=compare_retained, paired=False, direct_output=None):
         if (type(scope) is not ControlSession or not scope.selected_structural or
                 not scope.allow_provider_frames or type(target) is not AgentNativeTarget or
                 target._known_navigation is not True or target.requires_action_review is not False or
-                not callable(planner) or not callable(explainer)):
+                not callable(planner) or not callable(explainer) or not callable(comparator)):
             raise Rejected("Explicit known selected-app structural scope required.")
         validate_observation(reviewed, target.identity, max_age=MAX_APPROVAL_AGE)
         from .direct_summary_output import DirectSummaryOutput
@@ -66,6 +68,7 @@ class StructuralControlRunner:
             raise Rejected("Selected-window pair owner mismatch.")
         self.planner = planner
         self.explainer = explainer
+        self.comparator = comparator
         self._closed = False
         self._used = False
         self._native_lane = threading.Lock()
@@ -141,6 +144,44 @@ class StructuralControlRunner:
         except Exception:
             self._used=True
             if self.direct_output is not None:self.scope.invalidate_selected_summary();self.scope.close()
+            raise
+
+    def _compare_retained_current(self,command,cancel,*,guard_ok,emit):
+        from .control_session import RetainedComparisonRequest,RetainedComparisonResult
+        def guard():
+            try:return (not self._closed and not cancel.is_set() and self.scope.current(command)
+                and guard_ok() is True and self.target._window()==self.target.identity.hwnd
+                and self.target._foreground()==self.target.identity.hwnd)
+            except Exception:return False
+        def capture():
+            if not guard():raise Rejected("Exact active retained-summary source foreground lost.")
+            actual=self.target.observe()
+            validate_observation(actual,self.target.identity)
+            if (not guard() or not same_observation(actual,self.reviewed) or actual.png!=self.reviewed.png):
+                raise Rejected("Exact active retained-summary source changed.")
+            return actual
+        try:
+            before=capture()
+            request=self.scope.reserve_retained_comparison(command,target_identity=self.target.identity,observation=before)
+            if type(request) is not RetainedComparisonRequest:raise Rejected("No exact retained comparison request.")
+            def current():
+                return guard() and self.scope.retained_comparison_current(command,request)
+            if not current():raise Rejected("Retained comparison revoked before transfer.")
+            emit("thinking","Comparing explicitly approved retained text snapshots only. No inactive capture, native action or file.")
+            result=self.comparator(request,remote_consent=True,guard_ok=current)
+            if type(result) is not RetainedComparisonResult or not current():
+                raise Rejected("Retained comparison result invalid or revoked.")
+            _await_later_capture_tick(max(before.captured_at,request.reserved_at),cancel,current)
+            after=capture()
+            if not current() or self.scope.finish_retained_comparison(command,request,before,after,result) is not True:
+                raise Rejected("Retained comparison source ledger or active state no longer verified.")
+            self.reviewed=after
+            display=("Compared retained source IDs: "+", ".join(result.aliases)+".\n\n"+
+                     result.comparison+"\n\nUncertainty: "+result.uncertainty)
+            return ControlResult((),"Model comparison of retained snapshots only; no native action, file or factual verification.",
+                                 summary=display,source="Retained snapshots")
+        except Exception:
+            self.scope.invalidate_selected_summary();self.scope.close()
             raise
 
     def _save_selected_summary(self,command,cancel,*,guard_ok,emit):
@@ -251,6 +292,8 @@ class StructuralControlRunner:
             return self._save_selected_summary(command,cancel,guard_ok=guard_ok,emit=emit)
         if self.direct_output is not None and not command.read_only:
             raise Rejected("Selected-app summary export mode is read-only except its exact one-file save.")
+        if getattr(command,"compare_retained_only",False):
+            return self._compare_retained_current(command,cancel,guard_ok=guard_ok,emit=emit)
         if command.read_only:
             return self._explain_current(command,cancel,guard_ok=guard_ok,emit=emit)
         self._used = True
