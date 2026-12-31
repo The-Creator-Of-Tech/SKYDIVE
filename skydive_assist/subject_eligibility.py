@@ -207,6 +207,12 @@ def preserves_recognized_requirements(objective, criteria, requirements):
     unfamiliar or ambiguous qualifiers still require exact local review.
     """
     text=_norm(objective)
+    # A simple negative language clause is not a positive quality. The
+    # current single-language qualifier contract does not reliably parse
+    # its interaction with arbitrary language alternatives and corrections;
+    # require clarification rather than accept/invert/omit the exclusion.
+    for negative in re.finditer(r"\b(?:not\s+(?:available\s+|taught\s+|instructed\s+)?in|except\s+in)\s+",text):
+        if named_language_prefix(text[negative.end():]):return False
     # Compatibility language parsing also accepts a bare "in X". At proposal
     # time the transcript may mention a location, file or limit, so enforce
     # only an explicit language marker or an explicit strict "only in X".
@@ -226,8 +232,43 @@ def preserves_recognized_requirements(objective, criteria, requirements):
                 match=re.match(r"[^,.;\s]+",tail);language=match.group(0) if match else None
         for cue in re.finditer(r"(?<!\w)(?:sirf|keval|सिर्फ|केवल)\s+",text):
             tail=text[cue.end():];label=named_language_prefix(tail)
-            if label and re.match(r"\s+(?:mein|me|में)(?!\w)",tail[len(label):]):
+            if label and re.match(r"\s+(?:mein|me|में|wale|wali|walon|वाले|वाली|वालों)(?!\w)",tail[len(label):]):
                 language=label;break
+    if language is None:
+        # A qualified availability clause or short follow-up with explicit
+        # exclusivity ("only Spanish ones") also denotes a requested
+        # language when the following label is independently recognized.
+        for cue in re.finditer(r"\b(?:available\s+in|only|strictly)\s+",text):
+            tail=text[cue.end():];label=named_language_prefix(tail)
+            if label and ("available" in cue.group(0) or re.match(r"\s+(?:ones?|language)(?!\w)",tail[len(label):])):
+                language=label;break
+    # Natural requests also place exclusivity after the language name
+    # (e.g. "French only") or describe availability in that language
+    # using Hindi/Hinglish word order. Look only at exact ISO labels and
+    # an adjacent, independently recognizable qualifier. Do not equate
+    # a location, generic "in X", or arbitrary topic with a language.
+    known=[]; joined=[]
+    for start in re.finditer(r"(?<!\w)[^\W\d_]",text):
+        at=start.start()
+        if at and unicodedata.category(text[at-1]).startswith("M"):
+            continue
+        tail=text[at:];label=named_language_prefix(tail)
+        if not label:continue
+        after=tail[len(label):]
+        if re.match(r"\s+(?:only|strictly)(?!\w)|\s+(?:mein|me|में)\s+(?:available|uplabdh|milte|milti|milta|उपलब्ध|मिलते|मिलती|मिलता)(?!\w)",after):
+            known.append(label)
+        connector=re.match(r"\s+(?:and|or|ya|aur|या|और)\s+",after)
+        if connector:
+            second=named_language_prefix(after[connector.end():])
+            if second:joined.append((language_name_id(label),language_name_id(second)))
+    if language is not None:known.append(language)
+    ids={language_name_id(label) or label for label in known}
+    if len(ids)>1:return False
+    if known:
+        language=known[0]
+        # The current scalar language predicate cannot express a conjunction
+        # or alternative. Clarify rather than silently selecting one.
+        if any(a!=b and (a in ids or b in ids) for a,b in joined):return False
     legacy,_=legacy_constraints(text,("price","difficulty"))
     if language is not None:
         legacy=(*legacy,EligibilityConstraint("criterion 3","hard","equals",language))

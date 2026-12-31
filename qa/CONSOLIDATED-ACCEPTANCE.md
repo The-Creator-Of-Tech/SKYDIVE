@@ -1,4 +1,4 @@
-# Consolidated installed-product acceptance (A–F)
+# Consolidated installed-product acceptance (A–G)
 
 Use `qa/interactive_acceptance.py` exactly as `qa/README.md` specifies in
 an isolated ordinary interactive Windows session with the exact installed
@@ -38,6 +38,20 @@ clarification/local review.
   changes before run; seek at least 10 genuine compound app executions
   across diverse authorized tasks but report shortage honestly. Do not count
   synthetic model outputs as spoken/live tests.
+- G: **Original owner instruction, independent standalone gate (currently BLOCKED):**
+  Ask verbatim once: “Find three free networking courses suitable for
+  beginners, compare their duration, difficulty and course content,
+  recommend the best one for me, create a comparison document and save it.”
+  Independently verify three distinct eligible courses, each free to study
+  and suitable for beginners, with sourced duration, difficulty and course
+  content; exactly one reasoned eligible recommendation; fresh new readable
+  report and verified saved bytes/hash, with no overwrite. Count requested
+  candidates, sources visited and recommendation count separately. Do not
+  impose Hindi, free certification, or Desktop conditions from case B.
+  Keep the test source choices independent of the product; other valid
+  courses may qualify. A truthful shortage is the correct fallback but not
+  a PASS. Do not mark G complete from proposal/schema fixtures, component
+  browser tests, or local output alone.
 
 ## Per-case evidence ledger (sanitized local report)
 
@@ -64,6 +78,6 @@ laptop excluded); Windows Sandbox needs supported client host and
 virtualization; legal free evaluation requires registration/account, nested
 runner VMs unsupported. No authorized free ordinary interactive Windows
 available; no new external account/payment or security weakening. These
-A–F remain unverified by this checklist. See the existing observer's
+A–G remain unverified by this checklist. See the existing observer's
 prerequisite documentation; do not use synthetic fixtures to mark these
 live workflows verified.

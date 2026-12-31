@@ -153,6 +153,29 @@ class StructuredOutputContract(unittest.TestCase):
                 obj=self.report(rules,self.criteria)
                 self.assertEqual(self.invoke(utterance,obj)[0].status,"ready")
 
+    def test_suffix_and_hinglish_availability_require_exact_language(self):
+        for phrase,value,wrong in (("French only","French","German"),
+                ("sirf Marathi wale","Marathi","Hindi"),
+                ("jo Spanish mein available ho","Spanish","English"),
+                ("jo Marathi mein milte hon","Marathi","Hindi"),
+                ("available in Portuguese","Portuguese","Spanish"),
+                ("only Bengali ones","Bengali","English"),
+                ("सिर्फ हिंदी वाले","Hindi","English"),
+                ("जो स्पैनिश में उपलब्ध हो","Spanish","French")):
+            utterance="Find three free beginner courses "+phrase+" and save report.txt"
+            rules=(*self.rules[:2],dict(self.rules[2],value=value))
+            with self.subTest(phrase=phrase):
+                with self.assertRaises(Rejected):self.invoke(utterance,self.report(rules[:2],("price","difficulty")))
+                with self.assertRaises(Rejected):self.invoke(utterance,self.report((*rules[:2],dict(rules[2],value=wrong)),self.criteria))
+                self.assertEqual(self.invoke(utterance,self.report(rules,self.criteria))[0].status,"ready")
+
+    def test_language_alternative_not_silently_narrowed(self):
+        for phrase in ("only in Hindi or French","French or Hindi only",
+                       "Hindi only and French only","not in Hindi","not taught in Hindi"):
+            utterance="Find three free beginner courses "+phrase+" and save report.txt"
+            with self.subTest(phrase=phrase),self.assertRaises(Rejected):
+                self.invoke(utterance,self.report())
+
     def test_empty_modern_research_draft_cannot_lose_original_constraints(self):
         d=draft(topic="networking courses",constraints=(),criteria=(),output=False,missing=("clarification",))
         d["requirements"]=[]
