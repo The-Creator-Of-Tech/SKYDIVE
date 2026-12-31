@@ -230,6 +230,36 @@ additional file or arbitrary recommendation. This is a bounded class of
 public research, not unrestricted general autonomy. The separate retained
 selected-source comparison remains read-only.
 
+### Optional semantic intent and subject decisions (development candidate)
+
+The control authorization dialog now includes a **default-off** text-only natural
+language interpretation option. A deliberately spoken non-exact English, Hindi
+or Hinglish objective can be interpreted by a real Gemini structured-response
+adapter. The proposal is displayed with the original utterance and exact native
+operation; a single local approval binds it to the same existing voice revision
+and scope. You do not need to memorize the canonical syntax, but the local
+review is retained for model interpretations and no model response grants new
+permissions. Exact routine commands still follow their existing automatic path.
+Clarifications retain a bounded sequence of prior deliberately spoken user
+utterances (up to six), not a hidden screen transcript. Multi-operation plans
+that lack an implemented secure compound executor are presented as unsupported;
+no harmless subset is silently executed. General task execution and multilingual
+live understanding remain unverified.
+
+A separately default-off **criteria-based candidate comparison** option extends
+compound public research. With two or three verified, approved public result
+pages and an explicitly reviewed public topic, criteria and new .txt filename,
+the runner retains matching visible text snapshots from each source. Gemini
+returns candidate subject identities, criterion cells with exact quote citations,
+observed/missing/conflict states, and a recommendation or explicit uncertainty.
+The local sink independently checks source membership, exact quote text, request
+binding and current frame before creating one new file. Recommendations are model
+inference; quote membership does not prove factual truth or semantic entailment.
+Distinct approved URLs are not necessarily independent organizations. The older
+reading-source recommendation remains a separate operation. This subject report
+uses secure direct output, not Notepad; it requires explicit raw visible-text
+sharing consent, no sensitive public pages, and the local destination review.
+
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See
 [development evidence and limitations](docs/DELIBERATE-CONTROL.md) and

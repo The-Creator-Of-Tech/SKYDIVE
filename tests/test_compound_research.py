@@ -138,14 +138,15 @@ class CompoundResearchRunnerTests(unittest.TestCase):
         self.addCleanup(output.close);return output,backend
 
     def setup_runner(self,output,topic,*,variant="",count=2,consent=True,max_actions=30,unified=False,
-                     comparison=False,comparison_consent=True,analysis_variant=""):
+                     comparison=False,comparison_consent=True,analysis_variant="",subject=False):
         self.topic=topic;self.variant=variant;self.count=count;self.cancel=threading.Event()
         self.native=NativeResearchFixture(topic,variant);self.plans=[];self.offers=[];self.summarized=[];self.comparison_calls=[]
         self.authority=UnifiedSessionAuthority(authorized=True,max_actions=max_actions) if unified else None
         authority_options=dict(authority=self.authority,lane="browser") if unified else {}
         self.scope=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=HOSTS,
             allow_provider_frames=True,direct_file_save=True,output_folder=output.root,workspace_identity=output.identity_key,
-            allow_compound_research=consent,allow_compound_comparison=comparison and comparison_consent,max_actions=max_actions,**authority_options)
+            allow_compound_research=consent,allow_compound_comparison=comparison and comparison_consent,
+            allow_subject_comparison=subject,max_actions=max_actions,**authority_options)
         def planner(transcript,context,*,allowed_kinds,screen_parts,guard_ok,remote_consent,pre_send):
             self.assertTrue(remote_consent);self.assertTrue(guard_ok());self.assertTrue(pre_send())
             self.assertTrue(context["compound_research"]);self.assertEqual(context["research_topic"],topic)
@@ -351,6 +352,64 @@ class CompoundResearchRunnerTests(unittest.TestCase):
                 output,backend=self.synthetic_output();self.setup_runner(output,"Lunar geology",count=3,comparison=True,comparison_consent=consent,max_actions=budget)
                 with self.assertRaises(Rejected):self.run_turn(self._comparison_utterance(self.topic,3))
                 self.assertEqual(self.plans,[]);self.assertEqual(self.comparison_calls,[]);backend.create_text.assert_not_called()
+
+    def _subject_workflow(self,output,variant=""):
+        from skydive_assist.subject_comparison import compare_subjects
+        self.setup_runner(output,"Lunar geology",count=3,comparison=True,subject=True)
+        def transport(url,payload,key):
+            data=json.loads(payload["contents"][0]["parts"][0]["text"])
+            self.assertEqual(data["objective"],"Lunar geology")
+            self.assertEqual(data["criteria"],[{"id":"criterion 1","label":"visible coverage"}])
+            self.assertEqual(len(data["visible_evidence"]),3)
+            self.assertEqual([s["text"] for s in data["visible_evidence"]],[self.native.by_url[url][1] for url,_ in self.summarized])
+            self.assertTrue(all("Visible fixture summary" not in item["text"] for item in data["visible_evidence"]))
+            subjects=[];cells=[]
+            for index,source in enumerate(data["visible_evidence"][:2],1):
+                name=source["text"]
+                quote={"source_id":source["id"],"quote":name}
+                subjects.append({"id":f"subject {index}","name":name,"identity":[quote]})
+                cells.append({"subject_id":f"subject {index}","criterion_id":"criterion 1","status":"observed","evidence":[quote],"inference":"Visible fixture content is limited."})
+            result={"subjects":subjects,"cells":cells,"recommendation":{"subject_id":"subject 1","basis":[{"subject_id":"subject 1","criterion_id":"criterion 1"}],"inference":"The first candidate appears suitable for this fixture."},"uncertainty":"Fixture evidence only."}
+            if variant=="invented_quote":result["cells"][0]["evidence"][0]={"source_id":"source 1","quote":"Invented content"}
+            if variant=="source_drift":self.native.source_drift=True
+            if variant=="revoked":self.scope.revoke_command()
+            return {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(result)}]}}]}
+        self.runner.subject_comparator=partial(compare_subjects,transport=transport)
+        command="Research Lunar geology using 3 sources and evaluate subjects by criteria: visible coverage and save summary directly as research.txt"
+        return self.run_turn(command)
+
+    def test_connected_subject_comparison_synthetic_browser_model_exact_file(self):
+        output,backend=self.synthetic_output();self.assertTrue(self._subject_workflow(output).saved)
+        text=backend.create_text.call_args.args[1]
+        self.assertIn("visible coverage — observed",text)
+        self.assertIn("Model recommendation:",text)
+        self.assertIn("Identity evidence [source 1]",text)
+        self.assertNotIn("Recommended source:",text)
+
+    def test_subject_compare_denies_bad_quote_drift_and_revocation(self):
+        for variant in ("invented_quote","source_drift","revoked"):
+            with self.subTest(variant=variant):
+                output,backend=self.synthetic_output()
+                with self.assertRaises(Rejected):self._subject_workflow(output,variant)
+                backend.create_text.assert_not_called()
+
+    def test_subject_report_requires_separate_raw_text_consent(self):
+        output,backend=self.synthetic_output();self.setup_runner(output,"Lunar geology",count=3,comparison=True)
+        with self.assertRaises(Rejected):self.run_turn("Research Lunar geology using 3 sources and evaluate subjects by criteria: visible coverage and save summary directly as research.txt")
+        self.assertEqual(self.plans,[]);backend.create_text.assert_not_called()
+
+    @unittest.skipUnless(os.name=="nt","Actual pinned NTFS output requires Windows")
+    def test_actual_ntfs_subject_report(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        tmp=TemporaryDirectory(prefix="AeroSubjectResearch");self.addCleanup(tmp.cleanup)
+        folder=Path(tmp.name).resolve(strict=True)
+        output=DirectSummaryOutput(str(folder),confirmed=True);self.addCleanup(output.close)
+        self.assertTrue(self._subject_workflow(output).saved)
+        text=(folder/"research.txt").read_text(encoding="utf-8")
+        self.assertIn("visible coverage — observed",text)
+        self.assertIn("Model recommendation:",text)
+        self.assertNotIn("Recommended source:",text)
 
     @unittest.skipUnless(os.name=="nt","Actual pinned NTFS output requires Windows")
     def test_actual_ntfs_compared_research_report_exact_bytes(self):

@@ -51,6 +51,8 @@ class ControlSessionChoices:
     allow_retained_comparison: bool = False
     allow_compound_research: bool = False
     allow_compound_comparison: bool = False
+    allow_semantic_intent: bool = False
+    allow_subject_comparison: bool = False
 
     @property
     def max_tasks(self):
@@ -124,14 +126,14 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   selected_structural_export_aliases=(),
                   unified_live_browser_frames=False, unified_live_selected_frames=False,
                   allow_retained_comparison=False, allow_compound_research=False,
-                  allow_compound_comparison=False):
+                  allow_compound_comparison=False, allow_semantic_intent=False, allow_subject_comparison=False):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
     public network eligibility, provider authorization or native scope.
     """
     if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply, direct_file_save, selected_structural_pair, selected_structural_set, selected_structural_direct_save, unified_control,
-                unified_selected_frames, unified_browser_frames, unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison, allow_compound_research, allow_compound_comparison)):
+                unified_selected_frames, unified_browser_frames, unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison, allow_compound_research, allow_compound_comparison, allow_semantic_intent, allow_subject_comparison)):
         raise Rejected("Invalid authorization choices.")
     if unified_control:
         if not (chrome and selected_structural and frames and unified_selected_frames and unified_browser_frames
@@ -150,6 +152,8 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
         if unified_live_selected_frames and (selected_structural_pair or selected_structural_set
                 or selected_structural_direct_save):
             raise Rejected("Unified selected live frames require one reviewed ordinary nonexport window only.")
+    if allow_subject_comparison and not allow_compound_comparison:
+        raise Rejected("Subject criteria comparison requires separate raw visible text consent and the complete compound comparison grant.")
     if allow_compound_comparison and not allow_compound_research:
         raise Rejected("Compound research comparison requires a separate explicit compound research grant.")
     if allow_compound_research and (not direct_file_save or not chrome or not frames
@@ -251,7 +255,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  selected_structural_set, selected_structural_direct_save, unified_control,
                                  unified_selected_frames, unified_browser_frames, selected_structural_export_aliases,
                                  unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison,
-                                 allow_compound_research, allow_compound_comparison)
+                                 allow_compound_research, allow_compound_comparison, allow_semantic_intent, allow_subject_comparison)
 
 
 def _eligible_label(label):
@@ -463,6 +467,17 @@ def review_control_session(parent, *, initial_directory=None,
             compound_comparison.set(False)
     compound_research.trace_add("write",update_compound_comparison)
     update_compound_comparison()
+    subject_comparison=tk.BooleanVar(master=dialog,value=False)
+    subject_choice=ttk.Checkbutton(body,variable=subject_comparison,
+        text="Allow criteria-based candidate comparison using retained raw public visible text")
+    subject_choice.pack(anchor="w")
+    label("Off by default; in addition to the source-comparison grant. A reviewed subject report may send retained exact public visible text from two or three independently verified approved sources to Gemini in one bounded request. Text may contain sensitive material; only choose this for non-sensitive public research. Model quotes must match retained text, but source accuracy and inference are not independently verified. Missing and conflicting criteria stay explicit. No extra action, purchase, external send or file.")
+    def update_subject_comparison(*_):
+        enabled=compound_comparison.get()
+        subject_choice.state(["!disabled"] if enabled else ["disabled"])
+        if not enabled:subject_comparison.set(False)
+    compound_comparison.trace_add("write",update_subject_comparison)
+    update_subject_comparison()
     structural_direct_choice=None
     export_alias_controls={}
     retained_comparison=tk.BooleanVar(master=dialog,value=False)
@@ -787,6 +802,12 @@ def review_control_session(parent, *, initial_directory=None,
     update_unified_live()
     label("Both off by default and separate from each lane's task-frame permission. Combined mode lasts at most 120 seconds total. Only fresh approved foreground pixels from the active eligible opted-in lane may go to Gemini Live. Visible pixels may contain sensitive information. Never stream Notepad/editor, selected window sets, selected export mode, inactive lane, unrelated windows or whole desktop. No automatic stream fallback. Pause mic, Stop, lost scope or expiry ends sharing.")
 
+    label("Optional semantic intent interpretation", headline=True)
+    semantic_intent=tk.BooleanVar(master=dialog,value=False)
+    ttk.Checkbutton(body,variable=semantic_intent,
+        text="Allow natural-language semantic proposals (one local review per proposed task)").pack(anchor="w")
+    label("Off by default. For non-exact deliberately spoken tasks, send only the current transcript, at most six previous deliberate user utterances in this session, and generic offered capability names to Gemini. No screens, filenames from the local filesystem, native IDs, credentials or content are added. The model proposes; review the exact resulting operation once before any native action. Unsupported multi-step plans cannot execute. Existing exact routine commands still use the existing guarded path. Stop or a new voice turn invalidates a pending proposal.")
+
     label("Optional local spoken status", headline=True)
     local_speech = tk.BooleanVar(master=dialog, value=False)
     ttk.Checkbutton(body, variable=local_speech,
@@ -797,7 +818,7 @@ def review_control_session(parent, *, initial_directory=None,
         # Neither a standalone consent nor a previous output scope is reused.
         for flag in (chrome,notepad,structural,structural_pair,structural_set,
                      frames,unified_selected,unified_browser,direct_file,structural_direct,
-                     live_frames,unified_live_browser,unified_live_selected,followup_reply,voice,hands_free,local_speech,compound_research,compound_comparison):
+                     live_frames,unified_live_browser,unified_live_selected,followup_reply,voice,hands_free,local_speech,compound_research,compound_comparison,semantic_intent,subject_comparison):
             flag.set(False)
         result_path.set("")
         result_folder.set("")
@@ -844,6 +865,8 @@ def review_control_session(parent, *, initial_directory=None,
                                   direct_file_save=direct_file.get(),
                                   allow_compound_research=compound_research.get(),
                                   allow_compound_comparison=compound_comparison.get(),
+                                  allow_semantic_intent=semantic_intent.get(),
+                                  allow_subject_comparison=subject_comparison.get(),
                                   selected_structural_direct_save=structural_direct.get(),
                                   selected_structural_export_aliases=tuple(alias for alias,(approved,_widget) in export_alias_controls.items() if approved.get()),
                                   allow_retained_comparison=retained_comparison.get(),

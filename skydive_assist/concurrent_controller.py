@@ -26,6 +26,13 @@ class ConcurrentDesktopController(DesktopController):
         self.control_runner=None
         self.control_final_pending=None
         self.control_choices=None
+        self.semantic_pending=None
+        self.semantic_approval=None
+        self.semantic_context=()
+        self.semantic_calls=0
+        self.semantic_seen=-1
+        self.semantic_reviewed_revision=-1
+        self.semantic_reviewing=False
         self.scoped_live_frames=None
         self.scoped_frames_cancel=threading.Event()
         self.scoped_frames_sent=False
@@ -398,6 +405,9 @@ class ConcurrentDesktopController(DesktopController):
             comparison=getattr(choices,"allow_retained_comparison",False)
             compound=getattr(choices,"allow_compound_research",False)
             compound_comparison=getattr(choices,"allow_compound_comparison",False)
+            subject_comparison=getattr(choices,"allow_subject_comparison",False)
+            if type(subject_comparison) is not bool or (subject_comparison and compound_comparison is not True):
+                raise Rejected("CONTROL: Separate subject comparison visible-text consent requires compound comparison.")
             if type(compound_comparison) is not bool or (compound_comparison and compound is not True):
                 raise Rejected("CONTROL: Separate explicit research comparison consent requires the bounded research grant.")
             if type(compound) is not bool or (compound and (getattr(choices,"direct_file_save",False) is not True or selected_export
@@ -459,7 +469,7 @@ class ConcurrentDesktopController(DesktopController):
                     output_folder=None if selected_export else folder,allow_provider_frames=True,**limits,
                     hands_free_consent=getattr(choices,"allow_hands_free",False),allow_live_frames=browser_live,
                     direct_file_save=getattr(choices,"direct_file_save",False) and not selected_export,
-                    allow_compound_research=compound,allow_compound_comparison=compound_comparison,
+                    allow_compound_research=compound,allow_compound_comparison=compound_comparison,allow_subject_comparison=subject_comparison,
                     workspace_identity=direct_output.identity_key if direct_output is not None and not selected_export else None,
                     authority=authority,lane="browser")
                 selected_scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),selected_structural=True,
@@ -498,7 +508,7 @@ class ConcurrentDesktopController(DesktopController):
                     allow_live_frames=getattr(choices,"allow_live_scoped_frames",False),hands_free_consent=getattr(choices,"allow_hands_free",False),
                     allow_reply_slot=getattr(choices,"allow_followup_reply",False),
                     direct_file_save=getattr(choices,"direct_file_save",False),
-                    allow_compound_research=compound,allow_compound_comparison=compound_comparison,
+                    allow_compound_research=compound,allow_compound_comparison=compound_comparison,allow_subject_comparison=subject_comparison,
                     workspace_identity=direct_output.identity_key if direct_output is not None else None,
                     selected_targets=selected_targets,active_selected_alias="current window" if selected_targets else None,
                     selected_structural_direct_save=selected_export,selected_summary_source=selected_summary_source,selected_summary_aliases=export_aliases,
@@ -707,6 +717,12 @@ class ConcurrentDesktopController(DesktopController):
             scope.close()
         self.local_receipt_muted=True
         self.control_final_pending=None
+        self.semantic_pending=None
+        self.semantic_approval=None
+        self.semantic_context=()
+        self.semantic_calls=0
+        self.semantic_seen=-1
+        self.semantic_reviewed_revision=-1
         if hasattr(self.bar,"clear_control_result"):
             self.bar.clear_control_result()
         if getattr(self,"control_runner",None) is not None and not self._busy():
@@ -772,26 +788,154 @@ class ConcurrentDesktopController(DesktopController):
                 scope.cancel_reply_offer(offer)
         return displayed or queued
 
+    def _semantic_current(self,pending,scope,runner,gate):
+        lease,dto,revision=pending
+        return (scope is not None and self.control_session is scope and self.control_runner is runner
+                and scope.remaining_seconds>0 and lease is self.media_lease and self.coordinator.current(lease)
+                and gate is self.command_turn and self.voice_revision==revision and gate is not None
+                and gate.valid_final(dto.revision,dto.transcript) and not self.stop_requested)
+
+    def _remember_semantic_user_turn(self,transcript):
+        from .semantic_intent import _plain
+        if _plain(transcript,350):
+            context=getattr(self,"semantic_context",())
+            self.semantic_context=(context+(transcript,))[-6:]
+
+    def _start_semantic_proposal(self,pending,scope,runner,gate):
+        from .semantic_intent import capabilities_for, propose_semantic_intent
+        lease,dto,revision=pending
+        if (dto.revision<=getattr(self,"semantic_seen",-1) or getattr(self,"semantic_calls",0)>=min(8,scope.max_commands) or scope.remaining_commands<=0
+                or not self._semantic_current(pending,scope,runner,gate)):
+            self._display("paused","Semantic proposal budget exhausted or session expired; no action.")
+            self.scoped_completed_revision=dto.revision
+            return
+        capabilities=capabilities_for(scope)
+        context=getattr(self,"semantic_context",())
+        self.semantic_calls=getattr(self,"semantic_calls",0)+1
+        self.semantic_seen=dto.revision
+        self.semantic_pending=None
+        self.semantic_approval=None
+        def run(cancel,generation):
+            from .manual_activity import ManualActivityGuard
+            activity=ManualActivityGuard(self._manual_takeover)
+            def current():
+                return (not cancel.is_set() and generation==self.generation and activity.available
+                        and self.hotkey.available and self._semantic_current(pending,scope,runner,gate)
+                        and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True)
+            queued=False
+            try:
+                if not self.hotkey.available or not activity.start() or not current():
+                    raise Rejected("Native user-priority guard unavailable; no semantic transfer.")
+                plan=propose_semantic_intent(dto.transcript,capabilities,context=context,
+                    remote_consent=True,guard_ok=current)
+                if not current():return False
+                self.media_events.put((lease,"semantic_plan",(pending,scope,runner,gate,capabilities,plan,generation,time.monotonic())))
+                queued=True
+                return False
+            finally:
+                if not queued:self.scoped_completed_revision=dto.revision
+                activity.close()
+        if not self._start("control-agent",run,"thinking","Interpreting the deliberate task as a bounded semantic proposal.",
+                           "Opted-in text-only semantic planning; no native action yet"):
+            self._display("paused","Semantic planner could not start; no action.")
+
+    def _dispatch_semantic_review(self):
+        entry=getattr(self,"semantic_pending",None)
+        if entry is None or self._busy() or getattr(self,"semantic_reviewing",False):return
+        self.semantic_pending=None
+        pending,scope,runner,gate,caps,plan,generation,issued=entry
+        lease,dto,revision=pending
+        def current():
+            return (generation==self.generation and not self.cancel.is_set() and 0<=time.monotonic()-issued<=45
+                    and self._semantic_current(pending,scope,runner,gate)
+                    and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True)
+        if not current() or dto.revision<=getattr(self,"semantic_reviewed_revision",-1):return
+        self.semantic_reviewed_revision=dto.revision
+        from .semantic_intent import SemanticPlan,canonical_command,capabilities_for
+        if type(plan) is not SemanticPlan or capabilities_for(scope)!=caps:return
+        if plan.status!="ready":
+            self._remember_semantic_user_turn(dto.transcript)
+            self._display("paused","Semantic "+plan.status+": "+plan.clarification+" No native action.")
+            self.bar.show_activity()
+            self._remember("[Semantic proposal] "+plan.clarification)
+            self.scoped_completed_revision=dto.revision
+            return
+        try:command_text=canonical_command(plan,caps)
+        except Rejected:
+            command_text=None
+        if command_text is None:
+            self._remember_semantic_user_turn(dto.transcript)
+            self._display("paused","This multi-operation plan is not yet executable as one guarded task. No partial action was sent.")
+            self._remember("[Semantic plan, not executed] "+plan.goal)
+            self.bar.show_activity()
+            self.scoped_completed_revision=dto.revision
+            return
+        # Exact native command and original user words are visible together.
+        # A single-use local click, not a model answer, authorizes the mapping.
+        # No local scope changes are granted by this review. The ordinary
+        # independent admission, action budget and broker remain authoritative.
+        destination=""
+        if plan.steps[0].kind in ("save_direct","save_notepad","save_combined","research_report","subject_report"):
+            from .control_session import UnifiedSessionAuthority
+            target=(scope._lanes.get("browser") if type(scope) is UnifiedSessionAuthority and plan.steps[0].kind in ("research_report","subject_report","save_notepad") else
+                    scope.active_scope if type(scope) is UnifiedSessionAuthority else scope)
+            destination="\n\nExisting local destination: "+str(target.output_directory or "Not granted")
+        self.semantic_reviewing=True
+        try:
+            approved=messagebox.askyesno("Review semantic task",
+                "You said:\n"+dto.transcript+"\n\nAI interpretation:\n"+plan.goal+
+                "\n\nExact proposed operation (within your existing local permissions):\n"+command_text+
+                destination+"\n\nNo additional apps, websites or file locations are granted. Execute exactly this operation?",
+                default="no",parent=self._dialog_parent())
+        finally:self.semantic_reviewing=False
+        if not approved or not current() or capabilities_for(scope)!=caps:
+            self._display("paused","Semantic proposal declined or revoked; no native action.")
+            self.scoped_completed_revision=dto.revision
+            return
+        self._remember_semantic_user_turn(dto.transcript)
+        self.semantic_approval=entry
+        self._execute_control_final(pending,reviewed_entry=entry)
+
     def _dispatch_control_final(self):
         pending=self.control_final_pending
-        if pending is None or self._busy():
-            return
+        if pending is None or self._busy() or getattr(self,"semantic_reviewing",False):return
         self.control_final_pending=None
         lease,dto,revision=pending
-        scope=self.control_session
-        runner=self.control_runner
-        gate=self.command_turn
-        def current():
-            return (scope is not None and self.control_session is scope and self.control_runner is runner
-                    and lease is self.media_lease and self.coordinator.current(lease) and gate is self.command_turn
-                    and self.voice_revision==revision and gate is not None
-                    and gate.valid_final(dto.revision,dto.transcript) and not self.stop_requested)
-        if not current():
-            return
+        scope=self.control_session;runner=self.control_runner;gate=self.command_turn
+        if not self._semantic_current(pending,scope,runner,gate):return
         self._invalidate_scoped_frames()
         self._clear_result_guide()
+        if not dto.follow_up and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True:
+            from .semantic_intent import exact_local_request
+            if not exact_local_request(dto.transcript):
+                self._drop_control_reply()
+                self._start_semantic_proposal(pending,scope,runner,gate)
+                return
+        self._execute_control_final(pending)
+
+    def _execute_control_final(self,pending,*,reviewed_entry=None):
+        lease,dto,revision=pending
+        scope=self.control_session;runner=self.control_runner;gate=self.command_turn
+        def current():return self._semantic_current(pending,scope,runner,gate)
+        if not current():return
+        command_text=None
+        if reviewed_entry is not None:
+            # One-use exact local approval receipt, not an arbitrary replacement
+            # string. Re-evaluate the proposal and all session bindings before
+            # admission. The only producer is the accepted trusted modal.
+            if getattr(self,"semantic_approval",None) is not reviewed_entry:return
+            self.semantic_approval=None
+            original,approved_scope,approved_runner,approved_gate,caps,plan,generation,issued=reviewed_entry
+            from .semantic_intent import canonical_command,capabilities_for
+            if (original is not pending or approved_scope is not scope or approved_runner is not runner or approved_gate is not gate or
+                    generation!=self.generation or not 0<=time.monotonic()-issued<=45 or self.cancel.is_set() or
+                    getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is not True or caps!=capabilities_for(scope)):
+                return
+            command_text=canonical_command(plan,caps)
+            if command_text is None:return
         try:
             if dto.follow_up:
+                if command_text is not None:raise Rejected("Wake-free replies cannot authorize a semantic plan.")
                 offer=getattr(self,"control_reply_offer",None)
                 self.control_reply_offer=None
                 if not gate.valid_follow_up(dto.revision,dto.transcript,dto.local_intent):
@@ -801,7 +945,12 @@ class ConcurrentDesktopController(DesktopController):
                     voice_current=current,local_intent=dto.local_intent)
             else:
                 self._drop_control_reply()
-                command=scope.begin_command(dto.transcript,revision,dto.revision,voice_current=current)
+                # Only the trusted UI review path supplies changed text;
+                # voice current still binds the original actual sealed DTO.
+                command=scope.begin_command(dto.transcript if command_text is None else command_text,
+                    revision,dto.revision,voice_current=current)
+                if command_text is None and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True:
+                    self._remember_semantic_user_turn(dto.transcript)
         except Rejected as exc:
             self.scoped_completed_revision=dto.revision
             self._display("paused",str(exc))
@@ -845,6 +994,9 @@ class ConcurrentDesktopController(DesktopController):
             scope.invalidate_selected_summary()
             scope.revoke_command()
         self.control_final_pending=None
+        self.semantic_pending=None
+        self.semantic_approval=None
+        self.semantic_context=()
         if self.coordinator.cancel_action():
             self._invalidate_action()
 
@@ -857,6 +1009,9 @@ class ConcurrentDesktopController(DesktopController):
         if scope is not None:
             scope.close()
         self.control_final_pending=None
+        self.semantic_pending=None
+        self.semantic_approval=None
+        self.semantic_context=()
         gate=getattr(self,"command_turn",None)
         if gate is not None:
             gate.close()
@@ -1535,6 +1690,8 @@ class ConcurrentDesktopController(DesktopController):
             if kind=="control_final":
                 dto,revision=value
                 self.control_final_pending=(lease,dto,revision)
+            elif kind=="semantic_plan":
+                self.semantic_pending=value
             elif kind=="control_result":
                 self._accept_control_result(lease,value)
             elif kind=="control_reset":
@@ -1610,4 +1767,5 @@ class ConcurrentDesktopController(DesktopController):
                     self._close_control()
                 elif not self._busy():
                     self._dispatch_control_final()
+                    self._dispatch_semantic_review()
             self._compose()

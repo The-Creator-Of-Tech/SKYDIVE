@@ -69,8 +69,10 @@ from allowed_kinds, with kind and argument. You cannot execute an action.
 - back: argument empty, only when offered; local policy will verify return to
   the exact previous committed search page, not arbitrary browser history.
 - compare: argument empty, only when offered for the user's separately
-  consented explicit compare-and-recommend-one-source research objective.
-  The local policy alone supplies exact retained source texts to a separate
+  consented explicit compare research objective. When subject_criteria is
+  nonempty, the separate comparison uses exact approved visible text and
+  these explicitly reviewed criteria to compare subjects, not reading sources.
+  The local policy alone supplies exact retained text to the separate
   text-only model comparison. Never propose a recommendation or body here.
 - direct_save: argument empty, only when offered after required source
   receipts. The local policy alone constructs and saves the exact document

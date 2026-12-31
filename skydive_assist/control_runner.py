@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from .control_planner import ControlProposal, plan_control_step
 from .research_comparison import compare_research_sources
+from .subject_comparison import compare_subjects, SubjectComparisonResult
 from .control_session import ControlSession, ActionEvidence, VisibleLink, DirectSaveEvidence, _text_digest
 from .desktop_broker import _LinkedCancellation, DesktopAction, DesktopBroker, DesktopReceipt, TaskAuthorization, _same_path, _draft_hashes, _normalize_newlines
 from .document_workflow import _selected_path, _parent_snapshot, _verify_saved_bytes
@@ -55,7 +56,7 @@ def _observation_same(a, b):
 class ControlRunner:
     def __init__(self, scope: ControlSession, *, output_path=None, output_parents=None,
                  planner=plan_control_step, switch_foreground=None, direct_output=None,
-                 research_comparator=compare_research_sources):
+                 research_comparator=compare_research_sources,subject_comparator=compare_subjects):
         if type(scope) is not ControlSession:
             raise Rejected("CONTROL: Actual local session grant required.")
         from .direct_summary_output import DirectSummaryOutput
@@ -71,6 +72,8 @@ class ControlRunner:
         self.planner = planner
         if not callable(research_comparator):raise Rejected("CONTROL: Invalid bounded research comparison adapter.")
         self.research_comparator=research_comparator
+        if not callable(subject_comparator):raise Rejected("CONTROL: Invalid subject comparison adapter.")
+        self.subject_comparator=subject_comparator
         self.switch_foreground = switch_foreground
         self.browser = None
         self.notepad = None
@@ -609,6 +612,7 @@ class ControlRunner:
                 context={"compound_research":True,"research_topic":command.compound_topic,
                          "required_sources":command.compound_source_count,
                          "explicit_compare_and_recommend":command.compound_compare,
+                         "subject_criteria":list(command.subject_criteria),
                          "retained_sources":local.get("retained_sources",0),
                          "remaining_actions":self.scope.remaining_actions,
                          "approved_public_hosts":list(self.scope.approved_hosts),
@@ -714,6 +718,8 @@ class ControlRunner:
                     try:
                         finish(p,ActionEvidence("summarize","chrome",_identity_key(self.browser.identity),True,
                             text=value,sha256=digest,source_url=current.url))
+                        if command.subject_criteria:
+                            self.scope.retain_subject_evidence(command,actual,current)
                     except Exception:self.scope.fail(p);raise
                     continue
                 if kind=="back":
@@ -738,8 +744,22 @@ class ControlRunner:
                 if kind=="compare":
                     if value!="" or not command.compound_compare:
                         raise Rejected("CONTROL: Model cannot expand research comparison authority.")
-                    from .control_session import ResearchComparisonRequest,ResearchComparisonResult
                     before=stage_observation()
+                    if command.subject_criteria:
+                        request=self.scope.reserve_subject_comparison(command,observation=before)
+                        def subject_guard():return browser_guard() and self.scope.subject_comparison_current(command,request)
+                        if not subject_guard():raise Rejected("CONTROL: Subject comparison revoked before visible text transfer.")
+                        report("thinking","Comparing actual candidate subjects by the explicitly reviewed criteria; quoted visible evidence only.")
+                        result=self.subject_comparator(request,remote_consent=True,guard_ok=subject_guard)
+                        if type(result) is not SubjectComparisonResult or not subject_guard():raise Rejected("CONTROL: Invalid/revoked subject comparison.")
+                        watermark=self.scope.subject_comparison_watermark(command,request)
+                        if type(watermark) not in (int,float):raise Rejected("CONTROL: Exact subject comparison watermark unavailable.")
+                        after=fresh_after(before,later_than=watermark)
+                        if not subject_guard() or self.scope.finish_subject_comparison(command,request,before,after,result) is not True:
+                            raise Rejected("CONTROL: Exact subject evidence or comparison failed independent recheck.")
+                        actions.append("compare")
+                        continue
+                    from .control_session import ResearchComparisonRequest,ResearchComparisonResult
                     request=self.scope.reserve_compound_comparison(command,observation=before)
                     if type(request) is not ResearchComparisonRequest:
                         raise Rejected("CONTROL: Exact one-use retained research comparison request unavailable.")
@@ -777,8 +797,8 @@ class ControlRunner:
                         finish(p,DirectSaveEvidence(self.direct_output.identity_key,evidence))
                         return ControlResult(tuple(actions),"Verified new research file saved: "+leaf+
                             ". "+str(command.compound_source_count)+" distinct approved public source snapshots, exact UTF-8 bytes verified. "+
-                            ("Includes the explicitly requested model comparison and source recommendation or stated uncertainty. "
-                             if command.compound_compare else "")+
+                            ("Includes criteria-based subject evidence, model inference and recommendation or stated uncertainty. " if command.subject_criteria else
+                             "Includes the explicitly requested model comparison and source recommendation or stated uncertainty. " if command.compound_compare else "")+
                             "Model-generated analysis and summaries are not independently verified facts.",saved=True)
                     except Exception:
                         self.scope.fail(p)

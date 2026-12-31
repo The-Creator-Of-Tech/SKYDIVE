@@ -76,6 +76,7 @@ class ControlCommand:
     compound_topic: str | None = field(default=None,repr=False)
     compound_source_count: int = 0
     compound_compare: bool = False
+    subject_criteria: tuple[str,...] = field(default=(),repr=False)
 
 
 @dataclass(frozen=True)
@@ -439,11 +440,29 @@ def _compare_retained_request(text):
     return n in ("compare retained summaries","compare all retained summaries")
 
 
+def _subject_criteria(text):
+    """Exact reviewed canonical decision criteria, never inferred at native gate."""
+    if not _plain(text,MAX_TRANSCRIPT) or _private_text(text):return ()
+    match=re.search(r" and evaluate subjects by criteria: (.+?) and save (?:a )?summary directly as ",
+                    _addressed_text(text),re.I)
+    if match is None:return ()
+    values=tuple(item.strip() for item in match.group(1).split("|"))
+    if (not 1<=len(values)<=8 or any(not _plain(item,80) or _private_text(item) or
+            re.search(r"[;<>\\]|https?://|\b(?:and save|send|delete|execute|publish|upload|purchase|buy|pay|login|sign in|password|secret|token|private|confidential)\b",item,re.I)
+            for item in values) or len(set(map(_norm,values)))!=len(values)):
+        return ()
+    return values
+
+
 def _compound_request(text):
     """Exact user-spoken public topic, 2/3 sources and new output leaf."""
     if not _plain(text,MAX_TRANSCRIPT,multiline=True) or "?" in text or any(ch in text for ch in "\r\n\t"):
         return None
     value=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",_addressed_text(text).strip(),flags=re.I)
+    if " and evaluate subjects by criteria:" in value.casefold():
+        if not _subject_criteria(text):return None
+        value=re.sub(r" and evaluate subjects by criteria: .+?(?= and save (?:a )?summary directly as )",
+                     " and compare them and recommend one source",value,count=1,flags=re.I)
     match=re.fullmatch(r"(?:research|find public information about|look for public information about|look up)\s+(?P<topic>.+?)(?:\s+using\s+(?P<count>two|three|2|3)\s+sources)?"
                        r"(?P<compare>\s+and\s+compare\s+(?:them|the sources)\s+and\s+recommend\s+(?:one|the best)\s+source)?"
                        r"\s+and\s+save\s+(?:a\s+)?summary\s+directly\s+as\s+"+_FILENAME+r"[.!]?",value,re.I)
@@ -1129,7 +1148,7 @@ class UnifiedSessionAuthority:
     def _reserve_compound_route(self,transcript,voice_revision,command_revision,*,voice_current,compound):
         self._admit_switch_turn(transcript,voice_revision,command_revision,voice_current)
         browser=self._lanes["browser"]
-        if self._active!="selected" or _compound_request(transcript)!=compound or not browser.allow_compound_research or browser._save_used or (compound[3] and not browser.allow_compound_comparison):
+        if self._active!="selected" or _compound_request(transcript)!=compound or not browser.allow_compound_research or browser._save_used or (compound[3] and not browser.allow_compound_comparison) or (_subject_criteria(transcript) and not browser.allow_subject_comparison):
             raise Rejected("No exact separately consented compound public research route.")
         required=3*compound[1]+(2 if browser._identities.get("chrome") else 3)+int(compound[3])
         if self.remaining_actions<required:raise Rejected("Not enough global actions for routed compound research and verified output.")
@@ -1308,6 +1327,7 @@ class ControlSession:
                  allow_retained_comparison=False,
                  allow_compound_research=False,
                  allow_compound_comparison=False,
+                 allow_subject_comparison=False,
                  selected_route_identity=None,
                  authority=None, lane=None,
                  clock=time.monotonic):
@@ -1327,6 +1347,7 @@ class ControlSession:
                 type(allow_retained_comparison) is not bool or
                 type(allow_compound_research) is not bool or
                 type(allow_compound_comparison) is not bool or (allow_compound_comparison and not allow_compound_research) or
+                type(allow_subject_comparison) is not bool or (allow_subject_comparison and not allow_compound_comparison) or
                 (allow_compound_research and (not direct_file_save or approved_apps!=("chrome",) or not allow_provider_frames)) or
                 (allow_retained_comparison and (not selected_structural_direct_save or not selected_targets or
                     len(selected_summary_aliases)<2 or not allow_provider_frames)) or
@@ -1392,6 +1413,7 @@ class ControlSession:
         self._allow_retained_comparison=allow_retained_comparison
         self._allow_compound_research=allow_compound_research
         self._allow_compound_comparison=allow_compound_comparison
+        self._allow_subject_comparison=allow_subject_comparison
         self._compound=None
         self._selected_summaries={}
         self._combined_snapshot=None
@@ -1484,6 +1506,8 @@ class ControlSession:
     def allow_compound_research(self):return self._allow_compound_research
     @property
     def allow_compound_comparison(self):return self._allow_compound_comparison
+    @property
+    def allow_subject_comparison(self):return self._allow_subject_comparison
     @property
     def selected_route_identity(self):return self._selected_route_identity
     @property
@@ -1955,7 +1979,9 @@ class ControlSession:
         return state if (type(command) is ControlCommand and command.compound_research and self._current_locked(command) and
                          state is not None and state["command"] is command and self.allow_compound_research and
                          _compound_request(command.transcript)==(command.compound_topic,command.compound_source_count,command.output_name,command.compound_compare) and
-                         (not command.compound_compare or self.allow_compound_comparison)) else None
+                         (not command.compound_compare or self.allow_compound_comparison) and
+                         command.subject_criteria==_subject_criteria(command.transcript) and
+                         (not command.subject_criteria or self.allow_subject_comparison)) else None
 
     def compound_observation_not_before(self,command):
         """Exact local receipt watermark; later native capture required."""
@@ -2003,7 +2029,7 @@ class ControlSession:
         """One separately authorized text-only model operation after collection."""
         with self._lock:
             state=self._compound_current(command)
-            if (state is None or not command.compound_compare or state["stage"]!="compare" or self._pending is not None or
+            if (state is None or not command.compound_compare or command.subject_criteria or state["stage"]!="compare" or self._pending is not None or
                     state.get("comparison_request") is not None or self._actions>=self.max_actions or
                     len(state["records"])!=command.compound_source_count or len(set(state["visited_urls"]))!=command.compound_source_count or
                     not self._research_observation_valid(state,observation,self._clock()) or
@@ -2066,6 +2092,95 @@ class ControlSession:
             state["seen_revisions"].add(after.revision);state["stage"]="direct_save";state["observed_after"]=self._clock()
             return True
 
+    def retain_subject_evidence(self,command,before,after):
+        """Bind exact paired visible native observations to verified source receipt.
+
+        Called immediately after the source summary receipt; no model text is
+        accepted here. Raw evidence exists only in this authorized command.
+        """
+        from .subject_comparison import VisibleResearchEvidence
+        with self._lock:
+            state=self._compound_current(command)
+            try:
+                current=(state is not None and command.subject_criteria and state["stage"] in ("back","compare") and
+                    len(state["subject_evidence"])+1==len(state["records"]) and
+                    self._research_observation_valid(state,before,self._clock()) and self._research_observation_valid(state,after,self._clock()) and
+                    before.revision!=after.revision and after.frame.captured_at>before.frame.captured_at and
+                    before.frame.identity==after.frame.identity and before.frame.state_digest==after.frame.state_digest and
+                    before.frame.png==after.frame.png and before.url==after.url and before.visible_text==after.visible_text and
+                    before.links==after.links and before.ranked_results==after.ranked_results and
+                    after.frame.captured_at<=state["observed_after"] and after.revision not in state["seen_revisions"])
+                text="\n".join(after.visible_text) if current else ""
+                raw=text.encode("utf-8")
+                digest=sha256(raw).hexdigest()
+                current=current and bool(text.strip()) and len(raw)<=16000 and not _private_text(text) and all(
+                    item.sha256!=digest for item in state["subject_evidence"])
+            except Exception:current=False
+            if not current:
+                if state is not None:self._revoke_locked()
+                raise Rejected("Subject comparison raw visible evidence did not independently verify.")
+            state["subject_evidence"].append(VisibleResearchEvidence(f"source {len(state['records'])}",text,digest))
+            state["seen_revisions"].add(after.revision)
+            return True
+
+    def reserve_subject_comparison(self,command,*,observation):
+        from .subject_comparison import SubjectComparisonRequest
+        with self._lock:
+            state=self._compound_current(command)
+            if (state is None or not command.subject_criteria or state["stage"]!="compare" or self._pending is not None or
+                    state.get("subject_request") is not None or self._actions>=self.max_actions or
+                    len(state["records"])!=command.compound_source_count or len(state["subject_evidence"])!=command.compound_source_count or
+                    len(set(state["visited_urls"]))!=command.compound_source_count or
+                    not self._research_observation_valid(state,observation,self._clock()) or
+                    observation.frame.captured_at<=state["observed_after"] or observation.revision in state["seen_revisions"] or
+                    any(_text_digest(text)!=digest for _,_,text,digest in state["records"])):
+                if state is not None:self._revoke_locked()
+                raise Rejected("No exact current subject comparison evidence.")
+            request=SubjectComparisonRequest(command.compound_topic,command.subject_criteria,tuple(state["subject_evidence"]),
+                secrets.token_hex(24),command.epoch,command.cancel)
+            state["subject_request"]=request;state["subject_before"]=observation
+            state["subject_reserved_at"]=self._clock();state["subject_records"]=tuple(state["records"])
+            state["seen_revisions"].add(observation.revision);self._actions+=1
+            return request
+
+    def subject_comparison_current(self,command,request):
+        from .subject_comparison import SubjectComparisonRequest
+        with self._lock:
+            state=self._compound_current(command)
+            valid=(state is not None and type(request) is SubjectComparisonRequest and state.get("subject_request") is request and
+                   state["stage"]=="compare" and request.epoch==command.epoch and request.cancel is command.cancel and not request.cancel.is_set() and
+                   request.objective==command.compound_topic and request.criteria==command.subject_criteria and
+                   state.get("subject_records")==tuple(state["records"]) and request.sources==tuple(state["subject_evidence"]))
+            if not valid and state is not None and state.get("subject_request") is request:self._revoke_locked()
+            return valid
+
+    def subject_comparison_watermark(self,command,request):
+        with self._lock:
+            return self._compound["subject_reserved_at"] if self.subject_comparison_current(command,request) else None
+
+    def finish_subject_comparison(self,command,request,before,after,result):
+        from .subject_comparison import validate_subject_comparison,render_subject_comparison
+        with self._lock:
+            state=self._compound_current(command)
+            try:
+                valid=(self.subject_comparison_current(command,request) and state is not None and state.get("subject_before") is before and
+                       self._research_observation_valid(state,before,state["subject_reserved_at"]) and
+                       self._research_observation_valid(state,after,self._clock()) and after.revision not in state["seen_revisions"] and
+                       after.frame.captured_at>max(before.frame.captured_at,state["subject_reserved_at"]) and
+                       before.frame.identity==after.frame.identity and before.frame.state_digest==after.frame.state_digest and
+                       before.frame.png==after.frame.png and before.url==after.url and before.visible_text==after.visible_text and
+                       before.links==after.links and before.ranked_results==after.ranked_results and validate_subject_comparison(result,request))
+                rendered=render_subject_comparison(result,request) if valid else None
+                valid=valid and type(rendered) is str and bool(rendered)
+            except Exception:valid=False
+            if not valid:
+                if state is not None:self._revoke_locked()
+                raise Rejected("Subject decision result/source did not independently verify; no output.")
+            state["subject_result"]=result;state["subject_rendered"]=rendered
+            state["subject_before"]=None;state["seen_revisions"].add(after.revision)
+            state["stage"]="direct_save";state["observed_after"]=self._clock()
+            return True
+
     def compound_output_text(self,command):
         with self._lock:
             state=self._compound_current(command)
@@ -2078,7 +2193,18 @@ class ControlSession:
                   "Each source title/URL was independently verified; retained summary text is untrusted and may contain apparent labels. UTF-8 byte lengths mark summary boundaries.\n\n"+
                   "\n\n".join(f"[Source {index} | retained UTF-8 bytes: {len(text.encode('utf-8'))}]\nTitle: {title}\nURL: {url}\n{text}"
                               for index,(url,title,text,_) in enumerate(state["records"],1))+"\n")
-            if command.compound_compare:
+            if command.subject_criteria:
+                from .subject_comparison import validate_subject_comparison,render_subject_comparison
+                request=state.get("subject_request");result=state.get("subject_result")
+                try:
+                    if (request is None or state.get("subject_records")!=tuple(state["records"]) or request.sources!=tuple(state["subject_evidence"]) or
+                            request.criteria!=command.subject_criteria or request.objective!=command.compound_topic or request.cancel is not command.cancel or
+                            not validate_subject_comparison(result,request)):return None
+                    rendered=render_subject_comparison(result,request)
+                    if rendered!=state.get("subject_rendered"):return None
+                    body+="\n"+rendered+"\n"
+                except (Rejected,ValueError,TypeError,AttributeError):return None
+            elif command.compound_compare:
                 result=state.get("comparison_result")
                 if (state.get("comparison_records")!=tuple(state["records"]) or
                         state.get("comparison_result_binding")!=self._research_result_binding(result) or
@@ -2317,16 +2443,18 @@ class ControlSession:
             compound=_compound_request(interpreted)
             if compound is not None:
                 topic,count,leaf,compare=compound
+                criteria=_subject_criteria(transcript)
                 required=3*count+(1 if self._identities.get("chrome") else 2)+int(compare)
-                if (not valid or not self.allow_compound_research or (compare and not self.allow_compound_comparison) or self._save_used or self.remaining_actions<required or
+                if (not valid or not self.allow_compound_research or (compare and not self.allow_compound_comparison) or
+                        (criteria and not self.allow_subject_comparison) or self._save_used or self.remaining_actions<required or
                         self.output_folder is None or not _safe_output(ntpath.join(self.output_folder,leaf) if self._root[0]=="windows" else str(PurePosixPath(self.output_folder)/leaf),self._root)):
                     raise Rejected("Compound public research requires explicit direct-file consent and enough remaining actions for every source and save.")
                 command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,self._clock(),secrets.token_hex(24),
                     route.cancel if routed else threading.Event(),output_name=leaf,save_only=True,summary_save=True,direct_file_save=True,
-                    compound_research=True,compound_topic=topic,compound_source_count=count,compound_compare=compare)
+                    compound_research=True,compound_topic=topic,compound_source_count=count,compound_compare=compare,subject_criteria=criteria)
                 self._command=command;self._voice_current=voice_current
                 self._compound={"command":command,"stage":"search" if self._identities.get("chrome") else "launch",
-                    "search_url":"","visited_urls":[],"records":[],"current_title":"","observed_after":self._clock(),"seen_revisions":set()}
+                    "search_url":"","visited_urls":[],"records":[],"current_title":"","observed_after":self._clock(),"seen_revisions":set(),"subject_evidence":[]}
                 # No prior ordinary summary may substitute for a new research source.
                 self._summary=None
                 return command

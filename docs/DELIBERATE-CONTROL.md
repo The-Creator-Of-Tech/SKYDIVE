@@ -459,6 +459,47 @@ general desktop autonomy or general advice/recommendation. Actual
 ordinary-user Windows Chrome and live Gemini end-to-end acceptance
 still remain unverified.
 
+### Semantic intent and actual subject criteria
+
+The optional local semantic-intent choice is off by default and independent of
+scope grants. A non-exact deliberate sealed turn can enter an additional
+text-only Gemini request. The payload is strictly limited to the current
+utterance, at most six previous bounded user utterances from this scope and
+public enumerated capability/app labels. No native handles, screen data,
+local files/paths or credentials are included. Obvious private and credential
+material is rejected conservatively, not a comprehensive DLP guarantee. Model
+returns an exact typed proposal, clarification or unsupported result. A trusted
+local modal shows original utterance, interpreted goal, exact operation and
+existing output directory if relevant. A single approval with the same current
+voice revision and generation is required before normal independent command
+admission. Stale, repeated, expired, declined or cancelled proposals never
+mint native authority. Exact existing routine commands do not enter this path.
+Context is bounded, not general persistent memory. Plans containing multiple
+separate operations are not automatically executed; the one-step research
+report capability invokes its already implemented independently verified
+compound executor. No automatic arbitrary execution or action-oriented
+wake-free authority is added here.
+
+The optional subject comparison is separate from source-summary comparison and
+requires its own raw visible-text checkbox. An explicitly reviewed exact subject
+report binds the public topic, 2/3 source count, 1–8 criteria and new filename.
+During each independently verified source summary, the runner binds identical
+before/after visible text to that exact source receipt; after collection, one
+text-only comparison request is bound to the ordered snapshot hashes and same
+command token/epoch. The response identifies subjects using literal visible
+identity quotes; each requested criterion is observed (exact quote evidence),
+missing or conflicting (distinct quotes from different approved URLs). The
+local validator rejects invented subjects, quotes, unsupported citation IDs,
+criteria changes, stale source or incomplete/bad result before a file is
+created. A recommendation is limited to an actual supplied subject with all
+requested criteria observed and comparison evidence; otherwise it may abstain.
+The model's inference is explicitly labelled unverified and quote membership
+does not establish correctness of source claims or semantic relevance. Distinct
+URLs do not prove independent organizations. The output retains original source
+summary sections plus deterministic subject evidence rendering. It has no
+Notepad fallback, no extra provider dispatch after the comparison and no
+external action. Raw visible text is retained only within the current command.
+
 ### Selected ordinary app and reviewed-set summary export
 
 The single-app flow below also supports an exact 2–4 member reviewed window
