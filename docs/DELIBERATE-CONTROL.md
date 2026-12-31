@@ -781,3 +781,37 @@ claim. The user's rendered offline regression is preserved without altering
 assertions (Library metadata 4500 bytes; rendered text 4499 bytes, SHA256
 9ded32a4ded241cbaa6ce8204aa00dee4113ad650eee663751d401fd6477e1a0; the original
 binary transfer could not be completed).
+
+
+### Distinct qualifying-subject target versus source visit budget
+
+A subject-report proposal carries a separate explicit requested distinct
+candidate target (one to four) alongside its already reviewed two- or
+three-source visit budget. Recognizable English, Hindi and Hinglish positive
+cardinals are checked independently; numeric price/time/unit requirements
+and source/page/website counts are not candidates. The pending semantic draft
+retains this target across follow-ups, and review displays both counts.
+Exact requested source limits cannot be silently increased. Ambiguous,
+unsupported or omitted intent is rejected or clarified, not executed as an
+ordinary search.
+
+The native command, source reservation, provider comparison request and
+verified file sink are bound to the same exact target. The local ledger
+counts distinct evidence-bound names that satisfy independently checked
+reviewed mandatory/exclusion predicates, not URLs or duplicated candidate
+names. Unknown, conflicting, violated or ambiguous evidence does not pad the
+qualifying count. With an explicit target and no independently enforced
+mandatory predicates, qualification is not established; names and comparison
+completeness remain separate. An otherwise permissible recommendation is
+withheld when the target cannot be met; a genuinely ineligible recommendation
+is still rejected. The approved report and result show the actual shortfall.
+No additional source visits, query expansion, provider retries or permissions
+are implied.
+
+The evidence-bound count is not independent real-world identity or public
+claim verification, and predicates are exact *reviewed* model proposals, not
+a guarantee that every arbitrary natural-language qualifier was extracted.
+Inspect the reviewed predicates and evidence. The two-/three-source budget
+can yield multiple distinct names on one page, or fewer qualified names than
+pages. Synthetic browser/model and actual pinned NTFS output tests remain
+separate from real interactive Chrome and Gemini acceptance.

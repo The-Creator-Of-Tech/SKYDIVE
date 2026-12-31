@@ -694,6 +694,7 @@ class ControlRunner:
                          "remaining_actions":self.scope.remaining_actions,
                          "approved_public_hosts":list(self.scope.approved_hosts),
                          "verified_steps_this_turn":list(actions)}
+                if command.subject_target_count:context["target_subject_count"]=command.subject_target_count
                 if command.subject_constraints:
                     context["subject_requirements"]=[{"criterion_id":c.criterion_id,"strength":c.strength,"relation":c.relation,"value":c.value,"unit":c.unit} for c in command.subject_constraints]
                 actual=None;screen=None;screen_parts=();members={}
@@ -861,6 +862,14 @@ class ControlRunner:
                 if kind=="direct_save":
                     if value!="":raise Rejected("CONTROL: Model cannot choose research filename or document body.")
                     text=self.scope.compound_output_text(command)
+                    count_status=self.scope.subject_count_status(command) if command.subject_criteria else None
+                    if command.subject_criteria and count_status is None:
+                        raise Rejected("CONTROL: Exact independently accepted subject count unavailable.")
+                    count_message=""
+                    if count_status is not None and count_status.requested_count:
+                        count_message=(f"{len(count_status.qualified_ids)} distinct names qualified under independently checked reviewed mandatory predicates "
+                            f"from {count_status.visible_source_count} retained visible sources. Requested {count_status.requested_count}; shortfall {count_status.shortfall}. ")
+                        if count_status.shortfall:count_message+="Target not met; no additional browsing was authorized and no overall recommendation is claimed. "
                     destination=self.scope.save_command_path(command);leaf=command.output_name
                     if self.direct_output is None or not text or not destination or not leaf:
                         raise Rejected("CONTROL: Required independently retained research sources or exact file grant incomplete.")
@@ -880,7 +889,7 @@ class ControlRunner:
                         finish(p,DirectSaveEvidence(self.direct_output.identity_key,evidence))
                         return ControlResult(tuple(actions),"Verified new research file saved: "+leaf+
                             ". "+str(command.compound_source_count)+" distinct approved public source snapshots, exact UTF-8 bytes verified. "+
-                            ("Includes criteria-based subject evidence, model inference and recommendation or stated uncertainty. " if command.subject_criteria else
+                            (count_message+"Includes criteria-based subject evidence, model inference and recommendation or stated uncertainty. " if command.subject_criteria else
                              "Includes the explicitly requested model comparison and source recommendation or stated uncertainty. " if command.compound_compare else "")+
                             "Model-generated analysis and summaries are not independently verified facts.",saved=True)
                     except Exception:

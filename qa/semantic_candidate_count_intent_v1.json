@@ -1,0 +1,51 @@
+[
+  [
+    "target3_sources2",
+    "Find three free beginner courses in Hindi, review only two websites, and save as courses.txt.",
+    2,
+    3,
+    true
+  ],
+  [
+    "target3_sources2_badtarget",
+    "Find three free beginner courses in Hindi, review only two websites, and save as courses.txt.",
+    2,
+    2,
+    false
+  ],
+  [
+    "target3_sources2_badbudget",
+    "Find three free beginner courses in Hindi, review only two websites, and save as courses.txt.",
+    3,
+    3,
+    false
+  ],
+  [
+    "no_target_subject_invent",
+    "Compare free beginner courses in Hindi, review two websites, and save as courses.txt.",
+    2,
+    3,
+    false
+  ],
+  [
+    "explicit_limit_above",
+    "Find five free beginner courses in Hindi, review two websites, and save as courses.txt.",
+    2,
+    4,
+    false
+  ],
+  [
+    "college_hinglish",
+    "Teen free Hindi beginner courses dhundo; do sources dekhna; courses.txt mein save karo.",
+    2,
+    3,
+    true
+  ],
+  [
+    "course_durations_not_count",
+    "Compare free Hindi courses under three hours; review two websites; save as courses.txt.",
+    2,
+    3,
+    false
+  ]
+]

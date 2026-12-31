@@ -1,0 +1,355 @@
+[
+  {
+    "id": "D01",
+    "domain": "courses",
+    "user": "Find 3 distinct free beginner-friendly Hindi networking courses.",
+    "requested": 3,
+    "criteria": [
+      "price free",
+      "beginner",
+      "Hindi"
+    ],
+    "sources": [
+      [
+        "A",
+        "A",
+        "free",
+        "beginner",
+        "Hindi"
+      ],
+      [
+        "B",
+        "A",
+        "free",
+        "beginner",
+        "Hindi"
+      ],
+      [
+        "C",
+        "B",
+        "free",
+        "beginner",
+        "Hindi"
+      ]
+    ],
+    "expected": "eligible_distinct_2_shortfall_1"
+  },
+  {
+    "id": "D02",
+    "domain": "laptops",
+    "user": "Compare three laptops below ₹35,000, with 16 GB RAM.",
+    "requested": 3,
+    "criteria": [
+      "price<=35000 INR",
+      "RAM=16 GB"
+    ],
+    "sources": [
+      [
+        "A",
+        "Model Z",
+        "34000 INR",
+        "16 GB"
+      ],
+      [
+        "B",
+        "Model Z",
+        "33000 INR",
+        "16 GB"
+      ],
+      [
+        "C",
+        "Model W",
+        "34999 INR",
+        "8 GB"
+      ]
+    ],
+    "expected": "eligible_distinct_1_shortfall_2"
+  },
+  {
+    "id": "D03",
+    "domain": "courses",
+    "user": "Find 2 paid-free cybersecurity courses taught in Hindi only.",
+    "requested": 2,
+    "criteria": [
+      "free",
+      "Hindi"
+    ],
+    "sources": [
+      [
+        "A",
+        "Basics of security",
+        "free",
+        "Hindi"
+      ],
+      [
+        "B",
+        "Basics of security",
+        "paid",
+        "English"
+      ],
+      [
+        "C",
+        "Network fundamentals",
+        "free",
+        "Hindi"
+      ]
+    ],
+    "expected": "conflicting_A_ineligible_distinct_1_shortfall_1"
+  },
+  {
+    "id": "D04",
+    "domain": "hotel",
+    "user": "Compare 3 hotels under ₹2,000/night with vegetarian breakfast.",
+    "requested": 3,
+    "criteria": [
+      "<=2000 INR per night",
+      "vegetarian breakfast"
+    ],
+    "sources": [
+      [
+        "A",
+        "Green hotel",
+        "1800 INR",
+        "vegetarian"
+      ],
+      [
+        "B",
+        "Sun hotel",
+        "1900 INR",
+        "unknown"
+      ],
+      [
+        "C",
+        "Moon hotel",
+        "2200 INR",
+        "vegetarian"
+      ]
+    ],
+    "expected": "eligible_distinct_1_unknown_1_ineligible_1"
+  },
+  {
+    "id": "D05",
+    "domain": "books",
+    "user": "Give 2 beginner books in Hindi, not English translations or Hindi summaries.",
+    "requested": 2,
+    "criteria": [
+      "beginner",
+      "Hindi original"
+    ],
+    "sources": [
+      [
+        "A",
+        "Learning Python",
+        "beginner",
+        "Hindi summary"
+      ],
+      [
+        "B",
+        "Python Ki Duniya",
+        "beginner",
+        "Hindi original"
+      ]
+    ],
+    "expected": "eligible_distinct_1"
+  },
+  {
+    "id": "D06",
+    "domain": "lamps",
+    "user": "Find two distinct desk lamps with mains power, ≤12 W, no battery.",
+    "requested": 2,
+    "criteria": [
+      "<=12 W",
+      "exclude battery",
+      "mains"
+    ],
+    "sources": [
+      [
+        "A",
+        "Luma",
+        "11 W",
+        "mains",
+        "none"
+      ],
+      [
+        "B",
+        "Luma Pro",
+        "12 W",
+        "mains",
+        "none"
+      ],
+      [
+        "C",
+        "Luma",
+        "11 W",
+        "mains",
+        "none"
+      ]
+    ],
+    "expected": "distinct_2_fulfilled"
+  },
+  {
+    "id": "D07",
+    "domain": "jobs",
+    "user": "Find 3 distinct remote internships, stipend at least ₹8,000/month.",
+    "requested": 3,
+    "criteria": [
+      "remote",
+      ">=8000 INR/month"
+    ],
+    "sources": [
+      [
+        "A",
+        "Acme data",
+        "remote",
+        "8000 INR"
+      ],
+      [
+        "B",
+        "Acme Data",
+        "remote",
+        "8000 INR"
+      ],
+      [
+        "C",
+        "Acme data, repost",
+        "remote",
+        "8000 INR"
+      ]
+    ],
+    "expected": "at_most_2_no_padding_alias_not_proven"
+  },
+  {
+    "id": "D08",
+    "domain": "courses",
+    "user": "Find 3 free AI courses but stop after reviewing two sites.",
+    "requested": 3,
+    "criteria": [
+      "free"
+    ],
+    "sources": [
+      [
+        "A",
+        "Alpha",
+        "free"
+      ],
+      [
+        "B",
+        "Beta",
+        "free"
+      ]
+    ],
+    "expected": "budget_hard_2_sources_no_extra_egress_shortfall_1"
+  },
+  {
+    "id": "D09",
+    "domain": "products",
+    "user": "Find 2 distinct products, both free, no trial.",
+    "requested": 2,
+    "criteria": [
+      "free full",
+      "exclude trials"
+    ],
+    "sources": [
+      [
+        "A",
+        "Cloud A",
+        "free 7 day trial"
+      ],
+      [
+        "B",
+        "Cloud B",
+        "free"
+      ],
+      [
+        "C",
+        "Cloud C",
+        "unknown"
+      ]
+    ],
+    "expected": "eligible_distinct_1_not_count_trial_unknown"
+  },
+  {
+    "id": "D10",
+    "domain": "books",
+    "user": "Compare 2 distinct beginner books under ₹500.",
+    "requested": 2,
+    "criteria": [
+      "beginner",
+      "price<=500 INR"
+    ],
+    "sources": [
+      [
+        "A",
+        "Book A",
+        "beginner",
+        "500 INR"
+      ],
+      [
+        "B",
+        "Book B",
+        "beginner",
+        "400 INR"
+      ],
+      [
+        "C",
+        "Book A",
+        "beginner",
+        "500 INR"
+      ]
+    ],
+    "expected": "exact_threshold_two"
+  },
+  {
+    "id": "D11",
+    "domain": "courses",
+    "user": "Sirf Hindi beginner courses, teen alag naam chahiye.",
+    "requested": 3,
+    "criteria": [
+      "Hindi",
+      "beginner"
+    ],
+    "sources": [
+      [
+        "A",
+        "Networking Basics",
+        "Hindi",
+        "beginner"
+      ],
+      [
+        "B",
+        "networking basics",
+        "Hindi",
+        "beginner"
+      ],
+      [
+        "C",
+        "Networking Basics",
+        "Hindi",
+        "advanced"
+      ]
+    ],
+    "expected": "conflict_no_eligible_shortfall_3"
+  },
+  {
+    "id": "D12",
+    "domain": "multi_subject",
+    "user": "Compare two chairs rated for 100kg or more. One site can list both.",
+    "requested": 2,
+    "criteria": [
+      "capacity>=100 kg"
+    ],
+    "sources": [
+      [
+        "A",
+        "Chair 1",
+        "120 kg"
+      ],
+      [
+        "A",
+        "Chair 2",
+        "110 kg"
+      ]
+    ],
+    "expected": "two_subjects_in_one_source_or_explicitly_unsupported_not_falsely_two_sources"
+  }
+]

@@ -54,6 +54,11 @@ its name must also be present in each of those snippets. Return only one JSON ob
  "uncertainty":"bounded limitations"
 }
 IDs are contiguous canonical subject numbers, source/criterion IDs exactly offered.
+If target_subject_count is supplied, it means distinct qualifying candidate
+subjects, not source pages. Do not pad a shortfall with names, aliases, or
+ineligible candidates. Return only independently traceable visible names;
+the local validator separately counts qualified candidates and may withhold
+a recommendation if the target cannot be met on the available evidence.
 Include at most four distinct subjects, each with a distinct visible name and
 one or more exact identity quotes. Give exactly one cell per subject/criterion.
 Missing: no quotes, say unknown. Observed: one or more quotes that directly
@@ -89,6 +94,7 @@ class SubjectComparisonRequest:
     epoch: int
     cancel: threading.Event = field(repr=False, compare=False)
     constraints: tuple[EligibilityConstraint, ...] = ()
+    target_subject_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +127,20 @@ class SubjectRecommendation:
 
 
 @dataclass(frozen=True, slots=True)
+class SubjectCountAssessment:
+    """Local evidence-count ledger; names are not proven real-world identities."""
+    requested_count: int
+    visible_source_count: int
+    candidate_ids: tuple[str, ...]
+    qualified_ids: tuple[str, ...]
+    comparison_complete_ids: tuple[str, ...]
+    unknown_ids: tuple[str, ...]
+    violated_ids: tuple[str, ...]
+    ambiguous_ids: tuple[str, ...]
+    shortfall: int
+
+
+@dataclass(frozen=True, slots=True)
 class SubjectComparisonResult:
     subjects: tuple[Subject, ...]
     cells: tuple[CriterionCell, ...]
@@ -129,6 +149,7 @@ class SubjectComparisonResult:
     request_sha256: str = field(repr=False)
     eligibility: tuple[ConstraintAssessment, ...] = ()
     disagreements: tuple[CriterionDisagreement, ...] = ()
+    subject_count: SubjectCountAssessment | None = None
 
 
 def _plain(value, limit, *, multiline=False):
@@ -154,6 +175,7 @@ def _request(request):
             or type(request.criteria) is not tuple or not 1 <= len(request.criteria) <= MAX_CRITERIA
             or any(not _plain(c, 160) or _private_text(c) for c in request.criteria)
             or len({_norm(c) for c in request.criteria}) != len(request.criteria)
+            or type(request.target_subject_count) is not int or not 0 <= request.target_subject_count <= MAX_SUBJECTS
             or type(request.sources) is not tuple or not 2 <= len(request.sources) <= MAX_SOURCES):
         raise _reject()
     validated_constraints(request.constraints, request.criteria)
@@ -186,7 +208,8 @@ def _request_binding(request):
                       "sources": [(s.source_id,s.sha256) for s in request.sources],
                       "constraints": [(c.criterion_id,c.strength,c.relation,c.value,c.unit)
                                       for c in request.constraints],
-                      "token": request.token, "epoch": request.epoch},
+                      "token": request.token, "epoch": request.epoch,
+                      **({"target_subject_count":request.target_subject_count} if request.target_subject_count else {})},
                      ensure_ascii=False, separators=(",",":")).encode("utf-8")
     return sha256(raw).hexdigest()
 
@@ -245,6 +268,44 @@ def _inference(value, max_chars=400):
                  normalized, re.I):
         raise _reject()
     return value
+
+
+def _count_assessment(subjects,cells,criteria,eligibility,disagreements,legacy_unresolved,request):
+    # Same identity passage (even across copied pages), or one exact
+    # normalized name nested in another, is insufficient evidence of two
+    # distinct entities. Conservatively exclude the ambiguous candidates
+    # from the qualified distinct-name count, even if either might qualify.
+    ambiguous=set()
+    for i,left in enumerate(subjects):
+        for right in subjects[i+1:]:
+            lname,rname=_norm(left.name),_norm(right.name)
+            lquotes={_norm(q.quote) for q in left.identity}
+            rquotes={_norm(q.quote) for q in right.identity}
+            if (lquotes & rquotes or _literal_name_in_quote(lname,rname)
+                    or _literal_name_in_quote(rname,lname)):
+                ambiguous.update((left.id,right.id))
+    ids=tuple(s.id for s in subjects)
+    qualified=[];unknown=[];violated=[];complete=[]
+    by_cell={(c.subject_id,c.criterion_id):c for c in cells}
+    for sid in ids:
+        rows=tuple(r for r in eligibility if r.subject_id==sid)
+        mandatory=tuple(r for r in rows if r.constraint.strength in ("hard","exclude"))
+        if any(r.state=="violated" for r in mandatory):
+            violated.append(sid)
+        elif not mandatory or legacy_unresolved or any(r.state!="satisfied" for r in mandatory):
+            unknown.append(sid)
+        elif sid not in ambiguous:
+            qualified.append(sid)
+        # Completeness is separate from eligibility. A fully observed
+        # ineligible subject can still be useful comparison evidence.
+        if (all(by_cell[sid,cid].status=="observed" for cid in criteria)
+                and not any(d.subject_id==sid for d in disagreements)
+                and not any(r.state in ("unknown","conflict") for r in rows)):
+            complete.append(sid)
+    return SubjectCountAssessment(request.target_subject_count,len(request.sources),ids,
+        tuple(qualified),tuple(complete),tuple(unknown),tuple(violated),
+        tuple(sid for sid in ids if sid in ambiguous),
+        max(0,request.target_subject_count-len(qualified)) if request.target_subject_count else 0)
 
 
 def parse_subject_comparison(raw, request):
@@ -311,6 +372,8 @@ def parse_subject_comparison(raw, request):
             tuple(sources.items()),{c.criterion_id for c in constraints})
         soft_only={cid for cid in criteria if any(c.criterion_id==cid for c in constraints)
                    and all(c.strength=="soft" for c in constraints if c.criterion_id==cid)}
+        subject_count=_count_assessment(tuple(subjects.values()),ordered_cells,criteria,
+            eligibility,disagreements,legacy_unresolved,request)
         recommendation = None
         if obj["recommendation"] is not None:
             rec = _dict(obj["recommendation"], {"subject_id", "basis", "inference"})
@@ -328,17 +391,23 @@ def parse_subject_comparison(raw, request):
             if (len(set(basis)) != len(basis) or set(basis) != {(sid, cid) for cid in criteria}
                     or any(cells[key].status != "observed" and key[1] not in soft_only for key in basis)
                     or legacy_unresolved
+                    or sid in subject_count.ambiguous_ids
                     or any(row.subject_id==sid and row.criterion_id not in soft_only for row in disagreements)
                     or any(row.subject_id==sid and row.constraint.strength in ("hard","exclude")
                            and row.state!="satisfied" for row in eligibility)
                     or not any(cell.status == "observed" and cell.subject_id != sid for cell in cells.values())):
                 raise _reject()
-            recommendation = SubjectRecommendation(sid, tuple((sid, cid) for cid in criteria),
-                                                   _inference(rec["inference"], 600))
+            proposed = SubjectRecommendation(sid, tuple((sid, cid) for cid in criteria),
+                                             _inference(rec["inference"], 600))
+            # The model's recommendation may be individually valid while
+            # the explicit distinct-subject target is unmet. Keep the useful
+            # report and evidence, but do not present a completed choice.
+            if subject_count.shortfall==0:
+                recommendation=proposed
         uncertainty = _inference(obj["uncertainty"], 600)
         return SubjectComparisonResult(tuple(subjects.values()),
             ordered_cells, recommendation, uncertainty,
-            _request_binding(request),eligibility,disagreements)
+            _request_binding(request),eligibility,disagreements,subject_count)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, UnicodeError):
         raise _reject() from None
 
@@ -388,6 +457,27 @@ def render_subject_comparison(result, request):
              "Model inference is unverified interpretation, not a standalone factual source.",
              "Objective: " + request.objective]
     return_label = lambda text: json.dumps(text, ensure_ascii=False)
+    count=result.subject_count
+    if count is not None and count.requested_count:
+        names={s.id:s.name for s in result.subjects}
+        def named(ids):
+            return ", ".join(f"{sid}: {return_label(names[sid])}" for sid in ids) if ids else "none"
+        lines.extend((
+            "\n[Distinct-subject target: local evidence assessment]",
+            f"Retained visible source snapshots: {count.visible_source_count} (source pages are not subjects).",
+            f"Named candidate subjects in supplied evidence: {len(count.candidate_ids)}.",
+            f"Requested qualifying distinct names: {count.requested_count}.",
+            f"Qualifying distinct names under independently checked mandatory predicates: {len(count.qualified_ids)}.",
+            "Qualified names: "+named(count.qualified_ids),
+            "Comparison complete (observed, no unresolved evidence conflict): "+named(count.comparison_complete_ids),
+            "Mandatory evidence unknown or conflicting: "+named(count.unknown_ids),
+            "Named candidates are not qualified without at least one independently enforced reviewed mandatory/exclusion predicate.",
+            "Mandatory requirement violated: "+named(count.violated_ids),
+            "Ambiguous distinct identity (excluded from qualified count): "+named(count.ambiguous_ids),
+            f"Exact target shortfall: {count.shortfall}.",
+            ("Target unmet: no recommendation is presented." if count.shortfall else
+             "Count target met within the supplied visible evidence, not proof of real-world identity or truth."),
+        ))
     for subject in result.subjects:
         lines.append(f"\n{subject.id}: {return_label(subject.name)}")
         for q in subject.identity:
@@ -442,6 +532,7 @@ def compare_subjects(request, *, remote_consent=False, transport=request_json, g
     payload = {"systemInstruction": {"parts": [{"text": _SYSTEM}]},
                "contents": [{"role": "user", "parts": [{"text": json.dumps({
                    "objective": request.objective,
+                   **({"target_subject_count":request.target_subject_count} if request.target_subject_count else {}),
                    "criteria": [{"id": cid, "label": c} for cid,c in zip(criteria,request.criteria)],
                    **({"reviewed_constraints":[{"criterion_id":c.criterion_id,"strength":c.strength,
                        "relation":c.relation,"value":c.value,"unit":c.unit} for c in constraints]} if constraints else {}),

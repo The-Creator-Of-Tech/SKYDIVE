@@ -843,6 +843,7 @@ class ConcurrentDesktopController(DesktopController):
         return ("\n\nProposed pending objective (not authorized): "+draft.topic+
                 ("\nConstraints: "+"; ".join(draft.constraints) if draft.constraints else "")+
                 ("\nCriteria: "+"; ".join(draft.criteria) if draft.criteria else "")+
+                ("\nRequested distinct qualifying subjects: "+str(draft.target_subject_count) if draft.target_subject_count else "")+
                 "\nSave requested: "+("yes" if draft.output_requested else "not yet")+
                 ("\nStill needed: "+", ".join(draft.missing) if draft.missing else "")+
                 ConcurrentDesktopController._semantic_requirements_text(draft.requirements,draft.criteria))
@@ -967,6 +968,8 @@ class ConcurrentDesktopController(DesktopController):
                 "You said:\n"+dto.transcript+"\n\nAI interpretation:\n"+plan.goal+
                 self._semantic_draft_text(plan.draft)+
                 self._semantic_requirements_text(plan.steps[-1].requirements,plan.steps[-1].criteria)+
+                ("\n\nTarget independently evidence-qualified subjects: "+str(plan.steps[-1].target_subject_count)+
+                 "; approved source visit budget: "+str(plan.steps[-1].count)+". Shortfall will be reported, with no extra search or unsupported candidate." if plan.steps[-1].target_subject_count else "")+
                 ("\n\nCorrection/new objective: prior constraints are retained unless you explicitly reset them." if plan.draft is not None and plan.draft.mode=="replace" else "")+
                 "\n\nExact proposed operation/sequence (within your existing local permissions):\n"+exact_operation+
                 ("\n\nFilename was unspecified; this new leaf was selected locally, not by Gemini. Decline and say save as a different filename, or cancel." if local_leaf else "")+destination+"\n\nNo additional apps, websites or file locations are granted. Execute exactly this operation?",
