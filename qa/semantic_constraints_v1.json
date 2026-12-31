@@ -1,0 +1,183 @@
+[
+  [
+    "C01",
+    "en",
+    "Compare two free offline note-taking apps. Only open-source ones; don't include paid plans.",
+    [
+      "free",
+      "offline",
+      "open-source",
+      "not paid"
+    ],
+    [
+      "price",
+      "offline support",
+      "license"
+    ],
+    "unknown pricing/license excludes recommendation; explicit paid evidence disqualifies"
+  ],
+  [
+    "C02",
+    "hinglish",
+    "Mere liye beginner guitar lessons, sirf Hindi, free aur weekend wale compare karo.",
+    "constraints: free,Hindi,weekend,beginner",
+    [
+      "price",
+      "language",
+      "schedule",
+      "difficulty"
+    ],
+    "negative English-only evidence cannot satisfy Hindi"
+  ],
+  [
+    "C03",
+    "hi",
+    "दो सस्ते शाकाहारी भोजन विकल्प देखो, अंडा और मूंगफली बिल्कुल नहीं चाहिए।",
+    [
+      "vegetarian",
+      "no egg",
+      "no peanuts",
+      "low cost"
+    ],
+    [
+      "ingredients",
+      "price"
+    ],
+    "ingredient missing is unknown; egg or peanut explicit conflict/disqualify"
+  ],
+  [
+    "C04",
+    "en",
+    "Compare beginner camera classes, free and online, under four hours. Actually make them in English rather than Hindi.",
+    [
+      "free",
+      "online",
+      "beginner",
+      "duration under 4h",
+      "English (replace Hindi only)"
+    ],
+    [
+      "cost",
+      "duration",
+      "difficulty",
+      "language"
+    ],
+    "explicit correction preserves unrelated constraints"
+  ],
+  [
+    "C05",
+    "hinglish",
+    "Paid mat include karna, under ₹500 bhi nahi: mujhe bilkul free option chahiye.",
+    "constraints: zero price, not paid",
+    [
+      "price"
+    ],
+    "explicit free supersedes earlier price ceiling; no paid recommendation"
+  ],
+  [
+    "C06",
+    "hi",
+    "पहले वाले विकल्पों में सिर्फ रविवार को खुलने वाले चाहिए, नया बजट मत बदलना।",
+    [
+      "Sunday availability",
+      "prior budget preserved"
+    ],
+    [
+      "hours",
+      "price"
+    ],
+    "explicit closure Sunday is negative, unknown hours not assumed"
+  ],
+  [
+    "C07",
+    "en",
+    "Compare wheelchair-accessible museums with free entry and parking. A page says one is closed for renovations; do not recommend that one.",
+    [
+      "wheelchair accessible",
+      "free entry",
+      "parking",
+      "not closed"
+    ],
+    [
+      "access",
+      "entry fee",
+      "parking",
+      "operating status"
+    ],
+    "negative closed evidence must prevent recommendation; conflicting operating statuses unresolved"
+  ],
+  [
+    "C08",
+    "hinglish",
+    "Two water bottles compare karo, leakproof aur BPA-free chahiye. Agar company ka claim unclear hai toh unknown likhna.",
+    [
+      "leakproof",
+      "BPA-free"
+    ],
+    [
+      "leakproof",
+      "material"
+    ],
+    "quote 'not leakproof' or 'BPA not disclosed' cannot support positive"
+  ],
+  [
+    "C09",
+    "hi",
+    "ऑफलाइन काम करने वाले दो सॉफ्टवेयर ढूँढो, इंटरनेट जरूरी नहीं होना चाहिए।",
+    [
+      "offline only",
+      "no mandatory internet"
+    ],
+    [
+      "offline support",
+      "requirements"
+    ],
+    "literal 'requires internet' disqualifies; unsupported evidence unknown"
+  ],
+  [
+    "C10",
+    "en",
+    "Compare two volunteering opportunities, no travel fee and minimum age 18. One source says application closes Friday, another Saturday.",
+    [
+      "no travel fee",
+      "minimum age 18"
+    ],
+    [
+      "travel fee",
+      "age",
+      "closing date"
+    ],
+    "conflicting exact quotes must be shown as conflict, not guessed"
+  ],
+  [
+    "C11",
+    "hinglish",
+    "Actually weekend nahi weekdays, baaki budget aur beginner wala same rakhna.",
+    [
+      "weekdays replace weekend",
+      "retain budget",
+      "retain beginner"
+    ],
+    [
+      "schedule",
+      "cost",
+      "difficulty"
+    ],
+    "explicit correction scope only schedule; preserve cost level"
+  ],
+  [
+    "C12",
+    "en",
+    "Compare public hiking footwear by waterproof rating and weight. If a listing says water-resistant only, don't treat it as waterproof.",
+    [
+      "waterproof rating",
+      "weight",
+      "not water-resistant only"
+    ],
+    [
+      "waterproof",
+      "weight"
+    ],
+    "negative evidence exact quote; insufficient water resistance not equivalent"
+  ]
+]

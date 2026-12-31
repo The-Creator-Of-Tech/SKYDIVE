@@ -568,6 +568,39 @@ summary sections plus deterministic subject evidence rendering. It has no
 Notepad fallback, no extra provider dispatch after the comparison and no
 external action. Raw visible text is retained only within the current command.
 
+### Evidence eligibility and targeted revisions
+
+The semantic draft and subject-report steps support optional exact locally
+reviewed eligibility predicates on ordered criteria: `hard` (mandatory),
+`soft` (preference), `exclude` (disallowed if matched), `equals`, `includes`,
+`at_most`, `at_least`; numeric bounds require exact decimal and unit. They are
+shown as mandatory/preference/exclusion labels in the same local review, bound
+to the canonical exact subject report, native command, current comparison
+request digest and independent sink. No model inference is permission or
+eligibility evidence. The evaluator conservatively checks exact uniquely
+candidate-bound visible quotations and recognized explicit claims, including
+known contradictory literal facts elsewhere in the retained public visible
+text. Hard or exclusion state unknown/violated/conflict is not eligible for a
+recommendation; soft-only missing or nonmatching evidence is reported rather
+than treated as a mandatory failure. The result can decline to recommend a
+candidate, and source claims/model conclusions are not independently factual
+truth. A subject's exact labelled value or positive literal member is supported;
+unfamiliar semantic entailment, units or ambiguous attribution remain unknown.
+Older known explicit untyped qualifiers receive conservative compatibility
+checks; typed reviewed constraints should make the actual user intent explicit.
+
+A new semantic draft version can add requirements or explicitly replace, remove,
+relax, strengthen or exclude an identified condition, using bounded literal
+English/Hindi/Hinglish amendment anchors. Unrelated criteria, constraints,
+reviewed eligibility predicates, scope and explicit save authority remain bound.
+Targeted changes reindex by exact criterion label rather than trusting reordered
+model IDs. A negated, conditional, hypothetical or partial-word amendment cannot
+silently drop an existing requirement; unrecognized corrections ask for a new
+interpretation, not an unchecked recommendation. No stale comparison output can
+be reused under changed exact predicates. These checks improve conservative
+eligibility and revision handling; they do not certify general model reasoning
+or live Windows capability.
+
 ### Selected ordinary app and reviewed-set summary export
 
 The single-app flow below also supports an exact 2–4 member reviewed window

@@ -827,13 +827,25 @@ class ConcurrentDesktopController(DesktopController):
         return True
 
     @staticmethod
+    def _semantic_requirements_text(requirements,criteria):
+        if not requirements:return ""
+        labels={"hard":"Mandatory","soft":"Preference","exclude":"Exclude"}
+        relations={"equals":"equals","includes":"contains","at_most":"at most","at_least":"at least"}
+        lines=[]
+        for rule in requirements:
+            index=int(rule.criterion_id.split()[-1])-1
+            lines.append(f"{labels[rule.strength]}: {criteria[index]} {relations[rule.relation]} {rule.value} {rule.unit}".strip())
+        return "\n\nReviewed eligibility requirements:\n"+"\n".join(lines)
+
+    @staticmethod
     def _semantic_draft_text(draft):
         if draft is None:return ""
         return ("\n\nProposed pending objective (not authorized): "+draft.topic+
                 ("\nConstraints: "+"; ".join(draft.constraints) if draft.constraints else "")+
                 ("\nCriteria: "+"; ".join(draft.criteria) if draft.criteria else "")+
                 "\nSave requested: "+("yes" if draft.output_requested else "not yet")+
-                ("\nStill needed: "+", ".join(draft.missing) if draft.missing else ""))
+                ("\nStill needed: "+", ".join(draft.missing) if draft.missing else "")+
+                ConcurrentDesktopController._semantic_requirements_text(draft.requirements,draft.criteria))
 
     def _start_semantic_proposal(self,pending,scope,runner,gate):
         from .semantic_intent import capabilities_for, propose_semantic_intent
@@ -951,6 +963,7 @@ class ConcurrentDesktopController(DesktopController):
             approved=messagebox.askyesno("Review semantic task",
                 "You said:\n"+dto.transcript+"\n\nAI interpretation:\n"+plan.goal+
                 self._semantic_draft_text(plan.draft)+
+                self._semantic_requirements_text(plan.steps[-1].requirements,plan.steps[-1].criteria)+
                 ("\n\nCorrection/new objective: prior constraints are retained unless you explicitly reset them." if plan.draft is not None and plan.draft.mode=="replace" else "")+
                 "\n\nExact proposed operation/sequence (within your existing local permissions):\n"+exact_operation+
                 ("\n\nFilename was unspecified; this new leaf was selected locally, not by Gemini. Decline and say save as a different filename, or cancel." if local_leaf else "")+destination+"\n\nNo additional apps, websites or file locations are granted. Execute exactly this operation?",

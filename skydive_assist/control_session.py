@@ -77,6 +77,7 @@ class ControlCommand:
     compound_source_count: int = 0
     compound_compare: bool = False
     subject_criteria: tuple[str,...] = field(default=(),repr=False)
+    subject_constraints: tuple = field(default=(),repr=False)
 
 
 @dataclass(frozen=True)
@@ -457,12 +458,47 @@ def _subject_criteria(text):
     match=re.search(r" and evaluate subjects by criteria: (.+?) and save (?:a )?summary directly as ",
                     _addressed_text(text),re.I)
     if match is None:return ()
-    values=tuple(item.strip() for item in match.group(1).split("|"))
+    criteria_part=match.group(1).split(" with eligibility: ",1)[0]
+    values=tuple(item.strip() for item in criteria_part.split("|"))
     if (not 1<=len(values)<=8 or any(not _plain(item,80) or _private_text(item) or
             re.search(r"[;<>\\]|https?://|\b(?:and save|send|delete|execute|publish|upload|purchase|buy|pay|login|sign in|password|secret|token|private|confidential)\b",item,re.I)
             for item in values) or len(set(map(_norm,values)))!=len(values)):
         return ()
     return values
+
+
+def _subject_constraints(text):
+    """Exact reviewed typed requirement clause, independent of model output."""
+    if type(text) is not str:return None
+    if " with eligibility:" not in text.casefold():return ()
+    criteria=_subject_criteria(text)
+    if not criteria:return None
+    match=re.search(r" with eligibility: (.+?) and save (?:a )?summary directly as ",text,re.I)
+    if match is None or text.casefold().count(" with eligibility:")!=1:return None
+    from .subject_eligibility import EligibilityConstraint,validated_constraints
+    try:
+        values=[]
+        for entry in match.group(1).split(" | "):
+            fields=entry.split("~")
+            if len(fields)!=5 or any(field!=field.strip() or _private_text(field) for field in fields):raise ValueError
+            if any(re.search(r"[|~<>;\\]|https?://| and save ",field,re.I) for field in fields):raise ValueError
+            values.append(EligibilityConstraint(*fields))
+        return validated_constraints(tuple(values),criteria) if values else None
+    except (ValueError,TypeError,Rejected):return None
+
+
+def format_subject_constraints(constraints,criteria):
+    """Deterministically encode reviewed predicates in the exact local request."""
+    from .subject_eligibility import validated_constraints
+    validated_constraints(constraints,criteria)
+    if not constraints:return ""
+    parts=[]
+    for c in constraints:
+        fields=(c.criterion_id,c.strength,c.relation,c.value,c.unit)
+        if any(_private_text(f) or re.search(r"[|~<>;\\]|https?://| and save ",f,re.I) for f in fields):
+            raise Rejected("Invalid exact reviewed requirement value.")
+        parts.append("~".join(fields))
+    return " with eligibility: "+" | ".join(parts)
 
 
 def _compound_request(text):
@@ -471,7 +507,7 @@ def _compound_request(text):
         return None
     value=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",_addressed_text(text).strip(),flags=re.I)
     if " and evaluate subjects by criteria:" in value.casefold():
-        if not _subject_criteria(text):return None
+        if not _subject_criteria(text) or _subject_constraints(text) is None:return None
         value=re.sub(r" and evaluate subjects by criteria: .+?(?= and save (?:a )?summary directly as )",
                      " and compare them and recommend one source",value,count=1,flags=re.I)
     match=re.fullmatch(r"(?:research|find public information about|look for public information about|look up)\s+(?P<topic>.+?)(?:\s+using\s+(?P<count>two|three|2|3)\s+sources)?"
@@ -2045,6 +2081,7 @@ class ControlSession:
                          _compound_request(command.transcript)==(command.compound_topic,command.compound_source_count,command.output_name,command.compound_compare) and
                          (not command.compound_compare or self.allow_compound_comparison) and
                          command.subject_criteria==_subject_criteria(command.transcript) and
+                         command.subject_constraints==_subject_constraints(command.transcript) and
                          (not command.subject_criteria or self.allow_subject_comparison)) else None
 
     def compound_observation_not_before(self,command):
@@ -2201,7 +2238,7 @@ class ControlSession:
                 if state is not None:self._revoke_locked()
                 raise Rejected("No exact current subject comparison evidence.")
             request=SubjectComparisonRequest(command.compound_topic,command.subject_criteria,tuple(state["subject_evidence"]),
-                secrets.token_hex(24),command.epoch,command.cancel)
+                secrets.token_hex(24),command.epoch,command.cancel,constraints=command.subject_constraints)
             state["subject_request"]=request;state["subject_before"]=observation
             state["subject_reserved_at"]=self._clock();state["subject_records"]=tuple(state["records"])
             state["seen_revisions"].add(observation.revision);self._actions+=1
@@ -2214,6 +2251,7 @@ class ControlSession:
             valid=(state is not None and type(request) is SubjectComparisonRequest and state.get("subject_request") is request and
                    state["stage"]=="compare" and request.epoch==command.epoch and request.cancel is command.cancel and not request.cancel.is_set() and
                    request.objective==command.compound_topic and request.criteria==command.subject_criteria and
+                   request.constraints==command.subject_constraints and
                    state.get("subject_records")==tuple(state["records"]) and request.sources==tuple(state["subject_evidence"]))
             if not valid and state is not None and state.get("subject_request") is request:self._revoke_locked()
             return valid
@@ -2262,7 +2300,7 @@ class ControlSession:
                 request=state.get("subject_request");result=state.get("subject_result")
                 try:
                     if (request is None or state.get("subject_records")!=tuple(state["records"]) or request.sources!=tuple(state["subject_evidence"]) or
-                            request.criteria!=command.subject_criteria or request.objective!=command.compound_topic or request.cancel is not command.cancel or
+                            request.criteria!=command.subject_criteria or request.constraints!=command.subject_constraints or request.objective!=command.compound_topic or request.cancel is not command.cancel or
                             not validate_subject_comparison(result,request)):return None
                     rendered=render_subject_comparison(result,request)
                     if rendered!=state.get("subject_rendered"):return None
@@ -2632,14 +2670,15 @@ class ControlSession:
             if compound is not None:
                 topic,count,leaf,compare=compound
                 criteria=_subject_criteria(transcript)
+                constraints=_subject_constraints(transcript)
                 required=3*count+(1 if self._identities.get("chrome") else 2)+int(compare)
-                if (not valid or not self.allow_compound_research or (compare and not self.allow_compound_comparison) or
+                if (not valid or constraints is None or not self.allow_compound_research or (compare and not self.allow_compound_comparison) or
                         (criteria and not self.allow_subject_comparison) or self._save_used or self.remaining_actions<required or
                         self.output_folder is None or not _safe_output(ntpath.join(self.output_folder,leaf) if self._root[0]=="windows" else str(PurePosixPath(self.output_folder)/leaf),self._root)):
                     raise Rejected("Compound public research requires explicit direct-file consent and enough remaining actions for every source and save.")
                 command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,self._clock(),secrets.token_hex(24),
                     route.cancel if routed else threading.Event(),output_name=leaf,save_only=True,summary_save=True,direct_file_save=True,
-                    compound_research=True,compound_topic=topic,compound_source_count=count,compound_compare=compare,subject_criteria=criteria)
+                    compound_research=True,compound_topic=topic,compound_source_count=count,compound_compare=compare,subject_criteria=criteria,subject_constraints=constraints)
                 self._command=command;self._voice_current=voice_current
                 self._compound={"command":command,"stage":"search" if self._identities.get("chrome") else "launch",
                     "search_url":"","visited_urls":[],"records":[],"current_title":"","observed_after":self._clock(),"seen_revisions":set(),"subject_evidence":[]}

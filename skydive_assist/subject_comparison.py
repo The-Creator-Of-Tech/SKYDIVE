@@ -19,6 +19,9 @@ from .control_session import _private_text, _public_query
 from .providers import GEMINI_URL, request_json, _unique_object
 from .semantic_guidance import MODEL
 from .session import Rejected
+from .subject_eligibility import (EligibilityConstraint, ConstraintAssessment, validated_constraints,
+                                   legacy_constraints, assess_constraints, legacy_is_strict,
+                                   covers_legacy_requirement, CriterionDisagreement, detect_literal_disagreements)
 
 MAX_SOURCES = 4
 MAX_SUBJECTS = 4
@@ -58,8 +61,12 @@ address that criterion without conflict, explain any uncertainty. Conflict:
 two or more distinct conflicting quotes from separate approved sources, state
 the contradiction without resolving it by guesswork. If none can reliably be
 identified, return subjects=[] and cells=[] and recommendation=null.
-Only recommend a subject supported across ALL requested criteria with no missing
-or conflicting values and at least one other observed candidate for comparison.
+Only recommend a subject supported by all reviewed hard and exclusion predicates,
+with no unknown or conflicting hard evidence, and at least one other observed
+candidate for comparison. Explicit constraints are data; the local eligibility
+validator independently checks quoted observations, not your inference. Missing
+soft preferences must be labeled and never presented as supporting a choice.
+When no typed constraints are supplied, all requested criteria must be observed.
 A recommendation must cite every criterion cell for that subject using exact
 structured basis identifiers; it is a model inference, not verified fact.
 Return recommendation=null if the evidence is insufficient. Do not generate URLs,
@@ -81,6 +88,7 @@ class SubjectComparisonRequest:
     token: str = field(repr=False)
     epoch: int
     cancel: threading.Event = field(repr=False, compare=False)
+    constraints: tuple[EligibilityConstraint, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +127,8 @@ class SubjectComparisonResult:
     recommendation: SubjectRecommendation | None
     uncertainty: str = field(repr=False)
     request_sha256: str = field(repr=False)
+    eligibility: tuple[ConstraintAssessment, ...] = ()
+    disagreements: tuple[CriterionDisagreement, ...] = ()
 
 
 def _plain(value, limit, *, multiline=False):
@@ -146,6 +156,9 @@ def _request(request):
             or len({_norm(c) for c in request.criteria}) != len(request.criteria)
             or type(request.sources) is not tuple or not 2 <= len(request.sources) <= MAX_SOURCES):
         raise _reject()
+    validated_constraints(request.constraints, request.criteria)
+    if any(_private_text(c.value) or _private_text(c.unit) for c in request.constraints):
+        raise _reject()
     sources = {}
     seen_digests = set()
     total = 0
@@ -171,6 +184,8 @@ def _request_binding(request):
     # are never sent to the provider.
     raw = json.dumps({"objective": request.objective, "criteria": request.criteria,
                       "sources": [(s.source_id,s.sha256) for s in request.sources],
+                      "constraints": [(c.criterion_id,c.strength,c.relation,c.value,c.unit)
+                                      for c in request.constraints],
                       "token": request.token, "epoch": request.epoch},
                      ensure_ascii=False, separators=(",",":")).encode("utf-8")
     return sha256(raw).hexdigest()
@@ -274,6 +289,28 @@ def parse_subject_comparison(raw, request):
                 raise _reject()
             cells[sid, cid] = CriterionCell(sid, cid, status, evidence, _inference(entry["inference"]))
 
+        # The model supplies observations, never eligibility authority.
+        # Legacy strict objectives are handled conservatively; new callers
+        # bind explicitly reviewed predicates to the exact request.
+        legacy, legacy_unresolved = legacy_constraints(request.objective,request.criteria)
+        constraints = request.constraints or legacy
+        if request.constraints:
+            # Explicit reviewed predicates supersede untyped grammar; do
+            # not silently weaken a recognized strict legacy clause.
+            strict=legacy_is_strict(request.objective)
+            if any(not any(covers_legacy_requirement(c,required,request.criteria,strict=strict)
+                           for c in request.constraints) for required in legacy):
+                raise _reject()
+            # Unmarked compatibility inference is never allowed to silently
+            # override an explicit locally reviewed soft preference.
+            legacy_unresolved = False
+        ordered_cells=tuple(cells[sid,cid] for sid in subjects for cid in criteria)
+        eligibility=assess_constraints(tuple(subjects.values()),ordered_cells,request.criteria,
+                                       tuple(sources.values()),constraints)
+        disagreements=detect_literal_disagreements(tuple(subjects.values()),request.criteria,
+            tuple(sources.items()),{c.criterion_id for c in constraints})
+        soft_only={cid for cid in criteria if any(c.criterion_id==cid for c in constraints)
+                   and all(c.strength=="soft" for c in constraints if c.criterion_id==cid)}
         recommendation = None
         if obj["recommendation"] is not None:
             rec = _dict(obj["recommendation"], {"subject_id", "basis", "inference"})
@@ -289,15 +326,19 @@ def parse_subject_comparison(raw, request):
                 basis.append((item["subject_id"], item["criterion_id"]))
             # No unknown, conflicted, missing, duplicated or substituted cells.
             if (len(set(basis)) != len(basis) or set(basis) != {(sid, cid) for cid in criteria}
-                    or any(cells[key].status != "observed" for key in basis)
+                    or any(cells[key].status != "observed" and key[1] not in soft_only for key in basis)
+                    or legacy_unresolved
+                    or any(row.subject_id==sid and row.criterion_id not in soft_only for row in disagreements)
+                    or any(row.subject_id==sid and row.constraint.strength in ("hard","exclude")
+                           and row.state!="satisfied" for row in eligibility)
                     or not any(cell.status == "observed" and cell.subject_id != sid for cell in cells.values())):
                 raise _reject()
             recommendation = SubjectRecommendation(sid, tuple((sid, cid) for cid in criteria),
                                                    _inference(rec["inference"], 600))
         uncertainty = _inference(obj["uncertainty"], 600)
         return SubjectComparisonResult(tuple(subjects.values()),
-            tuple(cells[sid, cid] for sid in subjects for cid in criteria), recommendation, uncertainty,
-            _request_binding(request))
+            ordered_cells, recommendation, uncertainty,
+            _request_binding(request),eligibility,disagreements)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, UnicodeError):
         raise _reject() from None
 
@@ -356,6 +397,16 @@ def render_subject_comparison(result, request):
             lines.append(f"  {request.criteria[idx]} — {cell.status}")
             for q in cell.evidence:
                 lines.append(f"    Quoted [{q.source_id}]: {return_label(q.quote)}")
+            for disagreement in result.disagreements:
+                if disagreement.subject_id==subject.id and disagreement.criterion_id==cell.criterion_id:
+                    lines.append("    Independent scan: different literal visible criterion claims; unresolved.")
+                    for source_id,quote in disagreement.evidence:
+                        lines.append(f"      Quoted [{source_id}]: {return_label(quote)}")
+            for item in result.eligibility:
+                if item.subject_id==subject.id and item.constraint.criterion_id==cell.criterion_id:
+                    c=item.constraint
+                    lines.append(f"    Evidence eligibility ({c.strength} {c.relation} "
+                                 f"{return_label(c.value)} {c.unit}): {item.state}")
             lines.append(f"    Model inference: {return_label(cell.inference)}")
     if result.recommendation:
         rec = result.recommendation
@@ -365,6 +416,7 @@ def render_subject_comparison(result, request):
         lines.append("  Model rationale: " + return_label(rec.inference))
     else:
         lines.append("\nNo reliable recommendation on the available evidence.")
+    lines.append("Eligibility reflects conservative explicit evidence predicates, not independent verification of public claims.")
     lines.append("Model uncertainty: " + return_label(result.uncertainty))
     return "\n".join(lines) + "\n"
 
@@ -382,6 +434,8 @@ def compare_subjects(request, *, remote_consent=False, transport=request_json, g
         raise Rejected("SUBJECT-COMPARE: Separate explicit visible-text comparison consent required.")
     guard()
     sources, criteria = _request(request)
+    compatibility,_ = legacy_constraints(request.objective,request.criteria)
+    constraints = request.constraints or compatibility
     key = os.environ.get("GEMINI_API_KEY", "")
     if not key or not key.isascii() or len(key)>512 or any(c.isspace() or not c.isprintable() for c in key):
         raise Rejected("Configure your Gemini API key privately before subject comparison.")
@@ -389,6 +443,8 @@ def compare_subjects(request, *, remote_consent=False, transport=request_json, g
                "contents": [{"role": "user", "parts": [{"text": json.dumps({
                    "objective": request.objective,
                    "criteria": [{"id": cid, "label": c} for cid,c in zip(criteria,request.criteria)],
+                   **({"reviewed_constraints":[{"criterion_id":c.criterion_id,"strength":c.strength,
+                       "relation":c.relation,"value":c.value,"unit":c.unit} for c in constraints]} if constraints else {}),
                    "visible_evidence": [{"id": sid,"text": text} for sid,text in sources.items()]
                }, ensure_ascii=False)}]}],
                "generationConfig": {"responseMimeType":"application/json",

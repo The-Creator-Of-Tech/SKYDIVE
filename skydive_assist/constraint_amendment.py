@@ -1,0 +1,122 @@
+"""Deterministic, targeted amendments to previously stated requirements.
+
+The model proposes edits but cannot silently delete unrelated constraints.
+Literal anchors are conservative authorization evidence, not a multilingual
+semantic classifier. Unresolved paraphrases must clarify rather than erase.
+"""
+import re
+import unicodedata
+
+
+def norm(value):
+    return " ".join(unicodedata.normalize("NFKC",value).casefold().split())
+
+
+def _anchor(value):
+    boundary=r"[\w\u0300-\u036f\u0900-\u0903\u093a-\u094f\u0951-\u0957\u0962-\u0963]"
+    return r"(?<!"+boundary+r")"+re.escape(norm(value))+r"(?!"+boundary+r")"
+
+
+_TARGET_END=r"(?=$|\s*[,;.!]|\s+(?:constraint|criterion|requirement|preference|filter|from|and|aur|or|but|और)(?:\b|$))"
+
+
+def _match(text,pattern):
+    return bool(re.search(pattern,norm(text),flags=re.UNICODE))
+
+
+def affirmative_edit(text):
+    """Reject conditional, quoted/hypothetical and negated edit instructions.
+
+    Keep affirmative contrast `not X but Y` (not + value, not edit verb).
+    This deliberately refuses uncertain phrasing rather than granting a loss.
+    """
+    n=norm(text)
+    if ("?" in n or re.search(r"\b(?:if|unless|whether|suppose|hypothetical|hypothetically|imagine|example|maybe|perhaps|agar|maan lo|socho)\b|यदि|अगर|मान लो|कल्पना|उदाहरण",n)):
+        return False
+    if re.search(r"\b(?:don't|dont|do not|never|not|must not|should not)\s+(?:(?:want|need|intend|plan)\s+to\s+)?(?:remove|drop|omit|forget|replace|change|switch|include|allow|exclude|make|mark|treat|set|prefer)\b|\b(?:mat|nahi)\s+(?:hatao|hata|hatana|badlo|badal|rakho|include|exclude|change|remove)\b|\b(?:hatao|hata|badlo|badal|rakho|include|exclude|change|remove)\s+(?:mat|nahi)\b|(?:मत|नहीं)\s*(?:हटा|हटाओ|बदल|बदलो|शामिल|रख)|(?:हटा|हटाओ|बदल|बदलो|शामिल|रख)\s*(?:मत|नहीं)",n):
+        return False
+    if re.match(r"^[\"“‘']|^(?:he said|she said|they said|someone said|quoted|quote)\b",n):return False
+    return True
+
+
+def amendment_marker(text):
+    return affirmative_edit(text) and _match(text,r"\b(?:replace|change|remove|drop|omit|instead of|rather than|no longer|optional|not required|not mandatory|prefer|exclude|ki jagah|ke badle|hata do|mat rakho|zaroori nahi)\b|की जगह|के बजाय|हटा दो|जरूरी नहीं|ज़रूरी नहीं|वैकल्पिक|मत रखो")
+
+
+def explicit_replacement(text,old,new):
+    if not old or not new or norm(old)==norm(new) or not affirmative_edit(text):return False
+    a,b=_anchor(old),_anchor(new)
+    patterns=(
+        r"\b(?:replace|change|switch)\s+"+a+r"\s+(?:with|to|for)\s+"+b,
+        r"\binstead of\s+"+a+r"\s*[,;:]?\s*(?:use|choose|prefer|want|require)?\s*"+b,
+        b+r"\s+(?:instead of|rather than)\s+"+a,
+        r"\bnot\s+"+a+r"\s*(?:,|but|rather)\s*"+b,
+        a+r"\s+(?:ki jagah|ke badle|ke bajaye|ke bajaay|की जगह|के बदले|के बजाय|हटाकर)\s+"+b,
+        a+r"\s+(?:nahi|नहीं)\s*[,;:]?\s*"+b,
+    )
+    return any(_match(text,p) for p in patterns)
+
+
+def explicit_removal(text,target):
+    if not target or not affirmative_edit(text):return False
+    a=_anchor(target)
+    patterns=(
+        r"\b(?:remove|drop|omit|forget)\s+(?:the\s+)?"+a+_TARGET_END,
+        a+r"\s+(?:is\s+)?(?:no longer required|not required|not needed|not necessary)",
+        r"\bno need for\s+"+a+_TARGET_END,
+        a+r"\s+(?:hata do|hatao|hatado|mat rakho|ki zarurat nahi|zaroori nahi|की जरूरत नहीं|की ज़रूरत नहीं|हटा दो|हटाओ|मत रखो|जरूरी नहीं|ज़रूरी नहीं)",
+    )
+    return any(_match(text,p) for p in patterns)
+
+
+def explicit_relaxation(text,target):
+    if not target or not affirmative_edit(text):return False
+    a=_anchor(target)
+    patterns=(
+        r"\b(?:make|mark|treat|set)\s+"+a+r"\s+(?:optional|preferred|a preference|soft)",
+        a+r"\s+(?:is\s+)?(?:optional|preferred|a preference|not mandatory|not required|zaroori nahi|जरूरी नहीं|ज़रूरी नहीं|वैकल्पिक)",
+        r"\b(?:prefer|ideally)\s+"+a+r"\s*(?:,?\s*(?:but not required|not mandatory|if available))",
+        a+r"\s+(?:optional rakho|preference rakho|pasand hai par zaroori nahi)",
+    )
+    return any(_match(text,p) for p in patterns)
+
+
+def explicit_strengthen(text,target):
+    if not target or not affirmative_edit(text):return False
+    a=_anchor(target)
+    return any(_match(text,p) for p in (
+        r"\b(?:only|must be|require|mandatory)\s+"+a+_TARGET_END,
+        a+r"\s+(?:is mandatory|is required|must be included|zaroori hai|hi chahiye|ही चाहिए|जरूरी है|ज़रूरी है)",
+        r"(?:सिर्फ|केवल)\s+"+a+_TARGET_END,
+    ))
+
+
+def explicit_exclusion(text,target):
+    if not target or not affirmative_edit(text):return False
+    a=_anchor(target)
+    return any(_match(text,p) for p in (r"\b(?:exclude|without|no)\s+"+a+_TARGET_END,a+r"\s+(?:mat|nahi|नहीं|मत)",r"(?:बिना|नहीं)\s+"+a))
+
+
+def explicit_include(text,target):
+    if not target or not affirmative_edit(text):return False
+    a=_anchor(target)
+    return any(_match(text,p) for p in (r"\b(?:allow|include|accept)\s+"+a+_TARGET_END,a+r"\s+(?:allowed|include karo|bhi chalega|भी चलेगा|शामिल करो)"))
+
+
+def targeted_loss_allowed(text,lost,added):
+    """Each lost literal requires its own explicit removal or replacement.
+
+    A relaxation may retain a literal as a preference only when its exact
+    value and a preference modifier are present in the proposed replacement.
+    """
+    if lost and not affirmative_edit(text):return False
+    used=set()
+    for old in lost:
+        replacement=next((new for new in added if new not in used and explicit_replacement(text,old,new)),None)
+        if replacement is not None:used.add(replacement);continue
+        if explicit_removal(text,old):continue
+        if explicit_relaxation(text,old):
+            replacement=next((new for new in added if new not in used and norm(new) in (norm(old)+" preferred",norm(old)+" optional",norm(old)+" preference","prefer "+norm(old))),None)
+            if replacement is not None:used.add(replacement);continue
+        return False
+    return True

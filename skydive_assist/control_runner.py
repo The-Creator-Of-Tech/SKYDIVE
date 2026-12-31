@@ -694,6 +694,8 @@ class ControlRunner:
                          "remaining_actions":self.scope.remaining_actions,
                          "approved_public_hosts":list(self.scope.approved_hosts),
                          "verified_steps_this_turn":list(actions)}
+                if command.subject_constraints:
+                    context["subject_requirements"]=[{"criterion_id":c.criterion_id,"strength":c.strength,"relation":c.relation,"value":c.value,"unit":c.unit} for c in command.subject_constraints]
                 actual=None;screen=None;screen_parts=();members={}
                 # Current public frame only when evidence is required to
                 # choose or summarize a source; never unrelated old frames.

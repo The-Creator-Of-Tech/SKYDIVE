@@ -271,8 +271,18 @@ observed/missing/conflict states, and a recommendation or explicit uncertainty.
 The local sink independently checks source membership, exact quote text, request
 binding and current frame before creating one new file. Recommendations are model
 inference; quote membership does not prove factual truth or semantic entailment.
-Distinct approved URLs are not necessarily independent organizations. The older
-reading-source recommendation remains a separate operation. This subject report
+Distinct approved URLs are not necessarily independent organizations. Hard requirements, soft preferences and exclusions can also be explicitly
+represented in the reviewed subject plan as typed predicates (exact/contains/
+numeric bounds with an explicit unit). The local eligibility evaluator checks
+literal candidate-bound evidence, not the model's inference. A candidate with
+violated, unknown or conflicting hard/excluded evidence cannot be recommended;
+soft missing/preference mismatches are reported, not silently made mandatory.
+Compatibility for older known explicit strict qualifiers fails closed rather
+than recommending an ineligible subject. Explicit targeted requirement
+replacement/removal/relaxation preserves unrelated criteria; ambiguous,
+negated or conditional edits cannot silently erase them. The evaluator supports
+bounded explicit facts, not universal natural-language entailment or fact
+verification. The older reading-source recommendation remains a separate operation. This subject report
 uses secure direct output, not Notepad; it requires explicit raw visible-text
 sharing consent, no sensitive public pages, and the local destination review.
 If an explicit save request has no named file and an existing dedicated direct
