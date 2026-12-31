@@ -61,6 +61,15 @@ try {
     Assert-True (Test-Path -LiteralPath $sourceNotices -PathType Leaf) 'Installed third-party source attribution missing.'
     Assert-True ((Get-Content -LiteralPath $sourceNotices -Raw).Contains('548a00995765f6f5c8c3d8b6a3b9ddf98026ba88')) 'Installed third-party source attribution missing exact pin.'
     $checks.Add('actual installed Freefall pinned MIT license and source attribution verified')
+    $languageNotice=Join-Path $installRoot 'docs\third-party-notices\iso-codes-language-labels'
+    Assert-True (Test-Path -LiteralPath (Join-Path $languageNotice 'LGPL-2.1.txt') -PathType Leaf) 'Installed ISO language data license missing.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $languageNotice 'COPYRIGHT') -PathType Leaf) 'Installed ISO language data attribution missing.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $languageNotice 'language_labels.py') -PathType Leaf) 'Installed ISO language label source missing.'
+    Assert-True ((Get-FileHash -LiteralPath (Join-Path $languageNotice 'LGPL-2.1.txt') -Algorithm SHA256).Hash.ToLowerInvariant() -eq '20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95') 'Installed ISO data license hash mismatch.'
+    Assert-True ((Get-FileHash -LiteralPath (Join-Path $languageNotice 'COPYRIGHT') -Algorithm SHA256).Hash.ToLowerInvariant() -eq 'b4a6e2b2bc6da873681c10864549cf99dab65269181de2bd59779fa622b72652') 'Installed ISO data attribution hash mismatch.'
+    Assert-True ((Get-FileHash -LiteralPath (Join-Path $languageNotice 'language_labels.py') -Algorithm SHA256).Hash.ToLowerInvariant() -eq 'c0fe9a9a25f0cfc662270383123b4086af61a2ea3d9c5a543a06344167049c8e') 'Installed ISO language label source hash mismatch.'
+    $checks.Add('actual installed ISO language data source and license notice verified')
+
 
     Assert-True (Test-Path -LiteralPath $shortcut -PathType Leaf) 'Per-user Start menu shortcut missing.'
     $wsh=New-Object -ComObject WScript.Shell

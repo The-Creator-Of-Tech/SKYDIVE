@@ -140,7 +140,7 @@ def main():
             started=time.monotonic()
             plan=semantic.propose_semantic_intent(
                 utterance,CAPABILITIES,context=CONTEXT.get(case,()),
-                remote_consent=True,guard_ok=lambda: True,transport=transport)
+                remote_consent=True,guard_ok=lambda: True,transport=transport,strict_provider_contract=args.live)
             canonical=semantic.canonical_command(plan,CAPABILITIES)
             elapsed_ms=round(1000*(time.monotonic()-started))
             actual=plan.status

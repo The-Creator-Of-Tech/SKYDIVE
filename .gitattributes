@@ -4,3 +4,7 @@ third_party/freefall/LICENSE -text
 skydive_assist/vendor_freefall_audio/LICENSE -text
 skydive_assist/vendor_freefall_audio/vad.py -text
 skydive_assist/vendor_freefall_audio/utterance.py -text
+# Exact generated ISO language labels and upstream source notices.
+skydive_assist/language_labels.py -text
+third_party/iso-codes/COPYRIGHT -text
+third_party/iso-codes/LGPL-2.1.txt -text

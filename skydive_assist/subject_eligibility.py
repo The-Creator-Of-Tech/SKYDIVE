@@ -11,6 +11,7 @@ import re
 import unicodedata
 
 from .session import Rejected
+from .language_labels import named_language_prefix, language_name_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +195,71 @@ def legacy_constraints(objective, criteria):
     covered={c.criterion_id for c in constraints}
     expected={f"criterion {i}" for i in range(1,len(criteria)+1)}
     return tuple(constraints), strict and covered!=expected
+
+
+
+def preserves_recognized_requirements(objective, criteria, requirements):
+    """Conservative modern proposal guard over locally recognized qualifiers.
+
+    Reuse the same price/level/language vocabulary as the evidence validator,
+    but also detect a recognized qualifier whose criterion label was omitted.
+    This cannot establish completeness for arbitrary natural-language intent;
+    unfamiliar or ambiguous qualifiers still require exact local review.
+    """
+    text=_norm(objective)
+    # Compatibility language parsing also accepts a bare "in X". At proposal
+    # time the transcript may mention a location, file or limit, so enforce
+    # only an explicit language marker or an explicit strict "only in X".
+    language=None
+    explicit=re.search(r"\b(?:taught\s+in|instruction\s+in|language\s*[:=]|language\s+(?:must be|should be|is))\s*",text)
+    if explicit is not None:
+        tail=text[explicit.end():];match=re.match(r"[^,.;\s]+",tail)
+        language=named_language_prefix(tail) or (match.group(0) if match else None)
+    if language is None:
+        # Distinguish an independently known ISO language label from a
+        # location without title-specific names or model interpretation.
+        strict_in=re.search(r"\b(?:only|strictly)\s+in\s+",text)
+        if strict_in is not None:
+            tail=text[strict_in.end():];language=named_language_prefix(tail)
+            # Explicit language criterion can disambiguate an unlisted label.
+            if language is None and any(_norm(label) in _LANGUAGE for label in criteria):
+                match=re.match(r"[^,.;\s]+",tail);language=match.group(0) if match else None
+        for cue in re.finditer(r"(?<!\w)(?:sirf|keval|सिर्फ|केवल)\s+",text):
+            tail=text[cue.end():];label=named_language_prefix(tail)
+            if label and re.match(r"\s+(?:mein|me|में)(?!\w)",tail[len(label):]):
+                language=label;break
+    legacy,_=legacy_constraints(text,("price","difficulty"))
+    if language is not None:
+        legacy=(*legacy,EligibilityConstraint("criterion 3","hard","equals",language))
+    categories=(_PRICE,_LEVEL,_LANGUAGE)
+    for required in legacy:
+        index=int(required.criterion_id.split()[-1])-1
+        if index==0:
+            # A specifically free adjunct does not establish that the subject
+            # itself is free. If every free mention is such an adjunct, leave
+            # that distinct property to the reviewed predicate.
+            free_mentions=tuple(re.finditer(r"(?<!\w)"+_FREE+r"(?!\w)",text))
+            if free_mentions and all(re.match(r"\s+(?:trial|sample|shipping|delivery|certificate|cancellation|demo|tier)(?!\w)",text[m.end():]) for m in free_mentions):
+                continue
+        matching=[f"criterion {i}" for i,label in enumerate(criteria,1) if _norm(label) in categories[index]]
+        if len(matching)!=1:return False
+        local=EligibilityConstraint(matching[0],required.strength,required.relation,required.value,required.unit)
+        # A nearby explicit preference is reviewed as such. Unmarked user
+        # qualifiers like "free" and "beginner" must remain hard conditions.
+        value=required.value
+        qualifier=(_FREE if index==0 else _BEGINNER if index==1 else re.escape(value))
+        preferred=bool(re.search(r"(?<!\w)(?:prefer|ideally|optional|if possible)\s+(?:(?:in|a|an)\s+)?"+qualifier+r"(?!\w)",text))
+        def covers(candidate):
+            # Only exact independent registered aliases can substitute a
+            # script spelling here. The report still validates its exact
+            # reviewed predicate evidence.
+            if index==2:
+                label_id=language_name_id(local.value)
+                if label_id and language_name_id(candidate.value)==label_id:
+                    candidate=EligibilityConstraint(candidate.criterion_id,candidate.strength,candidate.relation,local.value,candidate.unit)
+            return covers_legacy_requirement(candidate,local,criteria,strict=not preferred)
+        if not any(covers(candidate) for candidate in requirements):return False
+    return True
 
 
 def _candidate_tail(quote, name):

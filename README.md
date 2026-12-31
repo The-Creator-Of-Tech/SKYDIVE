@@ -613,3 +613,37 @@ recorded speech are not installed product acceptance. A real model UI result
 is not an authorized API integration. Do not claim end-to-end acceptance
 until the installed application completes an independently witnessed natural
 instruction on an ordinary interactive Windows desktop.
+
+### Structured semantic provider response
+
+The semantic planner now requests a documented Gemini JSON Schema via
+`generationConfig.responseJsonSchema` with `responseMimeType: application/json`.
+The generated schema contains only the currently offered operation enum,
+typed exact proposal/draft/requirement fields and no additional object
+properties. Locally derived candidate, source-limit, recommendation and
+ranking metadata is deliberately not provider response authority; local
+guards recompute it from the reviewed conversation. A narrower conservative
+guard on modern typed subject proposals and typed research drafts rejects missing recognized
+price/free, level/beginner and explicit language predicates even if the
+model otherwise emitted valid JSON. Independent ISO 639-1 English/Hindi language-name data identifies explicit strict labeled languages without assuming locations are languages; ambiguous or unlisted qualifiers still need review. The live HTTP response must independently match the exact proposed schema before the semantic decoder runs; older explicitly injected offline fixtures preserve their compatibility. This limited recognizer cannot establish
+general natural-language completeness. Existing legacy fixture behavior is
+retained for proposals that did not carry the typed requirements field.
+
+No provider schema result bypasses the existing independent decoder or
+native consent and exact review. Unsupported schemas or HTTP failures fail
+closed, with no unconstrained retry. Google documents JSON Schema output for
+[Gemini 3.5 Flash Lite](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite)
+and the supported [schema subset](https://aistudio.google.com/docs/structured-output);
+the [GenerateContent reference](https://aistudio.google.com/api-reference/generate-content)
+documents the JSON response configuration.
+
+The actual free AI Studio legacy OpenAPI editor rejected both the exact
+JSON Schema and a separately attempted equivalent OpenAPI nullable form;
+it did not permit keeping the strict additional-field restriction. There
+were zero extra model calls and no schema weakening.
+[Observed UI blocker](qa/STRUCTURED-GEMINI-UI-BLOCKER.md). The real API
+request is **implemented and locally tested, but not yet verified against
+the live API**. A privately configured authorized free-tier API key is
+required to test that exact request. The prior real model UI evidence remains
+1 accepted / 4 rejected responses across two prompt revisions; it is not
+a full acceptance claim.

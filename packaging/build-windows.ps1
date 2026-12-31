@@ -64,6 +64,13 @@ Copy-Item -LiteralPath (Join-Path $repo 'THIRD_PARTY_NOTICES.md') -Destination (
 $sourceNotice=Join-Path $docs 'third-party-notices\freefall-source'
 New-Item -ItemType Directory -Path $sourceNotice | Out-Null
 Copy-Item -LiteralPath $upstreamNotice -Destination (Join-Path $sourceNotice 'LICENSE')
+# Independently sourced ISO language label data; preserve code/data source
+# and complete upstream license/attribution in the installed product.
+$languageNotice=Join-Path $docs 'third-party-notices\iso-codes-language-labels'
+New-Item -ItemType Directory -Path $languageNotice | Out-Null
+Copy-Item -LiteralPath (Join-Path $repo 'third_party\iso-codes\LGPL-2.1.txt') -Destination (Join-Path $languageNotice 'LGPL-2.1.txt')
+Copy-Item -LiteralPath (Join-Path $repo 'third_party\iso-codes\COPYRIGHT') -Destination (Join-Path $languageNotice 'COPYRIGHT')
+Copy-Item -LiteralPath (Join-Path $repo 'skydive_assist\language_labels.py') -Destination (Join-Path $languageNotice 'language_labels.py')
 $wakeNotice=Join-Path $docs 'third-party-notices\vosk-offline-model'
 New-Item -ItemType Directory -Path $wakeNotice | Out-Null
 # Include a full Apache-2.0 license text independently of whether the upstream

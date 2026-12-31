@@ -32,3 +32,20 @@ Additional scoped engine integration: `skydive_assist/freefall_context.py`, used
 ## Offline Vosk wake acoustic model (Apache-2.0)
 
 Alpha Cephei lists [`vosk-model-small-en-us-0.15`](https://alphacephei.com/vosk/models) as a small English acoustic recognition model licensed under Apache License 2.0. The exact [official ZIP](https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip) is retrieved only during Windows packaging and verified against SHA-256 `30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498`. No model binary is committed to the source tree. `packaging/bundle_wake_model.py` validates the archive structure, extracts every original file without modification, and generates a sibling per-file SHA-256 manifest. The installed model, including all original archive README/license/notice files if present, is under `models/vosk-model-small-en-us-0.15/`. A full [Apache License 2.0 text](https://www.apache.org/licenses/LICENSE-2.0.txt) is included in [`third_party/VOSK-MODEL-LICENSE.txt`](third_party/VOSK-MODEL-LICENSE.txt) and the installer copies it to `docs/third-party-notices/vosk-offline-model/LICENSE.txt`. No separate model vendor endorsement is implied. Bundling does not activate microphone capture, background permission, a provider, downloads at runtime, or hands-free mode; the user must explicitly enable and authorize the local wake path. This English model does not establish multilingual wake accuracy or actual microphone/provider performance.
+
+## ISO language-name data (LGPL-2.1-or-later)
+
+The small data table in `skydive_assist/language_labels.py` is generated from
+the existing Debian [iso-codes package](https://salsa.debian.org/iso-codes-team/iso-codes)
+ISO 639-2 data, restricted to rows with ISO 639-1 identifiers, and its Hindi
+message catalogue. English and translated Hindi names are normalized,
+deduplicated and retained only for an unambiguous identifier. The upstream
+copyright statement and complete LGPL-2.1 license text are preserved in
+`third_party/iso-codes/COPYRIGHT` and `third_party/iso-codes/LGPL-2.1.txt`.
+Exact original input SHA-256 values are recorded in the generated source.
+The installed application also distributes the separate generated source
+and these notices under `docs/third-party-notices/iso-codes-language-labels/`.
+The data is used only to recognize explicit language labels for a conservative
+local qualifier-omission guard; it does not confer model or action authority,
+perform arbitrary language detection, or establish semantic equivalence of
+unlisted dialects.
