@@ -247,10 +247,20 @@ hidden screen transcript. Refinements retain prior constraints; explicit
 corrections may change topic while retaining others, and a local no-save
 correction cancels pending output. A stale, rejected or expired correction does
 not revive an older objective. A four-turn free course → Hindi → beginner →
-save interaction can remain one draft until final approval. Multi-operation plans
-that lack an implemented secure compound executor are presented as unsupported;
-no harmless subset is silently executed. General task execution and multilingual
-live understanding remain unverified.
+save interaction can remain one draft until final approval. A second, bounded composition path supports one reviewed standalone Chrome
+sequence of 2–5 typed operations: optional initial Chrome open, an exact public
+search, verified organic ordinal navigation, exact back, visible-page summary,
+and optionally one final new direct or Notepad file. The complete sequence is
+reviewed once, consumes one original sealed turn, and preflights all required
+capabilities and worst-case action budget. Each native step must produce its
+own exact verified receipt; navigation invalidates prior summaries, and a
+sequence-owned summary source is freshly rechecked before output. A failure,
+Stop, source drift or ambiguity stops the remaining steps without automatic
+retry. The locally reviewed default filename is available for a final direct
+save if missing; Notepad requires an exact named destination. Other multi-app
+or structural sequences remain unsupported; no harmless subset is silently
+executed. General task execution and multilingual live understanding remain
+unverified.
 
 A separately default-off **criteria-based candidate comparison** option extends
 compound public research. With two or three verified, approved public result
@@ -270,8 +280,10 @@ output folder is granted, the assistant may propose a deterministic local leaf
 (e.g. Comparison report.txt, with an unoccupied numbered suffix before review).
 The exact folder and leaf must be accepted once; no provider transmission of
 the local choice, scope expansion, overwrite or alternate-name retry follows.
-It is not general automated multi-application execution; while a structured
-research objective is incomplete no browser action is dispatched.
+It is not general automated multi-application execution. While a structured
+research objective is incomplete no browser action is dispatched. The bounded
+standalone browser sequence above is separate from the multi-source report
+executor; multi-source criteria cannot be silently reduced to a single page.
 
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See

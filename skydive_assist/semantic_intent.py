@@ -19,7 +19,7 @@ from .control_session import (
     _back_request, _rank_request, _selected_switch_request,
     _direct_named_summary, _named_summary, _selected_summary_request,
     _combined_named_summary, _compare_retained_request, _norm,
-    _reviewed_app_name, UnifiedSessionAuthority, ControlSession,
+    _reviewed_app_name, UnifiedSessionAuthority, ControlSession, sequence_kinds,
 )
 from .providers import GEMINI_URL, request_json, _unique_object
 from .semantic_guidance import MODEL
@@ -34,6 +34,7 @@ class SemanticCapabilities:
     research_compare: bool = False
     subject_compare: bool = False
     local_filename_choice: bool = False
+    sequence_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -103,12 +104,21 @@ executable plan. Clarify missing destination, uncertain
 ordinal or ambiguous target; do not guess. When local_filename_choice is true and
 an actual explicit save request lacks a filename, propose needs_filename with
 exactly one supported research_report, subject_report, save_direct or
-save_combined step; for a report argument is the public query WITHOUT newline
+save_combined step; or a supported standalone sequence ending in a blank
+save_direct argument. For a report argument is the public query WITHOUT newline
 or filename, for direct/combined save argument is empty. The local user will
 review a deterministic new filename in the already approved folder. Never
 choose a filename yourself in this case. Do not propose a save if not requested. If the user corrects or adds a
 constraint, preserve the previous stated goal only where clearly applicable.
-At most four proposed steps. A single research_report step represents a bounded
+At most five proposed steps when standalone_sequence is offered; otherwise at
+most four. A reviewed standalone browser sequence can combine exact search,
+open_result, summarize, back and one final named save_direct or save_notepad;
+optionally Open Chrome first. It must establish its own search before ordinal
+navigation, and a current sequence-owned summary before saving. Navigation
+invalidates prior summary. No cross-window structural controls, generic mouse
+input, repeated save, unsupported app or arbitrary action. Use a single
+research_report/subject_report for multi-source subject decisions; do not nest
+compound reports in sequences. A single research_report step represents a bounded
 public research workflow (2 or 3 organic sources, summary and an exact new
 .txt filename). argument is the exact intended public query followed by one
 newline and the filename. count is 2 or 3; compare is true only when the user
@@ -146,7 +156,7 @@ def _plain(value, maximum, *, empty=False, newline=False):
 def _caps_ok(caps):
     return (type(caps) is SemanticCapabilities and type(caps.operations) is tuple
             and type(caps.apps) is tuple and type(caps.reviewed_apps) is tuple
-            and type(caps.research_compare) is bool and type(caps.subject_compare) is bool and type(caps.local_filename_choice) is bool
+            and type(caps.research_compare) is bool and type(caps.subject_compare) is bool and type(caps.local_filename_choice) is bool and type(caps.sequence_enabled) is bool
             and all(type(x) is str for x in (*caps.operations,*caps.apps,*caps.reviewed_apps))
             and len(set(caps.operations))==len(caps.operations) and set(caps.operations)<=_OPERATIONS
             and len(set(caps.apps))==len(caps.apps) and set(caps.apps)<=_APPS
@@ -190,7 +200,8 @@ def capabilities_for(scope):
         browser is not None and browser.allow_compound_comparison,
         browser is not None and getattr(browser,"allow_subject_comparison",False),
         (browser is not None and browser.direct_file_save and browser.output_folder is not None) or
-        (selected is not None and selected.selected_structural_direct_save and selected.output_folder is not None))
+        (selected is not None and selected.selected_structural_direct_save and selected.output_folder is not None),
+        type(scope) is ControlSession and getattr(scope,"_authority",None) is None and not scope.selected_structural and "chrome" in scope.approved_apps)
 
 
 def exact_local_request(transcript):
@@ -231,15 +242,15 @@ _LOCAL_LEAF_KINDS=_SAVE_KINDS-{"save_notepad"}
 def cancels_output(text):
     """Local explicit no-save correction; never depends on a model proposal."""
     n=_norm(_addressed_text(text))
-    return bool(re.search(r"\b(?:do not|don't|dont|never|not)\s+(?:save|export|(?:create|make|generate|build) (?:a |the |any )?(?:new |fresh )?(?:file|document|report))\b|\bwithout saving\b|\bno (?:file|document|report) (?:needed|required)\b|\b(?:save|export)\s+(?:mat|nahi)\b|\b(?:mat|nahi)\s+save\b|(?:सेव|सहेज|फ़ाइल बनाना)\s*(?:मत|नहीं)|(?:मत|नहीं)\s*(?:सेव|सहेज)",n))
+    return bool(re.search(r"\b(?:do not|don't|dont|never|not)\s+(?:save|export|(?:create|make|generate|build) (?:a |the |any )?(?:new |fresh )?(?:file|document|report))\b|\bwithout saving\b|\bno (?:file|document|report) (?:needed|required)\b|\b(?:save|export)\s+(?:mat|nahi)\b|\b(?:mat|nahi)\s+save\b|(?:सेव|सहेज|फ़ाइल बनाना)\s*(?:मत|नहीं)|(?:मत|नहीं)\s*(?:सेव|सहेज|बना|लिख)|\b(?:mat|nahi)\s+(?:banao|banana|bana|likho|likhna)\b|\b(?:bana|likh)\s+(?:mat|nahi)\b",n))
 
 
 def _explicit_output_request(text):
     """Conservative affirmative save check, not execution authority."""
     n=_norm(_addressed_text(text))
-    if (("?" in n and not re.match(r"^(?:please |kindly )?(?:could you|can you|would you)\b",n)) or cancels_output(text) or re.match(r"^(?:how|kaise|kya|कैसे|क्या)\b",n)):
+    if (("?" in n and not re.match(r"^(?:please |kindly )?(?:could you|can you|would you)\b",n)) or cancels_output(text) or re.match(r"^(?:how|kaise|kya|कैसे|क्या)\b",n) or re.search(r"\bhow (?:to|do|can|should|would)\b|\bkaise\b|कैसे",n)):
         return False
-    return bool(re.search(r"\b(?:save|write (?:it |the |a )?(?:file|document|report)|export|store (?:it|the|a|this)|(?:create|make|generate|build) (?:a |the )?(?:new |fresh )?(?:text )?(?:file|document|report))\b|\b(?:file|document|report) (?:bana|banakar|bana ke|likh|likh kar)\b|सेव|सहेज|(?:फ़ाइल|फाइल|रिपोर्ट|दस्तावेज़|दस्तावेज).{0,24}(?:लिख|बना)",n))
+    return bool(re.search(r"\b(?:save|write (?:it |the |a )?(?:new |fresh )?(?:text )?(?:file|document|report)|export|store (?:it|the|a|this)|(?:create|make|generate|build) (?:a |the )?(?:new |fresh )?(?:text )?(?:file|document|report))\b|\b(?:file|document|report) (?:bana|banakar|bana ke|likh|likh kar)\b|सेव|सहेज|(?:फ़ाइल|फाइल|रिपोर्ट|दस्तावेज़|दस्तावेज).{0,24}(?:लिख|बना)|\.txt\b.{0,24}(?:banao|bana do|likho|बनाओ|बना दो|लिखो)",n))
 
 
 def _source_counts(text):
@@ -371,10 +382,11 @@ def local_filename_plan(plan,caps,scope,*,exists=os.path.lexists):
     it; exclusive native creation later rechecks absence and pinned parents.
     Never retry another name after review or after a native failure.
     """
-    if (type(plan) is not SemanticPlan or plan.status!="needs_filename" or len(plan.steps)!=1 or
-            not _caps_ok(caps) or not _missing_leaf_step(plan.steps[0],caps) or
+    if (type(plan) is not SemanticPlan or plan.status!="needs_filename" or not 1<=len(plan.steps)<=5 or
+            not _caps_ok(caps) or not _missing_leaf_step(plan.steps[-1],caps) or
+            (len(plan.steps)>1 and not _missing_leaf_sequence(plan,caps)) or
             plan.draft is None or not plan.draft.output_requested):return None
-    step=plan.steps[0]
+    step=plan.steps[-1]
     if type(scope) is UnifiedSessionAuthority:
         target=scope._lanes.get("browser") if step.kind in ("research_report","subject_report") else scope.active_scope
     elif type(scope) is ControlSession:target=scope
@@ -390,8 +402,8 @@ def local_filename_plan(plan,caps,scope,*,exists=os.path.lexists):
             if exists(join(folder,leaf)):continue
         except (OSError,ValueError):return None
         candidate=replace(step,argument=step.argument+"\n"+leaf if step.kind in ("research_report","subject_report") else leaf)
-        adjusted=replace(plan,status="ready",steps=(candidate,),draft=replace(plan.draft,missing=()))
-        if canonical_command(adjusted,caps) is not None:return adjusted
+        adjusted=replace(plan,status="ready",steps=(*plan.steps[:-1],candidate),draft=replace(plan.draft,missing=()))
+        if canonical_command(adjusted,caps) is not None or canonical_sequence(adjusted,caps) is not None:return adjusted
         return None
     return None
 
@@ -450,6 +462,37 @@ def canonical_command(plan,caps):
     return _step_command(plan.steps[0],caps)
 
 
+def _draft_sequence_matches(draft,steps,*,missing_filename=False):
+    if draft is None:return True
+    if (draft.missing and not (missing_filename and draft.missing==("filename",))) or draft.criteria or any(_source_counts(c) for c in draft.constraints):return False
+    save=steps[-1].kind in _SAVE_KINDS
+    if save!=draft.output_requested:return False
+    queries=tuple(s.argument for s in steps if s.kind=="search")
+    if not queries:return False
+    last=_norm(queries[-1])
+    return (_norm(draft.topic) in last and all(_norm(c) in last for c in draft.constraints if not _count_constraint(c)))
+
+
+def canonical_sequence(plan,caps):
+    """Exact locally reviewable operations, never authority or execution."""
+    if (not _caps_ok(caps) or not caps.sequence_enabled or type(plan) is not SemanticPlan or plan.status!="ready" or
+            not 2<=len(plan.steps)<=5 or not _draft_sequence_matches(plan.draft,plan.steps)):
+        return None
+    try:commands=tuple(_step_command(step,caps) for step in plan.steps)
+    except Rejected:return None
+    return commands if sequence_kinds(commands) is not None else None
+
+
+def _missing_leaf_sequence(plan,caps):
+    if (not caps.sequence_enabled or len(plan.steps)<2 or len(plan.steps)>5 or plan.steps[-1].kind!="save_direct" or
+            plan.steps[-1].argument!="" or plan.draft is None or not plan.draft.output_requested or
+            not _draft_sequence_matches(plan.draft,plan.steps,missing_filename=True)):
+        return False
+    candidate=replace(plan,status="ready",steps=(*plan.steps[:-1],replace(plan.steps[-1],argument="Review report.txt")),
+                      draft=replace(plan.draft,missing=()))
+    return canonical_sequence(candidate,caps) is not None
+
+
 def _decode(response,caps,*,previous=None,transcript="",context=()):
     try:
         candidates=response["candidates"]
@@ -467,7 +510,7 @@ def _decode(response,caps,*,previous=None,transcript="",context=()):
         obj=json.loads(raw,object_pairs_hook=_unique_object)
         if (type(obj) is not dict or set(obj) not in ({"status","goal","steps","clarification"},{"status","goal","steps","clarification","draft"}) or
                 obj["status"] not in ("ready","clarify","unsupported","needs_filename") or not _plain(obj["goal"],350) or
-                not _plain(obj["clarification"],400,empty=True) or type(obj["steps"]) is not list or len(obj["steps"])>4):raise ValueError
+                not _plain(obj["clarification"],400,empty=True) or type(obj["steps"]) is not list or len(obj["steps"])>(5 if caps.sequence_enabled else 4)):raise ValueError
         draft=_decode_draft(obj.get("draft"),previous,transcript)
         if obj["status"] in ("clarify","unsupported"):
             if obj["steps"] or not obj["clarification"]:raise ValueError
@@ -478,17 +521,30 @@ def _decode(response,caps,*,previous=None,transcript="",context=()):
             if type(step) is not dict or set(step)!={"kind","argument","count","compare","criteria"}:raise ValueError
             if type(step["criteria"]) is not list:raise ValueError
             candidate=SemanticStep(step["kind"],step["argument"],step["count"],step["compare"],tuple(step["criteria"]))
-            if obj["status"]=="needs_filename":
-                if len(obj["steps"])!=1 or draft is None or not draft.output_requested or not _missing_leaf_step(candidate,caps):raise ValueError
+            if obj["status"]=="needs_filename" and len(built)==len(obj["steps"])-1:
+                if draft is None or not draft.output_requested or not _missing_leaf_step(candidate,caps):raise ValueError
             else:
                 _step_command(candidate,caps)
                 if caps.local_filename_choice and candidate.kind in _LOCAL_LEAF_KINDS:
                     leaf=candidate.argument.split("\n")[-1]
                     spoken=" ".join(_norm(text).replace(" dot txt",".txt") for text in (*context,transcript))
                     if _norm(leaf) not in spoken:raise ValueError
-            if draft is not None and not _draft_step_matches(draft,candidate,obj["status"],transcript):raise ValueError
+            if draft is not None and len(obj["steps"])==1 and not _draft_step_matches(draft,candidate,obj["status"],transcript):raise ValueError
             built.append(candidate)
-        return SemanticPlan(obj["status"],obj["goal"],tuple(built),"",draft)
+        plan=SemanticPlan(obj["status"],obj["goal"],tuple(built),"",draft)
+        if len(built)>1:
+            missing_filename=obj["status"]=="needs_filename"
+            if missing_filename:
+                if not _missing_leaf_sequence(plan,caps) or _source_counts(transcript):raise ValueError
+            elif caps.sequence_enabled and (canonical_sequence(plan,caps) is None or _source_counts(transcript)):raise ValueError
+            if caps.sequence_enabled and built[-1].kind in ("save_direct","save_notepad"):
+                if cancels_output(transcript) or not (_explicit_output_request(transcript) or (draft is not None and draft.output_requested)):
+                    raise ValueError
+                if not missing_filename:
+                    spoken=" ".join(_norm(text).replace(" dot txt",".txt") for text in (*context,transcript))
+                    if _norm(built[-1].argument) not in spoken:raise ValueError
+            if draft is not None and not _draft_sequence_matches(draft,tuple(built),missing_filename=missing_filename):raise ValueError
+        return plan
     except (ValueError,TypeError,KeyError,AttributeError,IndexError,Rejected):
         raise Rejected("Gemini did not return a valid bounded semantic plan.") from None
 
@@ -511,6 +567,7 @@ def propose_semantic_intent(transcript,capabilities,*,context=(),pending=None,re
              "apps":list(capabilities.apps),"reviewed_apps":list(capabilities.reviewed_apps),
              "source_comparison":capabilities.research_compare,"subject_comparison":capabilities.subject_compare}
     if capabilities.local_filename_choice:content["local_filename_choice"]=True
+    if capabilities.sequence_enabled:content["standalone_sequence"]=True
     if pending is not None:
         draft=pending.draft
         content["pending_objective"]={"revision":pending.revision,"topic":draft.topic,"constraints":list(draft.constraints),

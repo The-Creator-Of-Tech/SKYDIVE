@@ -115,7 +115,7 @@ class FixtureEnvironment:
             calls.append(p)
             assert self.root not in json.dumps(p) and self.output.identity_key not in json.dumps(p)
             assert set(p)<= {"utterance","previous_context","operations","apps","reviewed_apps","source_comparison",
-                             "subject_comparison","local_filename_choice","pending_objective"}
+                             "subject_comparison","local_filename_choice","pending_objective","standalone_sequence"}
             assert p["utterance"]==utterance and p.get("previous_context")==list(context)
             if pending:
                 assert p["pending_objective"]["revision"]==pending.revision

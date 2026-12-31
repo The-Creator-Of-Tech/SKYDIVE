@@ -80,6 +80,17 @@ class ControlCommand:
 
 
 @dataclass(frozen=True)
+class ReviewedSequencePermit:
+    """One original sealed turn, one locally reviewed immutable sequence."""
+    commands: tuple[str,...] = field(repr=False)
+    kinds: tuple[str,...]
+    voice_revision: int
+    command_revision: int
+    token: str = field(repr=False)
+    cancel: threading.Event = field(repr=False,compare=False)
+
+
+@dataclass(frozen=True)
 class SelectedTargetGrant:
     """Exact locally reviewed known-app window and retained frame hashes."""
     alias: str
@@ -559,6 +570,50 @@ def _direct_app_request(text):
                 re.fullmatch(target+r"\s+(?:(?:par|mein|me)\s+)?(?:wapas jao|waapas jao|switch karo|वापस जाओ)",value)):
             return app,"switch"
     return None,None
+
+
+def sequence_command_kind(text):
+    """Independent exact vocabulary; no model-derived action fields."""
+    if not _plain(text,MAX_TRANSCRIPT) or _private_text(text):return None
+    if text=="Open chrome" or text=="Open Chrome":return "open_chrome"
+    if text.startswith("Search for ") and _direct_search_query(text)==text[len("Search for "):]:return "search"
+    if text in tuple("Open "+rank+" result" for rank in ("first","second","third","fourth","fifth")) and _rank_request(text) is not None:return "open_result"
+    if text=="Summarize this screen" and _read_only_request(text):return "summarize"
+    if text=="Go back" and _back_request(text):return "back"
+    if text.startswith("Save summary directly as ") and _direct_named_summary(text) is not None:return "save_direct"
+    if text.startswith("Save summary as ") and _named_summary(text) is not None:return "save_notepad"
+    return None
+
+
+def sequence_kinds(commands):
+    """Dynamically checked dependency order; never use older session evidence.
+
+    A browser sequence starts with its own search (optional initial Chrome
+    open). Navigation invalidates a summary; final save requires a successful
+    summary of the exact current page. One final file at most. No generic
+    app/mouse/keyboard script or hardcoded objective-specific workflow.
+    """
+    if type(commands) is not tuple or not 2<=len(commands)<=5:return None
+    kinds=tuple(sequence_command_kind(text) for text in commands)
+    if any(k is None for k in kinds):return None
+    page="";summary=False
+    for index,kind in enumerate(kinds):
+        if kind=="open_chrome":
+            if index!=0:return None
+        elif kind=="search":page="search";summary=False
+        elif kind=="open_result":
+            if page!="search":return None
+            page="result";summary=False
+        elif kind=="back":
+            if page!="result":return None
+            page="search";summary=False
+        elif kind=="summarize":
+            if page not in ("search","result") or summary:return None
+            summary=True
+        elif kind in ("save_direct","save_notepad"):
+            if not summary or index!=len(kinds)-1:return None
+    if "search" not in kinds:return None
+    return kinds
 
 
 def _reply_phrase(text):
@@ -1445,6 +1500,7 @@ class ControlSession:
         self._last_voice=-1
         self._last_turn=-1
         self._command=None
+        self._sequence=None
         self._voice_current=None
         self._pending=None
         self._claimed=False
@@ -1711,7 +1767,13 @@ class ControlSession:
         return (not self._closed and self._selected_pair_valid and self._issued<=now<=self._expires and
                 (authority is None or authority._lane_live(self)))
 
-    def _revoke_locked(self):
+    def _revoke_locked(self,*,preserve_sequence=False,retain_sequence_summary=False):
+        if not preserve_sequence:
+            state=getattr(self,"_sequence",None)
+            if state is not None:
+                state["permit"].cancel.set()
+                if not retain_sequence_summary:self._summary=None
+            self._sequence=None
         if self._command is not None:
             self._command.cancel.set()
         self._compound=None
@@ -1780,6 +1842,8 @@ class ControlSession:
         if (not self._live() or self._command is not command or
                 type(command) is not ControlCommand or command.cancel.is_set()):
             return False
+        state=getattr(self,"_sequence",None)
+        if state is not None and (state.get("command") is not command or not self._sequence_current_locked(state["permit"])):return False
         try:
             return self._voice_current() is True
         except Exception:
@@ -2383,6 +2447,125 @@ class ControlSession:
             self._observation_reserved=True
             return command.cancel
 
+    def _sequence_current_locked(self,permit):
+        state=self._sequence
+        if (type(permit) is not ReviewedSequencePermit or state is None or state["permit"] is not permit or
+                not self._live() or permit.cancel.is_set() or getattr(self,"_authority",None) is not None or self.selected_structural or
+                permit.voice_revision!=self._last_voice or permit.command_revision!=self._last_turn):return False
+        try:return state["voice_current"]() is True
+        except Exception:return False
+
+    def sequence_current(self,permit):
+        with self._lock:
+            if self._sequence_current_locked(permit):return True
+            if self._sequence is not None and self._sequence["permit"] is permit:self._revoke_locked()
+            return False
+
+    def begin_reviewed_sequence(self,commands,voice_revision,command_revision,*,voice_current):
+        """Trusted local review reserves one exact sealed turn, not each step.
+
+        Standalone Chrome/optional existing Notepad or direct output only.
+        Worst-case action budget and entire dependency graph preflight before
+        any native action. Sequence-specific step admission reuses existing
+        exact command validation without inventing a new voice revision.
+        """
+        with self._lock:
+            self._revoke_locked()
+            kinds=sequence_kinds(commands)
+            if (kinds is None or getattr(self,"_authority",None) is not None or self.selected_structural or "chrome" not in self.approved_apps or
+                    not self._live() or self._commands>=self.max_commands or type(voice_revision) is not int or voice_revision<=self._last_voice or
+                    type(command_revision) is not int or command_revision<=self._last_turn or not callable(voice_current)):
+                raise Rejected("No exact locally reviewed standalone browser sequence is authorized.")
+            self._last_voice=voice_revision;self._last_turn=command_revision;self._commands+=1
+            try:valid=voice_current() is True
+            except Exception:valid=False
+            if not valid:raise Rejected("Reviewed sequence sealed voice turn is stale.")
+            cost=sum({"open_chrome":1,"search":2,"open_result":1,"back":1,"summarize":1,"save_direct":1,"save_notepad":3}[kind] for kind in kinds)
+            if self.remaining_actions<cost or ("summarize" in kinds and not self.allow_provider_frames):
+                raise Rejected("Not enough existing actions or frame consent for the whole reviewed sequence.")
+            if kinds[-1] in ("save_direct","save_notepad"):
+                direct=kinds[-1]=="save_direct"
+                leaf=_direct_named_summary(commands[-1]) if direct else _named_summary(commands[-1])
+                if (leaf is None or self._save_used or self.output_directory is None or
+                        direct!=self.direct_file_save or (not direct and "notepad" not in self.approved_apps)):
+                    raise Rejected("Sequence requires one exact existing locally granted new file destination.")
+                destination=ntpath.join(self.output_directory,leaf) if self._root[0]=="windows" else str(PurePosixPath(self.output_directory)/leaf)
+                if not _safe_output(destination,self._root) or (self.output_path is not None and not _same_output(destination,self.output_path,self._root)):
+                    raise Rejected("Reviewed sequence filename does not match its existing folder/file grant.")
+            permit=ReviewedSequencePermit(commands,kinds,voice_revision,command_revision,secrets.token_hex(24),threading.Event())
+            self._summary=None  # never borrow a prior task's summary
+            self._sequence={"permit":permit,"voice_current":voice_current,"index":0,"command":None,
+                            "receipt_start":len(self._receipts),"summary":None,"admitting":False}
+            return permit
+
+    def sequence_destination(self,permit):
+        """Exact already approved local save path (or None), never provider data."""
+        with self._lock:
+            if not self._sequence_current_locked(permit):return None
+            if permit.kinds[-1] not in ("save_direct","save_notepad"):return None
+            leaf=_direct_named_summary(permit.commands[-1]) if permit.kinds[-1]=="save_direct" else _named_summary(permit.commands[-1])
+            if leaf is None or self.output_directory is None:return None
+            path=ntpath.join(self.output_directory,leaf) if self._root[0]=="windows" else str(PurePosixPath(self.output_directory)/leaf)
+            return path if _safe_output(path,self._root) else None
+
+    def begin_sequence_step(self,permit):
+        with self._lock:
+            if not self._sequence_current_locked(permit):raise Rejected("Reviewed sequence revoked or stale.")
+            state=self._sequence;index=state["index"]
+            if state["command"] is not None or self._command is not None or self._pending is not None or index>=len(permit.commands):
+                self._revoke_locked();raise Rejected("Sequence step is already consumed or unavailable.")
+            kind=permit.kinds[index]
+            if kind in ("save_direct","save_notepad") and (state["summary"] is None or self._summary!=state["summary"] or self._summary[0]!=self._browser_url):
+                self._revoke_locked();raise Rejected("Sequence file requires its own exact current verified summary.")
+            state["admitting"]=True
+            try:
+                command=self._begin_command(permit.commands[index],permit.voice_revision,permit.command_revision,
+                    voice_current=state["voice_current"],sequence=permit)
+                state["command"]=command;state["receipt_start"]=len(self._receipts)
+                return command
+            except Exception:
+                self._revoke_locked();raise
+            finally:state["admitting"]=False
+
+    def finish_sequence_step(self,permit,command,result):
+        """Check actual native receipts, not a model result or return code."""
+        from .control_runner import ControlResult
+        with self._lock:
+            state=self._sequence
+            if (not self._sequence_current_locked(permit) or state["command"] is not command or not self._current_locked(command) or
+                    self._pending is not None or self._last_receipt_command is not command or type(result) is not ControlResult):
+                if state is not None and state["permit"] is permit:self._revoke_locked()
+                raise Rejected("Sequence step did not produce a current verified native receipt.")
+            kind=permit.kinds[state["index"]]
+            receipts=tuple(self._receipts[state["receipt_start"]:]);actual=tuple(r.kind for r in receipts)
+            allowed={"open_chrome":(("launch",),("switch",)),"search":(("search",),("launch","search")),
+                     "open_result":(("open_link",),),"back":(("back",),),"summarize":(("summarize",),),
+                     "save_direct":(("direct_save",),),"save_notepad":(("draft","save"),("launch","draft","save"))}
+            expected_app="workspace" if kind=="save_direct" else "notepad" if kind=="save_notepad" else "chrome"
+            valid=(actual in allowed[kind] and result.verified_actions==actual and all(r.verified is True and r.app==expected_app for r in receipts) and
+                   (result.saved is True and self._saved_verified if kind in ("save_direct","save_notepad") else result.saved is False))
+            if kind=="summarize":
+                valid=valid and self._summary is not None and self._summary[0]==self._browser_url and self._summary[1]==result.summary and self._summary[2]==_text_digest(result.summary)
+            if not valid:
+                self._revoke_locked();raise Rejected("Sequence step native effect did not verify; no later step authorized.")
+            if kind=="summarize":state["summary"]=self._summary
+            elif kind in ("search","open_result","back"):state["summary"]=None
+            state["index"]+=1;state["command"]=None
+            self._revoke_locked(preserve_sequence=True)
+            return state["index"]
+
+    def finish_reviewed_sequence(self,permit):
+        with self._lock:
+            state=self._sequence
+            if (not self._sequence_current_locked(permit) or state["index"]!=len(permit.commands) or self._command is not None):
+                if state is not None and state["permit"] is permit:self._revoke_locked()
+                raise Rejected("Reviewed sequence did not verify every step.")
+            # A failed/cancelled sequence discards its retained summary. Only
+            # a completely verified read-only summary-ending sequence may
+            # leave the existing source-bound draft for an explicit later turn.
+            self._revoke_locked(retain_sequence_summary=permit.kinds[-1]=="summarize")
+            return True
+
     def begin_command(self, transcript, voice_revision, command_revision, *, voice_current,
                       follow_up=False, followup_offer=None, local_intent=None):
         """Admit a one-shot deliberate final local user turn, never model text.
@@ -2398,7 +2581,7 @@ class ControlSession:
             raise Rejected("Malformed read-only follow-up provenance.")
         return self._begin_command(transcript,voice_revision,command_revision,voice_current=voice_current)
 
-    def _begin_command(self,transcript,voice_revision,command_revision,*,voice_current,route=None,named_alias=None):
+    def _begin_command(self,transcript,voice_revision,command_revision,*,voice_current,route=None,named_alias=None,sequence=None):
         """Private admission shared with exact one-use native route handoff."""
         with self._lock:
             authority=getattr(self,"_authority",None)
@@ -2411,27 +2594,32 @@ class ControlSession:
                     self._command is None and self._pending is None and not route.cancel.is_set())
             if route is not None and not routed:
                 raise Rejected("No exact one-use sealed routed admission.")
+            sequenced=(sequence is not None and route is None and self._sequence_current_locked(sequence) and
+                       self._sequence["admitting"] is True and self._sequence["command"] is None and
+                       self._sequence["index"]<len(sequence.commands) and transcript==sequence.commands[self._sequence["index"]] and
+                       voice_revision==sequence.voice_revision and command_revision==sequence.command_revision and self._command is None)
+            if sequence is not None and not sequenced:raise Rejected("No exact one-use reviewed sequence step admission.")
             mapped_alias=route.selected_alias if routed and route.destination_lane=="selected" else named_alias
             if mapped_alias is not None and (authority is None or not self.paired_selected or
                     authority.active_scope is not self or authority._named_alias_for(transcript)!=mapped_alias or
                     mapped_alias==self.active_selected_alias):
                 raise Rejected("No exact independently mapped reviewed window alias.")
             if routed:authority._admitting_route=None
-            else:self._revoke_locked()
+            elif not sequenced:self._revoke_locked()
             if self.selected_structural_direct_save and (not isinstance(transcript,str) or
                     (_direct_named_summary(_addressed_text(transcript)) is None and
                      _combined_named_summary(_addressed_text(transcript)) is None and
                      not _compare_retained_request(_addressed_text(transcript)) and
                      _selected_switch_request(_addressed_text(transcript)) is None and mapped_alias is None)):
                 self._selected_summary=None
-            if (not self._live() or (not routed and self._commands>=self.max_commands) or self._actions>=self.max_actions or
+            if (not self._live() or (not (routed or sequenced) and self._commands>=self.max_commands) or self._actions>=self.max_actions or
                     not _plain(transcript,MAX_TRANSCRIPT,multiline=True) or
-                    type(voice_revision) is not int or (not routed and voice_revision<=self._last_voice) or
-                    type(command_revision) is not int or (not routed and command_revision<=self._last_turn) or not callable(voice_current)):
+                    type(voice_revision) is not int or (not (routed or sequenced) and voice_revision<=self._last_voice) or
+                    type(command_revision) is not int or (not (routed or sequenced) and command_revision<=self._last_turn) or not callable(voice_current)):
                 raise Rejected("No new current sealed control command is authorized.")
             # Consume revisions even when the automatic capability filter
             # refuses a question/negative/ambiguous turn.
-            if not routed:
+            if not (routed or sequenced):
                 self._last_voice=voice_revision
                 self._last_turn=command_revision
                 self._commands+=1

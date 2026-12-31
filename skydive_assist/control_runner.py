@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from .control_planner import ControlProposal, plan_control_step
 from .research_comparison import compare_research_sources
 from .subject_comparison import compare_subjects, SubjectComparisonResult
-from .control_session import ControlSession, ActionEvidence, VisibleLink, DirectSaveEvidence, _text_digest
+from .control_session import ControlSession, ReviewedSequencePermit, ActionEvidence, VisibleLink, DirectSaveEvidence, _text_digest
 from .desktop_broker import _LinkedCancellation, DesktopAction, DesktopBroker, DesktopReceipt, TaskAuthorization, _same_path, _draft_hashes, _normalize_newlines
 from .document_workflow import _selected_path, _parent_snapshot, _verify_saved_bytes
 from .session import Rejected
@@ -136,6 +136,8 @@ class ControlRunner:
         if not self._native_lane.acquire(blocking=False):
             raise Rejected("CONTROL: Local observation still finishing; no competing action.")
         try:
+            if type(command) is ReviewedSequencePermit:
+                return self._run_sequence_owned(command,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
             result = self._run_owned(command,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
             if self.scope.current(command):
                 offer=self.scope.end_addressed_turn(command,offer_reply=bool(result.verified_actions))
@@ -143,11 +145,77 @@ class ControlRunner:
                     result=replace(result,reply_offer=offer)
             return result
         finally:
-            if self.scope.current(command):
-                self.scope.revoke_command()
+            if type(command) is ReviewedSequencePermit:
+                if self.scope.sequence_current(command):self.scope.revoke_command()
+            elif self.scope.current(command):self.scope.revoke_command()
             self._native_lane.release()
 
-    def _run_owned(self, command, cancel, *, foreground, guard_ok, bind_broker, emit):
+    def _run_sequence_owned(self,permit,cancel,*,foreground,guard_ok,bind_broker,emit):
+        """One reviewed bounded sequence, actual existing native step adapters.
+
+        The scope owns dependency, budget, same sealed revision, exact action
+        receipt and cancellation. No intermediate reply offer or renewed grant.
+        The runner additionally rechecks the exact visible source immediately
+        before moving retained summary content to the separately granted file.
+        """
+        progress=0;actions=[];summary_result=None;local={};save_started=False
+        def current():
+            return (not self._closed and not cancel.is_set() and not permit.cancel.is_set() and
+                    self.scope.sequence_current(permit) and guard_ok() is True)
+        def check():
+            if not current():raise Rejected("Reviewed sequence cancelled or exact native guard changed.")
+        try:
+            check()
+            if permit.kinds[-1] in ("save_direct","save_notepad"):
+                destination=self.scope.sequence_destination(permit)
+                if not destination or os.path.lexists(destination):raise Rejected("Reviewed sequence destination already exists or is no longer granted.")
+                if permit.kinds[-1]=="save_direct":
+                    if self.direct_output is None:raise Rejected("Reviewed direct-output adapter unavailable.")
+                    self.direct_output.check()
+                else:
+                    if self.output_parents is None or _parent_snapshot(_selected_path(destination))!=self.output_parents:
+                        raise Rejected("Reviewed Notepad destination directory changed.")
+            for index,kind in enumerate(permit.kinds):
+                check();step=self.scope.begin_sequence_step(permit)
+                if not self.scope.current(step):raise Rejected("Reviewed sequence step is no longer current.")
+                emit("thinking",f"Reviewed sequence step {index+1} of {len(permit.kinds)}: {kind.replace('_',' ')}.")
+                if kind in ("save_direct","save_notepad"):
+                    prior=local.get("summary_observation")
+                    if prior is None or self.browser is None:raise Rejected("No sequence-owned verified summary source for output.")
+                    linked=_LinkedCancellation(step.cancel,self.scope.deadline,time.monotonic)
+                    for _ in range(21):
+                        check()
+                        if time.monotonic()>prior.frame.captured_at:break
+                        if linked.wait(.005):raise Rejected("Sequence output cancelled before current source observation.")
+                    else:raise Rejected("Could not obtain a genuinely later sequence source capture.")
+                    if self.browser._require_foreground()!=self.browser.identity.hwnd:raise Rejected("Sequence summary source lost exact foreground.")
+                    actual=self.browser.observe(linked)
+                    check()
+                    if (not self.scope.current(step) or actual.revision==prior.revision or actual.frame.captured_at<=prior.frame.captured_at or
+                            not _observation_same(prior,actual) or actual.ranked_results!=prior.ranked_results):
+                        raise Rejected("Sequence summary source changed before output; no save authorized.")
+                if kind in ("save_direct","save_notepad"):save_started=True
+                result=self._run_owned(step,cancel,foreground=foreground,guard_ok=current,bind_broker=bind_broker,emit=emit,sequence_state=local)
+                check()
+                progress=self.scope.finish_sequence_step(permit,step,result)
+                actions.extend(result.verified_actions)
+                if kind=="summarize":summary_result=result
+                elif kind in ("search","open_result","back"):
+                    local.pop("summary_observation",None);summary_result=None
+            check();self.scope.finish_reviewed_sequence(permit)
+            return ControlResult(tuple(actions),f"Verified {progress} reviewed sequence steps. "+result.message,
+                summary=summary_result.summary if summary_result is not None else result.summary,
+                saved=result.saved,source=summary_result.source if summary_result is not None else result.source,
+                choices=result.choices)
+        except BaseException as exc:
+            self.scope.revoke_command()
+            warning=" Inspect the exact approved destination; a file may have been created. No retry/cleanup." if save_started else ""
+            if isinstance(exc,Rejected) or save_started:
+                detail=str(exc) if isinstance(exc,Rejected) else "Local output result unavailable."
+                raise Rejected(f"CONTROL: Reviewed sequence stopped after {progress} verified steps; no later step attempted. "+detail+warning) from None
+            raise
+
+    def _run_owned(self, command, cancel, *, foreground, guard_ok, bind_broker, emit, sequence_state=None):
         """One deliberate turn; native state retained for subsequent turns.
 
         foreground is the existing restricted normal activation helper; the
@@ -409,14 +477,23 @@ class ControlRunner:
                 if proposal.kind!="summarize":
                     self.scope.fail(p)
                     return ControlResult((),"No reliable visible-screen explanation produced; no input.")
+                if sequence_state is not None:
+                    for _ in range(21):
+                        check()
+                        if time.monotonic()>actual.frame.captured_at:break
+                        if native_cancel.wait(.005):raise Rejected("Sequence summary cancelled before current observation.")
+                    else:raise Rejected("Could not obtain a genuinely later sequence summary capture.")
                 current=browser_observation(activate=False)
-                if not _observation_same(actual,current):
+                if (not _observation_same(actual,current) or (sequence_state is not None and
+                        (actual.revision==current.revision or current.frame.captured_at<=actual.frame.captured_at or
+                         current.ranked_results!=actual.ranked_results))):
                     raise Rejected("CONTROL: Visible source changed before explanation acceptance.")
                 digest=_text_digest(proposal.argument)
                 if not digest:
                     raise Rejected("CONTROL: Invalid model screen explanation.")
                 finish(p,ActionEvidence("summarize","chrome",_identity_key(self.browser.identity),True,
                                         text=proposal.argument,sha256=digest,source_url=current.url))
+                if sequence_state is not None:sequence_state["summary_observation"]=current
                 return ControlResult(tuple(actions),"Read-only model explanation of the verified visible page. No desktop input.",
                                      summary=proposal.argument,source=urlsplit(current.url).hostname)
             except Exception:

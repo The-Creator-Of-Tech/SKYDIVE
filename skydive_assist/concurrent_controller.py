@@ -893,7 +893,7 @@ class ConcurrentDesktopController(DesktopController):
                     and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True)
         if not current() or dto.revision<=getattr(self,"semantic_reviewed_revision",-1):return
         self.semantic_reviewed_revision=dto.revision
-        from .semantic_intent import SemanticPlan,canonical_command,capabilities_for,local_filename_plan,next_pending
+        from .semantic_intent import SemanticPlan,canonical_command,canonical_sequence,capabilities_for,local_filename_plan,next_pending
         if type(plan) is not SemanticPlan or capabilities_for(scope)!=caps:return
         try:
             if plan.draft is not None:next_pending(plan,previous,dto.transcript)
@@ -925,9 +925,9 @@ class ConcurrentDesktopController(DesktopController):
             # adjusted plan is bound to the same original sealed turn.
             entry=(pending,scope,runner,gate,caps,plan,previous,generation,issued)
         try:command_text=canonical_command(plan,caps)
-        except Rejected:
-            command_text=None
-        if command_text is None:
+        except Rejected:command_text=None
+        commands=canonical_sequence(plan,caps) if command_text is None else None
+        if command_text is None and commands is None:
             self.semantic_objective=None;self.semantic_context=()
             self._display("paused","This multi-operation plan is not yet executable as one guarded task. No partial action was sent.")
             self._remember("[Semantic plan, not executed] "+plan.goal+self._semantic_draft_text(plan.draft))
@@ -939,18 +939,20 @@ class ConcurrentDesktopController(DesktopController):
         # No local scope changes are granted by this review. The ordinary
         # independent admission, action budget and broker remain authoritative.
         destination=""
-        if plan.steps[0].kind in ("save_direct","save_notepad","save_combined","research_report","subject_report"):
+        output_kind=plan.steps[-1].kind
+        if output_kind in ("save_direct","save_notepad","save_combined","research_report","subject_report"):
             from .control_session import UnifiedSessionAuthority
-            target=(scope._lanes.get("browser") if type(scope) is UnifiedSessionAuthority and plan.steps[0].kind in ("research_report","subject_report","save_notepad") else
+            target=(scope._lanes.get("browser") if type(scope) is UnifiedSessionAuthority and output_kind in ("research_report","subject_report","save_notepad") else
                     scope.active_scope if type(scope) is UnifiedSessionAuthority else scope)
             destination="\n\nExisting local destination: "+str(target.output_directory or "Not granted")
+        exact_operation=command_text if commands is None else "\n".join(f"{i}. {text}" for i,text in enumerate(commands,1))
         self.semantic_reviewing=True
         try:
             approved=messagebox.askyesno("Review semantic task",
                 "You said:\n"+dto.transcript+"\n\nAI interpretation:\n"+plan.goal+
                 self._semantic_draft_text(plan.draft)+
                 ("\n\nCorrection/new objective: prior constraints are retained unless you explicitly reset them." if plan.draft is not None and plan.draft.mode=="replace" else "")+
-                "\n\nExact proposed operation (within your existing local permissions):\n"+command_text+
+                "\n\nExact proposed operation/sequence (within your existing local permissions):\n"+exact_operation+
                 ("\n\nFilename was unspecified; this new leaf was selected locally, not by Gemini. Decline and say save as a different filename, or cancel." if local_leaf else "")+destination+"\n\nNo additional apps, websites or file locations are granted. Execute exactly this operation?",
                 default="no",parent=self._dialog_parent())
         finally:self.semantic_reviewing=False
@@ -994,7 +996,7 @@ class ConcurrentDesktopController(DesktopController):
         scope=self.control_session;runner=self.control_runner;gate=self.command_turn
         def current():return self._semantic_current(pending,scope,runner,gate)
         if not current():return
-        command_text=None
+        command_text=None;commands=None
         if reviewed_entry is not None:
             # One-use exact local approval receipt, not an arbitrary replacement
             # string. Re-evaluate the proposal and all session bindings before
@@ -1002,17 +1004,18 @@ class ConcurrentDesktopController(DesktopController):
             if getattr(self,"semantic_approval",None) is not reviewed_entry:return
             self.semantic_approval=None
             original,approved_scope,approved_runner,approved_gate,caps,plan,previous,generation,issued=reviewed_entry
-            from .semantic_intent import canonical_command,capabilities_for
+            from .semantic_intent import canonical_command,canonical_sequence,capabilities_for
             if (original is not pending or approved_scope is not scope or approved_runner is not runner or approved_gate is not gate or
                     generation!=self.generation or not 0<=time.monotonic()-issued<=45 or self.cancel.is_set() or
                     self._current_semantic_objective(scope,gate) is not previous or
                     getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is not True or caps!=capabilities_for(scope)):
                 return
             command_text=canonical_command(plan,caps)
-            if command_text is None:return
+            commands=canonical_sequence(plan,caps) if command_text is None else None
+            if command_text is None and commands is None:return
         try:
             if dto.follow_up:
-                if command_text is not None:raise Rejected("Wake-free replies cannot authorize a semantic plan.")
+                if command_text is not None or commands is not None:raise Rejected("Wake-free replies cannot authorize a semantic plan.")
                 offer=getattr(self,"control_reply_offer",None)
                 self.control_reply_offer=None
                 if not gate.valid_follow_up(dto.revision,dto.transcript,dto.local_intent):
@@ -1024,10 +1027,13 @@ class ConcurrentDesktopController(DesktopController):
                 self._drop_control_reply()
                 # Only the trusted UI review path supplies changed text;
                 # voice current still binds the original actual sealed DTO.
-                command=scope.begin_command(dto.transcript if command_text is None else command_text,
-                    revision,dto.revision,voice_current=current)
+                if commands is not None:
+                    command=scope.begin_reviewed_sequence(commands,revision,dto.revision,voice_current=current)
+                else:
+                    command=scope.begin_command(dto.transcript if command_text is None else command_text,
+                        revision,dto.revision,voice_current=current)
                 self.semantic_objective=None  # accepted exact turn supersedes untrusted draft
-                if command_text is None and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True:
+                if command_text is None and commands is None and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True:
                     self._remember_semantic_user_turn(dto.transcript)
         except Rejected as exc:
             self.scoped_completed_revision=dto.revision

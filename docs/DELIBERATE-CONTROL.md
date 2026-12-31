@@ -474,11 +474,11 @@ existing output directory if relevant. A single approval with the same current
 voice revision and generation is required before normal independent command
 admission. Stale, repeated, expired, declined or cancelled proposals never
 mint native authority. Exact existing routine commands do not enter this path.
-Context is bounded, not general persistent memory. Plans containing multiple
-separate operations are not automatically executed; the one-step research
-report capability invokes its already implemented independently verified
-compound executor. No automatic arbitrary execution or action-oriented
-wake-free authority is added here.
+Context is bounded, not general persistent memory. Plans containing multiple separate operations are only executable when the
+new bounded standalone browser sequence validator accepts the exact ordered
+steps; other plans remain non-executable. The one-step research report
+capability invokes its existing independent multi-source executor. No
+automatic arbitrary execution or action-oriented wake-free authority is added.
 
 Clarifications can carry a structured public pending objective with a local
 monotonic revision, topic, up to eight constraints/criteria, explicit output
@@ -509,8 +509,44 @@ or stale modal sends no action; an approved filename is immutable. A collision
 between approval and actual create fails the existing native exclusive-create
 guard; no automatic alternative, overwrite or cleanup. The actual criteria-
 bearing pending research must use subject_report with all retained criteria,
-not save an unrelated previous summary. This does not implement unspecified
-Notepad output, arbitrary multi-command execution, or actual live model proof.
+not save an unrelated previous summary. This does not implement unspecified Notepad output, arbitrary multi-command
+execution, or actual live model proof. A bounded standalone sequence may use
+this local default choice for its final direct-save step only.
+
+### Reviewed standalone browser sequence
+
+With an explicitly opted-in semantic control session and a standalone Chrome
+capability (optional existing Notepad or direct-file grant), the model may
+propose two to five typed operations. One trusted local modal shows the exact
+ordered operations and existing output destination; decline, staleness and
+expiry confer nothing. The local sequence permit is an immutable same-voice-
+revision and same-command-revision object, consumes one existing command and
+checks the complete deterministic dependency graph, filename and conservative
+worst-case action budget before the first native action. No new voice revision
+is manufactured inside the sequence. Permitted operations are optional initial
+Chrome open, public search, exact verified organic ordinal result, current
+visible summary, return to the verified previous search, and at most one final
+explicitly named direct or Notepad save. The own-search prerequisite prevents
+older page/summary reuse; navigation invalidates summary, and save depends on
+the sequence's own verified current-page summary and a new matching native
+observation bound to the exact foreground browser. A generic question or
+unverified ordinal choice cannot count as an action receipt. Multiple-source
+and criteria-based tasks belong to the separate report executor, not a single
+page sequence. Local default leaf selection for a missing explicit final direct
+save happens before the same review. The exact file is excluded from all
+provider requests. The native exclusive output/readback checks are unchanged.
+
+The same original local voice predicate, expiry, native guard and shared action
+budget are checked at every step. Independent typed receipts, exact operation
+order and actual native target state must verify before advancing. Stop, new
+speech, stale result, unexpected source change, missing verified rank, no-op,
+invalid receipt or failed output revoke the sequence and prohibit later steps;
+no automatic retry or rollback. A failed sequence after save dispatch warns that
+the exact destination may already exist. These operations do not authorize
+selected-window, unified cross-lane, arbitrary application or generic input
+sequences. Actual live Chrome, Gemini, Notepad GUI and human voice acceptance
+remain separate unverified environment-dependent requirements. Synthetic
+browser/editor fixtures are not claimed as live desktop completion.
 
 The optional subject comparison is separate from source-summary comparison and
 requires its own raw visible-text checkbox. An explicitly reviewed exact subject
