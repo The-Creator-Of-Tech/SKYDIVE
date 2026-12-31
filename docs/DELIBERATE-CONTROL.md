@@ -730,3 +730,33 @@ See the independent [actual generated English command evidence](../qa/GENERATED-
 for measured local wake/transcription limitations. No wake alias or confidence
 threshold was weakened, and no real Hindi/Hinglish microphone accuracy is
 claimed.
+
+
+### Selected-source compound sequence
+
+A trusted one-use semantic-review receipt can admit one selected-window
+sequence in standalone paired-selected mode or in the active selected child
+of a unified session. It uses the existing local shared counters and original
+voice revision. Scope preflights the entire dependency order and worst-case
+action cost (maximum ten steps), and binds source aliases to the already
+reviewed summary set. The controller displays generic app labels alongside
+the exact aliases and unchanged save grant. A model cannot add app grants,
+native IDs, output directories or local filenames.
+
+The interpreter supports two to four distinct source summaries, immediate
+summary after each exact directed switch, optional separately consented
+retained comparison after collection, and optional final combined exclusive
+save. The actual scope owns switch receipts, independently fresh same-source
+summary and comparison receipts, the sequence-owned summary ledger and the
+final native file proof. The comparison output is literal bounded model
+analysis with explicit uncertainty and UTF-8 byte boundaries, not factual
+evidence. Read-only collection returns all source-labelled snapshots. On
+revocation/failure the sequence cannot proceed or borrow earlier summaries;
+if a file may have been created, inspect the approved path, no retry.
+
+No browser-lane jump, arbitrary click/type/file-management action, inactive
+capture, semantic subject-criteria substitution or external send is admitted
+by this new sequence. Natural app names must uniquely bind to reviewed
+eligible aliases or be clarified. The existing isolated browser sequence and
+typed subject research remain distinct capabilities. Interactive real external
+application and Gemini/microphone acceptance is still pending.

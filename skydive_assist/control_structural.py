@@ -239,7 +239,7 @@ class StructuralControlRunner:
                 raise Rejected("Selected summary save revoked before receipt acceptance.")
             self.scope.finish(permit,DirectSaveEvidence(self.direct_output.identity_key,evidence,after))
             message=("Saved one new combined retained-summaries file: "+leaf+". "+str(count)+
-                     " separately consented source snapshots; exact UTF-8 bytes verified. Inactive content may have changed; no factual comparison or new provider call."
+                     " separately consented source snapshots; exact UTF-8 bytes verified. Inactive content may have changed; any labeled model comparison is not independently fact-verified. No provider call during save."
                      if combined else "Saved verified new selected-app summary directly: "+leaf+". Exact UTF-8 bytes verified; no editor opened.")
             return ControlResult(("direct_save",),message,saved=True)
         except Exception as exc:

@@ -237,6 +237,11 @@ class UnifiedControlRunner:
             raise Rejected("Unified native lane is busy; no command queued.")
         try:
             from .control_session import UnifiedRoutedCommand
+            from .control_session import ReviewedSequencePermit
+            if type(command) is ReviewedSequencePermit:
+                if self.scope.active_lane!="selected" or type(self.selected_runner) is not StructuralControlPairRunner or not self.scope.current(command):
+                    raise Rejected("No exact active unified selected sequence.")
+                return self.selected_runner.run(command,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
             if type(command) is UnifiedSwitchPermit:return self._switch(command,cancel,guard_ok,emit)
             if type(command) is UnifiedRoutedCommand:
                 switch_result,child=self._switch(command.switch,cancel,guard_ok,emit,route=command)

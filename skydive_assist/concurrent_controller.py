@@ -958,6 +958,9 @@ class ConcurrentDesktopController(DesktopController):
                     scope.active_scope if type(scope) is UnifiedSessionAuthority else scope)
             destination="\n\nExisting local destination: "+str(target.output_directory or "Not granted")
         exact_operation=command_text if commands is None else "\n".join(f"{i}. {text}" for i,text in enumerate(commands,1))
+        if commands is not None and caps.selected_sequence:
+            exact_operation+="\n\nReviewed source aliases: "+", ".join(alias+" ("+(name or "reviewed app")+")" for alias,name in caps.selected_sequence)
+            exact_operation+="\nEach source is freshly verified when foreground; inactive snapshots may later change. Any model comparison is labeled, not fact-verified."
         self.semantic_reviewing=True
         try:
             approved=messagebox.askyesno("Review semantic task",

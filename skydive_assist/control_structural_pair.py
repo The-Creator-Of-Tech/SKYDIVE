@@ -61,31 +61,73 @@ class StructuralControlPairRunner:
     def run(self,command,cancel,*,foreground,guard_ok,bind_broker,emit):
         if not self._native_lane.acquire(blocking=False):
             raise Rejected("Exact selected-window operation still running; nothing queued.")
+        try:
+            from .control_session import ReviewedSequencePermit
+            if type(command) is ReviewedSequencePermit:
+                return self._run_sequence(command,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
+            return self._run_one(command,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
+        finally:
+            self._native_lane.release()
+
+    def _run_sequence(self,permit,cancel,*,foreground,guard_ok,bind_broker,emit):
+        import os
+        progress=0;actions=[];comparison=None;summaries=[];save_started=False
+        def current():
+            return (not self._closed and not cancel.is_set() and not permit.cancel.is_set()
+                    and self.scope.sequence_current(permit) and guard_ok() is True)
+        def check():
+            if not current():raise Rejected("Reviewed selected sequence cancelled or revoked.")
+        try:
+            check()
+            if permit.kinds[-1]=="selected_save":
+                path=self.scope.sequence_destination(permit)
+                if not path or os.path.lexists(path) or self.direct_output is None:
+                    raise Rejected("Exact new reviewed output unavailable; no selected input.")
+                self.direct_output.check()
+            for i,kind in enumerate(permit.kinds):
+                check();step=self.scope.begin_sequence_step(permit)
+                emit("thinking",f"Reviewed window task {i+1}/{len(permit.kinds)}: {kind.replace('_',' ')}.")
+                if kind=="selected_save":save_started=True
+                result=self._run_one(step,cancel,foreground=foreground,guard_ok=current,bind_broker=bind_broker,emit=emit)
+                check();progress=self.scope.finish_sequence_step(permit,step,result)
+                actions.extend(result.verified_actions)
+                if kind=="selected_summary":summaries.append((self.scope.active_selected_alias,result.summary))
+                if kind=="selected_compare":comparison=result.summary
+            check();self.scope.finish_reviewed_sequence(permit)
+            return ControlResult(tuple(actions),f"Verified {progress} reviewed selected-window steps. "+result.message,
+                summary=comparison if comparison is not None else "\n\n".join(alias+":\n"+body for alias,body in summaries),saved=result.saved,
+                source="Retained reviewed snapshots")
+        except BaseException as exc:
+            self.scope.revoke_command()
+            warning=" Inspect the approved destination; the file may exist. No retry/cleanup." if save_started else ""
+            if isinstance(exc,Rejected) or save_started:
+                raise Rejected(f"Selected sequence stopped after {progress} verified steps; no later step attempted. "+(str(exc) if isinstance(exc,Rejected) else "Local result unavailable.")+warning) from None
+            raise
+
+    def _run_one(self,command,cancel,*,foreground,guard_ok,bind_broker,emit):
         def guard():
             try:return not self._closed and not cancel.is_set() and self.scope.current(command) and guard_ok() is True
             except Exception:return False
+        if not guard():raise Rejected("Selected-window set command cancelled or expired.")
+        alias=self.scope.active_selected_alias
+        child=self._children.get(alias)
+        if child is None or child._used:
+            self.scope.close();raise Rejected("Selected-window set needs fresh local review.")
+        requested=getattr(command,"selected_switch_alias",None)
+        if requested is not None:
+            return self._switch(command,cancel,child,alias,requested,guard,emit)
+        # Re-use the existing exact known-app native policy and provider
+        # planning. Pair children cannot activate their own target from
+        # another foreground window or send frames for inactive targets.
         try:
-            if not guard():raise Rejected("Selected-window set command cancelled or expired.")
-            alias=self.scope.active_selected_alias
-            child=self._children.get(alias)
-            if child is None or child._used:
-                self.scope.close();raise Rejected("Selected-window set needs fresh local review.")
-            requested=getattr(command,"selected_switch_alias",None)
-            if requested is not None:
-                return self._switch(command,cancel,child,alias,requested,guard,emit)
-            # Re-use the existing exact known-app native policy and provider
-            # planning. Pair children cannot activate their own target from
-            # another foreground window or send frames for inactive targets.
-            try:
-                result=child._run_owned(command,cancel,foreground=foreground,guard_ok=guard,
-                                        bind_broker=bind_broker,emit=emit)
-                if child._used:self.scope.close()
-                return result
-            except Exception:
-                if child._used:self.scope.close()
-                raise
-        finally:
-            self._native_lane.release()
+            result=child._run_owned(command,cancel,foreground=foreground,guard_ok=guard,
+                                    bind_broker=bind_broker,emit=emit)
+            if child._used:self.scope.close()
+            return result
+        except Exception:
+            if child._used:self.scope.close()
+            raise
+
 
     def _switch(self,command,cancel,source,alias,requested,guard,emit):
         destination=self._children.get(requested)

@@ -535,3 +535,26 @@ branding is bundled. Source map, adaptations, rejected alternatives and actual
 acceptance limitations are in [Freefall integration evaluation](docs/FREEFALL-INTEGRATION.md)
 and [third-party source notices](THIRD_PARTY_NOTICES.md). No claim of full
 Freefall or OpenAI Skydive feature parity follows from selective reuse.
+
+
+### Reviewed multi-window compound tasks (development candidate)
+
+With semantic intent enabled and an already approved multi-window summary set
+active, a single natural request can propose a bounded collection across two to
+four reviewed windows, optionally compare their retained summaries, and save
+one new combined text file in the existing approved folder. One visible local
+review shows the exact aliases, ordered operations and filename; the user
+does not issue individual window-switch commands. Each foreground, retained
+state, summary receipt and final exclusive write/readback must verify.
+Comparison requires its existing separate consent and is labeled unverified
+model analysis in both the response and report. Earlier source snapshots may
+have changed; inactive windows are never silently recaptured. The sequence
+never inherits older summaries or retries uncertain effects.
+
+The focused integration tests use synthetic model responses and reviewed
+source frames. A Windows-only fixture also drives normal actual test-owned
+HWND foreground switches and actual NTFS create/readback within this same
+sequence. That fixture is not real external application/Gemini/microphone
+acceptance. Arbitrary application control, browser-to-selected-window compound
+plans, and unsupported or mixed external actions still require clarification
+or are refused. The known hosted elevated-token browser blocker remains.

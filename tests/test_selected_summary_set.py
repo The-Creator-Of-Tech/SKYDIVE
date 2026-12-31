@@ -37,16 +37,21 @@ class SelectedSummarySetTests(unittest.TestCase):
         self.addCleanup(output.close)
         return output,backend
 
-    def setup_runner(self,output,*,unified=False,named=False,compare=False,comparator_hook=None,comparator_impl=None):
+    def setup_runner(self,output,*,unified=False,named=False,compare=False,comparator_hook=None,comparator_impl=None,summary_aliases=None,owned=None):
         aliases=("pinned window 1","pinned window 2","pinned window 3","current window")
         self.targets={};entries=[];self.focused=104;self.requests=[];self.switches=[];self.revision=0
+        if owned is not None:self.focused=owned[0][3]
         self.cancel=threading.Event();self.comparisons=[]
         for i,alias in enumerate(aliases,1):
             t=NativeBoundary(time.monotonic)
             t.identity=replace(t.identity,hwnd=100+i,pid=200+i,executable=r"C:\Windows\System32\notepad.exe",window_class="Notepad")
             if named and i==1:t.identity=replace(t.identity,executable=r"C:\Windows\System32\mspaint.exe",window_class="MSPaintApp")
             if named and i==2:t.identity=replace(t.identity,executable=r"C:\Windows\System32\calc.exe",window_class="CalcFrame")
-            t._foreground=lambda:self.focused;t._window=lambda t=t:t.identity.hwnd
+            if owned is not None:
+                windows,native_focus,validate_window,_activate=owned
+                t.identity=replace(t.identity,hwnd=windows[i-1],pid=os.getpid())
+                t._foreground=native_focus;t._window=lambda t=t:validate_window(t.identity.hwnd)
+            else:t._foreground=lambda:self.focused;t._window=lambda t=t:t.identity.hwnd
             # Distinct independently reviewed visible state on every source.
             image=BytesIO();Image.new("RGB",(200,100),(i*30,i*40,i*50)).save(image,format="PNG");t.png=image.getvalue()
             frame=t.observe();self.targets[alias]=t;entries.append((alias,t,frame))
@@ -56,10 +61,14 @@ class SelectedSummarySetTests(unittest.TestCase):
         self.scope=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,
             selected_structural=True,selected_targets=tuple(SelectedTargetGrant(a,t.identity,f.state_digest,sha256(f.png).hexdigest()) for a,t,f in entries),
             active_selected_alias="current window",selected_structural_direct_save=True,
-            selected_summary_aliases=("current window","pinned window 1"),output_folder=output.root,
+            selected_summary_aliases=summary_aliases or ("current window","pinned window 1"),output_folder=output.root,
             workspace_identity=output.identity_key,max_actions=25,max_commands=20,**authority_options)
         def switch(old,new,cancel,guard):
             self.assertTrue(guard());self.assertFalse(cancel.is_set());self.assertEqual(self.focused,old.identity.hwnd)
+            if owned is not None:
+                from skydive_assist.desktop_app import _request_scoped_activation
+                if not _request_scoped_activation(old,new,cancel,owned[1],owned[3],guard):return False
+                self.assertEqual(owned[1](),new.identity.hwnd)
             self.switches.append((old.identity.hwnd,new.identity.hwnd));self.focused=new.identity.hwnd;return True
         def explain(frame,objective,**opts):
             self.assertTrue(opts["guard_ok"]());self.assertEqual(frame.identity.hwnd,self.focused)
