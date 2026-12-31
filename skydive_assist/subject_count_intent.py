@@ -5,6 +5,7 @@ intent planner. Numerals in price, duration, source budgets, and selected
 window references are not subject counts. Unknown/ambiguous quantities do
 not mint a target or a larger browsing budget.
 """
+from dataclasses import dataclass
 import re
 import unicodedata
 
@@ -28,44 +29,97 @@ def _number(value):
     return int(value) if value.isdecimal() else _NUMBERS.get(value)
 
 
-def subject_counts(text, *, prior=0, followup=False):
-    """Return explicitly recognizable candidate counts, not source counts.
+# Role classification is deliberately local and conservative: the count
+# adjacent to a selection act cannot replace the earlier discovery target.
+_DISCOVERY = re.compile(token(r"find|list|identify|compare|research|search|show|give|need|want|look for|collect|fetch|dhundo|dhoondo|dhundho|dikhao|ढूंढो|ढूँढो|खोजो|चाहिए|दिखाओ|तुलना"))
+_SELECTION = re.compile(token(r"recommend|suggest|select|choose|pick|shortlist|nominate|narrow down|recommendation|winner|chuno|batao|चुनो|सुझाओ|बताओ"))
+_WINNER = re.compile(r"^(?:(?:best|top|final|preferred|eligible|winning|most suitable|सबसे अच्छा|सबसे अच्छे)\s+)?(?:winners?|recommendations?|recommendation slots?|choices?|picks?|selections?|विजेता|सिफारिश(?:ें)?|चयन)"+_RB)
+_SELECT_PREFIX = re.compile(token(r"recommend|suggest|select|choose|pick|shortlist|nominate|narrow down|chuno|batao|चुनो|सुझाओ|बताओ")+r"(?:\s+(?:me|us|for me|the|a|your|our|best|top|final|preferred|most suitable|at most|at least|up to|exactly|no more than|sirf|bas|only|ekdam|sabse achha|सबसे अच्छा|एकदम|केवल|सिर्फ))*\s*$")
+_TOP_SELECTION = re.compile(token(r"top|best|shortlisted")+r"\s*$")
+_POST_SELECT = re.compile(r"^(?:(?:best|top|final|preferred|sabse accha|sabse achha|सबसे अच्छा)\s+)?"+token(r"recommend|suggest|choose|pick|select|chuno|batao|चुनो|सुझाओ|बताओ"))
+_WINNER_PRONOUN = re.compile(r"^(?:for me|from (?:them|these|those|the candidates)|among them|of (?:them|these|those)|as (?:the |a )?winner|winner|please|[,.!?।]|$|(?:mere liye|inme se|unme se|मेरे लिए|इनमें से)"+_RB+r")")
+_ORDINAL_SELECT = re.compile(token(r"recommend|suggest|select|choose|pick|shortlist|chuno|चुनो")+r"\s+(?:(?:the|a|me|us|only|just)\s+)*(?:"+token(r"first|second|third|fourth|fifth|last|1st|2nd|3rd|4th|5th|pehla|pehle|dusra|doosra|पहला|पहले|दूसरा|दूसरे")+r")")
+_NEGATIVE_NOUN_SELECT = re.compile(token(r"(?:skip|omit|avoid|exclude)\s+(?:(?:the|any|all)\s+)?(?:recommendations?|selection|shortlist|winners?)|(?:do not|don't|dont|never|not)\s+(?:need|want|require|include|make)\s+(?:(?:a|any|the|one)\s+)?(?:recommendations?|selection|shortlist|winners?)|(?:recommendations?|selection|shortlist|winners?)\s+(?:(?:is|are)\s+)?(?:not required|not needed|unnecessary|not wanted)|(?:no|without)\s+(?:recommendations?|winners?|selections?|shortlist)|(?:choose|pick|select|recommend|suggest)\s+(?:none|nothing)|(?:koi|कोई)\s+(?:recommendation|सिफारिश)\s+(?:nahi|nahin|नहीं)"))
+_RANK = re.compile(token(r"rank(?:ing)?|order by|sort by|ranked list|ranking|रैंक|क्रमबद्ध"))
+_NEG_SELECT = re.compile(token(r"(?:do not|don't|dont|never|not)\s+(?:recommend|suggest|choose|pick|select)|(?:recommend|suggest|choose|pick|select|chuno|batao)\s+(?:mat|nahi|nahin)|(?:mat|nahi|nahin)\s+(?:recommend|suggest|choose|pick|select|chuno)|(?:सुझाओ|चुनो|सिफारिश)\s*(?:मत|नहीं)|(?:मत|नहीं)\s*(?:सुझाओ|चुनो|सिफारिश)"))
+_REQUEST = re.compile(token(r"mujhe|mere liye|hame|hume|मुझे|मेरे लिए|हमें"))
+_TOPIC_BEFORE = re.compile(token(r"ke|ki|ka|के|की|का")+r"\s*$")
+_POST_DISCOVERY = re.compile(token(r"dhundo|dhoondo|dhundho|doondho|dikhao|chahiye|ढूंढो|ढूँढो|खोजो|दिखाओ|चाहिए"))
+_INTRODUCER = re.compile(token(r"find|list|identify|compare|recommend|suggest|select|choose|pick|research|search(?: for)?|show|give|need|want|look for|collect|fetch|of|me|for me|at least|exactly|only|just|top|best|sirf|bas|mere liye|mujhe|doondh|dhundo|dhundho|dhund|हमें|मुझे|मेरे लिए|केवल|सिर्फ|बस|ढूंढो|ढूँढो|खोजो|बताओ|चाहिए|चुनो|दिखाओ|bro|yar|yaar|cloudy")+r"\s*(?:[, :]\s*)?$")
 
-    Empty means unspecified; multiple or out-of-range counts should lead to
-    clarification, never truncation. A bare numeric correction can update an
-    already pending candidate target only.
+@dataclass(frozen=True)
+class CountIntent:
+    candidates: frozenset[int] = frozenset()
+    recommendations: frozenset[int] = frozenset()
+    ranking: bool = False
+
+def count_intent(text, *, prior=0, followup=False):
+    """Extract roles from explicit quantities; never use a winner as a visit or candidate budget.
+
+    A separate discovery after another discovery remains ambiguous. A subsequent
+    selection uses earlier candidates (or the retained local draft), including
+    pronominal selections such as "one for me". Unsupported rank/multi-winner
+    objectives remain distinguishable for clarification rather than flattening.
     """
-    if type(text) is not str:return frozenset()
-    heard=" ".join(unicodedata.normalize("NFKC",text).casefold().split())
-    if (prior or followup) and _CORRECTION.fullmatch(heard):
-        values=[_number(m[0]) for m in re.finditer(_LB+_NUM+_RB,heard)]
-        return frozenset(v for v in values if v is not None)
-    if not _ACTION.search(heard) and not ((prior or followup) and re.match(r"(?:(?:only|sirf|bas|just|केवल|सिर्फ|बस)\s+)?"+_NUM+r"\s+",heard)):return frozenset()
-    counts=set()
-    for match in _COUNT_WORD.finditer(heard):
-        number=match[0].strip();tail=heard[match.end():];before=heard[:match.start()]
-        if not tail or re.search(r"[₹$€£<>]\s*$",before) or re.match(r"[-–—/:.%₹$€£]|\d",tail) or _NON_SUBJECT.search(tail) or _UNITS.search(tail) or _CONSTRAINT_BEFORE.search(before):continue
+    if type(text) is not str:return CountIntent()
+    heard=" ".join(unicodedata.normalize("NFKC",text).casefold().replace("’","'").split())
+    ranked=bool(_RANK.search(heard))
+    correction=re.split(r"\s+(?:and (?:retain|keep|preserve) (?:the )?(?:same|previous|other|existing) (?:criteria|constraints|requirements)|aur (?:baaki|baki) (?:same|waise hi) rakh(?:o|na)|और बाकी वही रखो)(?:[.!।])?$",heard,maxsplit=1)[0]
+    if (prior or followup) and _CORRECTION.fullmatch(correction):
+        values=[_number(m[0]) for m in re.finditer(_LB+_NUM+_RB,correction)]
+        return CountIntent(frozenset(v for v in values if v is not None),ranking=ranked)
+    if not (_ACTION.search(heard) or _SELECTION.search(heard) or _NEG_SELECT.search(heard) or _NEGATIVE_NOUN_SELECT.search(heard) or re.search(token(r"recommendations?|winners?|selections?|shortlist"),heard)) and not ((prior or followup) and re.match(r"(?:(?:only|sirf|bas|just|केवल|सिर्फ|बस)\s+)?"+_NUM+r"\s+",heard)):
+        return CountIntent(ranking=ranked)
+    counts=set(); selections=set()
+    # Include sentence-final numerals for an explicit winner (e.g. pick one).
+    for match in re.finditer(_LB+_NUM+_RB,heard):
+        number=match[0];after=heard[match.end():];tail=after.lstrip();before=heard[:match.start()]
+        if after and not after[0].isspace() and not re.match(r"[,.!?।]",after):continue
+        if re.search(r"[₹$€£<>]\s*$",before) or re.match(r"[-–—/:%₹$€£]|\.\d|\d",tail) or _NON_SUBJECT.search(tail) or _UNITS.search(tail):continue
         if _SELECTED.match(tail):continue
-        # Avoid interpreting a product/version numeral as a cardinal target
-        # ("Search Python 3 tutorials"). Require a quantity-introducing
-        # context, bare fragment, or direct objective/action noun, rather
-        # than any isolated numeral somewhere in the request.
-        introducer=token(r"(?:find|list|identify|compare|recommend|suggest|select|choose|pick|research|search(?: for)?|show|give|need|want|look for|collect|fetch|of|me|for me|at least|exactly|only|just|top|best|sirf|bas|mere liye|mujhe|doondh|dhundo|dhundho|dhund|हमें|मुझे|मेरे लिए|केवल|सिर्फ|बस|ढूंढो|ढूँढो|खोजो|बताओ|चाहिए|चुनो|दिखाओ|bro|yar|yaar|cloudy)") +r"\s*(?:[, :]\s*)?$"
-        if before.strip() and not re.search(introducer,before):continue
         if number in ("do","दो") and (re.match(token(r"not|you|anything|something|this|that|it|so|what|then|and|aur|phir|और|फिर"),tail) or
             re.search(token(r"kar|bana|likh|khol|dekh|suna|कर|बना|लिख|खोल|देख")+r"\s*$",before)):continue
-        # A numeral in an ordinal/local reference, not a count of candidates.
         if re.search(token(r"window|reviewed window|pinned window|result|page|source|विंडो|पेज|स्रोत")+r"\s*$",before):continue
-        # Numbered criteria, file names, or periods in quoted facts are
-        # ambiguous; do not re-purpose them as candidate counts.
-        if re.match(r"(?:and|or|then|aur|phir|se|के|में|और|फिर|से)"+_RB,tail):continue
         n=_number(number)
-        if n is not None:counts.add(n)
-    return frozenset(counts)
+        if n is None:continue
+        select_prefix=bool(_SELECT_PREFIX.search(before))
+        if _CONSTRAINT_BEFORE.search(before) and not select_prefix:continue
+        explicit_winner=bool(_WINNER.search(tail))
+        # With discovery/retained candidates, a later explicit selection verb
+        # is a different role even when it names the subject again.
+        if select_prefix and (counts or prior or followup or explicit_winner or _WINNER_PRONOUN.search(tail)):
+            selections.add(n);continue
+        if (counts or prior or followup) and _POST_SELECT.search(tail):
+            selections.add(n);continue
+        if explicit_winner and (_SELECTION.search(before) or counts or prior or followup):
+            selections.add(n);continue
+        if (counts or prior or followup) and _TOP_SELECTION.search(before):
+            selections.add(n);continue
+        if not tail or re.match(r"[,.!?।]",tail):continue
+        if before.strip() and not _INTRODUCER.search(before):
+            # Hindi/Hinglish topic-first possessive phrase, only in a
+            # deliberately addressed request with a subsequent discovery verb.
+            if not (_REQUEST.search(before) and _TOPIC_BEFORE.search(before) and _POST_DISCOVERY.search(tail)):continue
+        if re.match(r"(?:and|or|then|aur|phir|se|के|में|और|फिर|से)"+_RB,tail):continue
+        counts.add(n)
+        if select_prefix:selections.add(n)
+    # An implicit singular winner has the same role, not a second candidate
+    # count. Explicit "best course" and "best one" are equivalent here.
+    if (counts or prior or followup) and re.search(token(r"(?:recommend|choose|pick|select|suggest)\s+(?:(?:me|us|the|a)\s+)*(?:best|most suitable|preferred)"),heard):
+        selections.add(1)
+    if _NEG_SELECT.search(heard) or _NEGATIVE_NOUN_SELECT.search(heard):
+        selections.add(0)
+    # Ordinal selection among research candidates is not a browser-result
+    # ordinal and cannot be collapsed into an arbitrary single recommendation.
+    if (counts or prior or followup) and _ORDINAL_SELECT.search(heard):ranked=True
+    return CountIntent(frozenset(counts),frozenset(selections),ranked)
+
+def subject_counts(text, *, prior=0, followup=False):
+    return count_intent(text,prior=prior,followup=followup).candidates
 
 
 def resolve_target(text, prior=0, *, reset=False, followup=False):
-    """Bounded explicit target, None for private/unsupported ambiguity."""
+    """Bounded explicit candidate target, None for unsupported ambiguity."""
     counts=subject_counts(text,prior=prior,followup=followup)
     if len(counts)>1:return None
     if counts:
@@ -73,6 +127,19 @@ def resolve_target(text, prior=0, *, reset=False, followup=False):
         return count if 1<=count<=4 else None
     return 0 if reset else prior
 
+
+def resolve_recommendations(text, prior=None, *, candidate_prior=0, reset=False, followup=False):
+    """Return (valid, optional requested recommendation count).
+
+    The current reviewed comparison sink supports a single model recommendation.
+    Multiple explicit winners are preserved as unsupported, never downgraded.
+    """
+    intent=count_intent(text,prior=candidate_prior,followup=followup)
+    if len(intent.recommendations)>1:return False,None
+    if intent.recommendations:
+        count=next(iter(intent.recommendations))
+        return 0<=count<=10,count
+    return True,None if reset else prior
 
 def denied_subject_operation(text):
     """A negated actual research/comparison intent must not become a task."""

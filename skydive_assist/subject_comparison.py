@@ -59,6 +59,9 @@ subjects, not source pages. Do not pad a shortfall with names, aliases, or
 ineligible candidates. Return only independently traceable visible names;
 the local validator separately counts qualified candidates and may withhold
 a recommendation if the target cannot be met on the available evidence.
+recommendation_count is distinct from that target: 0 means no recommendation,
+1 means at most one supported choice (or null with uncertainty). If omitted, the
+legacy reviewed comparison may include one choice, never a ranking.
 Include at most four distinct subjects, each with a distinct visible name and
 one or more exact identity quotes. Give exactly one cell per subject/criterion.
 Missing: no quotes, say unknown. Observed: one or more quotes that directly
@@ -95,6 +98,7 @@ class SubjectComparisonRequest:
     cancel: threading.Event = field(repr=False, compare=False)
     constraints: tuple[EligibilityConstraint, ...] = ()
     target_subject_count: int = 0
+    recommendation_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +180,7 @@ def _request(request):
             or any(not _plain(c, 160) or _private_text(c) for c in request.criteria)
             or len({_norm(c) for c in request.criteria}) != len(request.criteria)
             or type(request.target_subject_count) is not int or not 0 <= request.target_subject_count <= MAX_SUBJECTS
+            or (request.recommendation_count is not None and (type(request.recommendation_count) is not int or request.recommendation_count not in (0,1)))
             or type(request.sources) is not tuple or not 2 <= len(request.sources) <= MAX_SOURCES):
         raise _reject()
     validated_constraints(request.constraints, request.criteria)
@@ -209,7 +214,8 @@ def _request_binding(request):
                       "constraints": [(c.criterion_id,c.strength,c.relation,c.value,c.unit)
                                       for c in request.constraints],
                       "token": request.token, "epoch": request.epoch,
-                      **({"target_subject_count":request.target_subject_count} if request.target_subject_count else {})},
+                      **({"target_subject_count":request.target_subject_count} if request.target_subject_count else {}),
+                      **({"recommendation_count":request.recommendation_count} if request.recommendation_count is not None else {})},
                      ensure_ascii=False, separators=(",",":")).encode("utf-8")
     return sha256(raw).hexdigest()
 
@@ -376,6 +382,7 @@ def parse_subject_comparison(raw, request):
             eligibility,disagreements,legacy_unresolved,request)
         recommendation = None
         if obj["recommendation"] is not None:
+            if request.recommendation_count==0:raise _reject()
             rec = _dict(obj["recommendation"], {"subject_id", "basis", "inference"})
             sid = rec["subject_id"]
             if (type(sid) is not str or sid not in subjects or len(subjects) < 2
@@ -498,6 +505,8 @@ def render_subject_comparison(result, request):
                     lines.append(f"    Evidence eligibility ({c.strength} {c.relation} "
                                  f"{return_label(c.value)} {c.unit}): {item.state}")
             lines.append(f"    Model inference: {return_label(cell.inference)}")
+    if request.recommendation_count is not None:
+        lines.append(f"\nExplicit requested recommendation count: {request.recommendation_count}.")
     if result.recommendation:
         rec = result.recommendation
         name = next(s.name for s in result.subjects if s.id == rec.subject_id)
@@ -505,7 +514,7 @@ def render_subject_comparison(result, request):
         lines.append("  Basis: " + ", ".join(f"{s}/{c}" for s, c in rec.basis))
         lines.append("  Model rationale: " + return_label(rec.inference))
     else:
-        lines.append("\nNo reliable recommendation on the available evidence.")
+        lines.append("\nNo recommendation was requested." if request.recommendation_count==0 else "\nNo reliable recommendation on the available evidence.")
     lines.append("Eligibility reflects conservative explicit evidence predicates, not independent verification of public claims.")
     lines.append("Model uncertainty: " + return_label(result.uncertainty))
     return "\n".join(lines) + "\n"
@@ -533,6 +542,7 @@ def compare_subjects(request, *, remote_consent=False, transport=request_json, g
                "contents": [{"role": "user", "parts": [{"text": json.dumps({
                    "objective": request.objective,
                    **({"target_subject_count":request.target_subject_count} if request.target_subject_count else {}),
+                   **({"recommendation_count":request.recommendation_count} if request.recommendation_count is not None else {}),
                    "criteria": [{"id": cid, "label": c} for cid,c in zip(criteria,request.criteria)],
                    **({"reviewed_constraints":[{"criterion_id":c.criterion_id,"strength":c.strength,
                        "relation":c.relation,"value":c.value,"unit":c.unit} for c in constraints]} if constraints else {}),

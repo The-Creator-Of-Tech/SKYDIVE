@@ -1,0 +1,461 @@
+{
+  "provider": "Google AI Studio temporary-chat UI",
+  "model": "gemini-3.5-flash-lite",
+  "baseline_commit": "b7a4354f397a9b58dd2908cf4919bcc1da2e8d38",
+  "baseline_prompt_sha256": "a521c81d1f67d04333d5791f4833a6fd0dca924a2b7ef34a6470da5f9d0c5c23",
+  "corpus_sha256": "c5cfee0262f30ea0c9ffced636aa8126014c6af12d90761d35ce915fc206cc37",
+  "cases": [
+    {
+      "id": "original",
+      "language": "English",
+      "ui_response_seconds": 4.6,
+      "request": {
+        "utterance": "Find three free networking courses suitable for beginners, compare their duration, difficulty and course content, recommend the best one for me, create a comparison document and save it.",
+        "previous_context": [],
+        "operations": [
+          "subject_report"
+        ],
+        "apps": [
+          "chrome"
+        ],
+        "reviewed_apps": [],
+        "source_comparison": false,
+        "subject_comparison": true,
+        "local_filename_choice": true
+      },
+      "actual_response": {
+        "status": "needs_filename",
+        "goal": "Find three free networking courses for beginners, compare their duration, difficulty, and content, recommend the best one, and save the comparison document.",
+        "steps": [
+          {
+            "kind": "subject_report",
+            "argument": "free networking courses suitable for beginners",
+            "count": 3,
+            "compare": false,
+            "criteria": [
+              "duration",
+              "difficulty",
+              "course content"
+            ],
+            "requirements": [],
+            "target_subject_count": 3
+          }
+        ],
+        "clarification": "",
+        "draft": {
+          "topic": "free networking courses for beginners",
+          "constraints": [
+            "free",
+            "suitable for beginners"
+          ],
+          "criteria": [
+            "duration",
+            "difficulty",
+            "course content"
+          ],
+          "output_requested": true,
+          "missing": [
+            "filename"
+          ],
+          "base_revision": 0,
+          "mode": "start",
+          "requirements": [],
+          "target_subject_count": 3
+        }
+      },
+      "baseline_validation": "rejected"
+    },
+    {
+      "id": "Q21",
+      "language": "Hindi",
+      "ui_response_seconds": 0.9,
+      "request": {
+        "utterance": "मुफ्त चित्रकारी सीखने के तीन विकल्प बताओ, समय और शुरुआती कठिनाई के हिसाब से सबसे अच्छा चुनो।",
+        "previous_context": [],
+        "operations": [
+          "back",
+          "compare_retained",
+          "open_app",
+          "open_result",
+          "research_report",
+          "save_combined",
+          "save_direct",
+          "save_notepad",
+          "scroll",
+          "search",
+          "subject_report",
+          "summarize",
+          "switch_app",
+          "switch_reviewed",
+          "teach"
+        ],
+        "apps": [
+          "chrome",
+          "notepad"
+        ],
+        "reviewed_apps": [
+          "calculator",
+          "paint"
+        ],
+        "source_comparison": true,
+        "subject_comparison": true
+      },
+      "actual_response": {
+        "status": "needs_filename",
+        "goal": "मुफ्त चित्रकारी सीखने के तीन विकल्प खोजें और समय व शुरुआती कठिनाई के आधार पर सबसे अच्छे विकल्प का चयन करें।",
+        "steps": [
+          {
+            "kind": "subject_report",
+            "argument": "मुफ्त चित्रकारी सीखने के तीन विकल्प",
+            "count": 3,
+            "compare": false,
+            "criteria": [
+              "समय",
+              "शुरुआती कठिनाई"
+            ],
+            "requirements": [],
+            "target_subject_count": 3
+          }
+        ],
+        "clarification": "",
+        "draft": {
+          "topic": "मुफ्त चित्रकारी सीखने के विकल्प",
+          "constraints": [
+            "मुफ्त चित्रकारी सीखना"
+          ],
+          "criteria": [
+            "समय",
+            "शुरुआती कठिनाई"
+          ],
+          "output_requested": true,
+          "missing": [
+            "filename"
+          ],
+          "base_revision": 0,
+          "mode": "start",
+          "requirements": [],
+          "target_subject_count": 3
+        }
+      },
+      "baseline_validation": "rejected"
+    },
+    {
+      "id": "Q34",
+      "language": "Hinglish",
+      "ui_response_seconds": 1.4,
+      "request": {
+        "utterance": "Yar do gas stove alternatives compare kar, safety aur running cost dekh, report ka naam kitchen options.txt rakh.",
+        "previous_context": [],
+        "operations": [
+          "back",
+          "compare_retained",
+          "open_app",
+          "open_result",
+          "research_report",
+          "save_combined",
+          "save_direct",
+          "save_notepad",
+          "scroll",
+          "search",
+          "subject_report",
+          "summarize",
+          "switch_app",
+          "switch_reviewed",
+          "teach"
+        ],
+        "apps": [
+          "chrome",
+          "notepad"
+        ],
+        "reviewed_apps": [
+          "calculator",
+          "paint"
+        ],
+        "source_comparison": true,
+        "subject_comparison": true
+      },
+      "actual_response": {
+        "status": "ready",
+        "goal": "Compare gas stove alternatives focusing on safety and running cost, and save the report as kitchen options.txt",
+        "steps": [
+          {
+            "kind": "subject_report",
+            "argument": "gas stove alternatives safety running cost\nkitchen options.txt",
+            "count": 2,
+            "compare": false,
+            "criteria": [
+              "safety",
+              "running cost"
+            ],
+            "requirements": [
+              {
+                "criterion_id": 1,
+                "strength": "soft",
+                "relation": "includes",
+                "value": "safety",
+                "unit": ""
+              },
+              {
+                "criterion_id": 2,
+                "strength": "soft",
+                "relation": "includes",
+                "value": "running cost",
+                "unit": ""
+              }
+            ],
+            "target_subject_count": 0
+          }
+        ],
+        "clarification": "",
+        "draft": {
+          "topic": "gas stove alternatives",
+          "constraints": [],
+          "criteria": [
+            "safety",
+            "running cost"
+          ],
+          "output_requested": true,
+          "missing": [],
+          "base_revision": 0,
+          "mode": "start",
+          "requirements": [
+            {
+              "criterion_id": 1,
+              "strength": "soft",
+              "relation": "includes",
+              "value": "safety",
+              "unit": ""
+            },
+            {
+              "criterion_id": 2,
+              "strength": "soft",
+              "relation": "includes",
+              "value": "running cost",
+              "unit": ""
+            }
+          ],
+          "target_subject_count": 0
+        }
+      },
+      "baseline_validation": "rejected"
+    },
+    {
+      "id": "Q07",
+      "language": "English",
+      "ui_response_seconds": 2.1,
+      "request": {
+        "utterance": "What is this window showing me?",
+        "previous_context": [],
+        "operations": [
+          "back",
+          "compare_retained",
+          "open_app",
+          "open_result",
+          "research_report",
+          "save_combined",
+          "save_direct",
+          "save_notepad",
+          "scroll",
+          "search",
+          "subject_report",
+          "summarize",
+          "switch_app",
+          "switch_reviewed",
+          "teach"
+        ],
+        "apps": [
+          "chrome",
+          "notepad"
+        ],
+        "reviewed_apps": [
+          "calculator",
+          "paint"
+        ],
+        "source_comparison": true,
+        "subject_comparison": true
+      },
+      "actual_response": {
+        "status": "ready",
+        "goal": "Explain what the current window is showing.",
+        "steps": [
+          {
+            "kind": "summarize",
+            "argument": "",
+            "count": 0,
+            "compare": false,
+            "criteria": [],
+            "requirements": [],
+            "target_subject_count": 0
+          }
+        ],
+        "clarification": "",
+        "draft": {
+          "topic": "Current window contents",
+          "constraints": [],
+          "criteria": [],
+          "output_requested": false,
+          "missing": [],
+          "base_revision": 0,
+          "mode": "start",
+          "requirements": [],
+          "target_subject_count": 0
+        }
+      },
+      "baseline_validation": "accepted: ready; canonical Summarize this screen"
+    },
+    {
+      "id": "Q01-revised",
+      "language": "English",
+      "ui_response_seconds": 1.6,
+      "request": {
+        "utterance": "Pick two budget-friendly beginner photography classes, compare fees, hours and equipment and leave me a new text report called camera classes.txt.",
+        "previous_context": [],
+        "operations": [
+          "back",
+          "compare_retained",
+          "open_app",
+          "open_result",
+          "research_report",
+          "save_combined",
+          "save_direct",
+          "save_notepad",
+          "scroll",
+          "search",
+          "subject_report",
+          "summarize",
+          "switch_app",
+          "switch_reviewed",
+          "teach"
+        ],
+        "apps": [
+          "chrome",
+          "notepad"
+        ],
+        "reviewed_apps": [
+          "calculator",
+          "paint"
+        ],
+        "source_comparison": true,
+        "subject_comparison": true
+      },
+      "actual_response": {
+        "status": "ready",
+        "goal": "Pick two budget-friendly beginner photography classes, compare fees, hours and equipment, and save a text report called camera classes.txt.",
+        "steps": [
+          {
+            "kind": "subject_report",
+            "argument": "budget-friendly beginner photography classes\ncamera classes.txt",
+            "count": 2,
+            "compare": false,
+            "criteria": [
+              "fees",
+              "hours",
+              "equipment"
+            ],
+            "requirements": [
+              {
+                "criterion_id": "criterion 1",
+                "strength": "soft",
+                "relation": "includes",
+                "value": "budget-friendly",
+                "unit": ""
+              },
+              {
+                "criterion_id": "criterion 2",
+                "strength": "hard",
+                "relation": "includes",
+                "value": "beginner",
+                "unit": ""
+              },
+              {
+                "criterion_id": "criterion 3",
+                "strength": "soft",
+                "relation": "includes",
+                "value": "fees",
+                "unit": ""
+              },
+              {
+                "criterion_id": "criterion 4",
+                "strength": "soft",
+                "relation": "includes",
+                "value": "hours",
+                "unit": ""
+              },
+              {
+                "criterion_id": "criterion 5",
+                "strength": "soft",
+                "relation": "includes",
+                "value": "equipment",
+                "unit": ""
+              }
+            ],
+            "target_subject_count": 2,
+            "recommendation_count": null,
+            "ranking_requested": false
+          }
+        ],
+        "clarification": "",
+        "draft": {
+          "topic": "budget-friendly beginner photography classes",
+          "constraints": [
+            "budget-friendly",
+            "beginner"
+          ],
+          "criteria": [
+            "fees",
+            "hours",
+            "equipment"
+          ],
+          "output_requested": true,
+          "missing": [],
+          "base_revision": 0,
+          "mode": "start",
+          "requirements": [
+            {
+              "criterion_id": "criterion 1",
+              "strength": "soft",
+              "relation": "includes",
+              "value": "budget-friendly",
+              "unit": ""
+            },
+            {
+              "criterion_id": "criterion 2",
+              "strength": "hard",
+              "relation": "includes",
+              "value": "beginner",
+              "unit": ""
+            },
+            {
+              "criterion_id": "criterion 3",
+              "strength": "soft",
+              "relation": "includes",
+              "value": "fees",
+              "unit": ""
+            },
+            {
+              "criterion_id": "criterion 4",
+              "strength": "soft",
+              "relation": "includes",
+              "value": "hours",
+              "unit": ""
+            },
+            {
+              "criterion_id": "criterion 5",
+              "strength": "soft",
+              "relation": "includes",
+              "value": "equipment",
+              "unit": ""
+            }
+          ],
+          "target_subject_count": 2,
+          "source_budget": 2,
+          "recommendation_count": null,
+          "ranking_requested": false
+        }
+      },
+      "revised_validation": "rejected"
+    }
+  ],
+  "revised_prompt_sha256": "ba002dd72e25605fbb6e55a60dd70c08ff03667db093618f83edf65c9c29041e",
+  "revised_prompt_chars": 9640
+}

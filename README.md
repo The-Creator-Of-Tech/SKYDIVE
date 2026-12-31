@@ -583,3 +583,33 @@ Provider access checks are tied to the explicit configuration revision.
 A revoked or superseded result cannot show stale success or authenticate a
 later key; an already-dispatched network request cannot be recalled. The
 metadata diagnostic is still not proof of real Live voice access.
+
+### Candidate count, source visits, and recommendation count
+
+A locally reviewed subject-report request keeps three independent roles:
+requested distinct evidence-qualified subjects, exact permitted source visits,
+and explicit requested recommendation count. A later singular winner (including
+Hinglish postpositive selection) cannot replace the original comparison size.
+Explicit counts and reviewed eligibility predicates are retained across the
+versioned pending objective. The local review and native file request bind the
+same roles; an explicit zero-recommendation report rejects any provider choice.
+Multiple requested winners and full/ordinal candidate rankings are recognized as
+unsupported rather than silently collapsed to one. Ambiguous intent remains
+fail-closed. The existing approved browsing and new-file limits are unchanged.
+
+Independent owner regression reproduced: 6/11 passed, 5 failed at the previous
+revision. The complete extracted visible test text is preserved unchanged
+(`tests/test_skydive_research_counts.py`, SHA256
+`8fbaeaef0076c2a29f1807abd71d034d999f8e2b053c85e528ab7b593a05fd08`,
+4383 rendered ASCII bytes vs Library metadata 4384; original binary transfer
+not established). All 34 rendered owner assertions pass in the repaired suite.
+The independent held-out role cases, native boundary fixtures and limitations
+are documented in [research count QA](qa/SEMANTIC-RESEARCH-COUNT-QA.md).
+
+The [remaining-work acceptance register](qa/REMAINING-WORK.md) tracks actual
+browser, model, human-speech, native Windows, conversation, UI and release
+evidence separately. Real Cloud Chrome browser component tests and human
+recorded speech are not installed product acceptance. A real model UI result
+is not an authorized API integration. Do not claim end-to-end acceptance
+until the installed application completes an independently witnessed natural
+instruction on an ordinary interactive Windows desktop.

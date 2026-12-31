@@ -79,6 +79,7 @@ class ControlCommand:
     subject_criteria: tuple[str,...] = field(default=(),repr=False)
     subject_constraints: tuple = field(default=(),repr=False)
     subject_target_count: int = 0
+    subject_recommendation_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -459,7 +460,7 @@ def _subject_criteria(text):
     match=re.search(r" and evaluate subjects by criteria: (.+?) and save (?:a )?summary directly as ",
                     _addressed_text(text),re.I)
     if match is None:return ()
-    criteria_part=re.split(r" with (?:target subjects|eligibility): ",match.group(1),maxsplit=1,flags=re.I)[0]
+    criteria_part=re.split(r" with (?:target subjects|recommendations|eligibility): ",match.group(1),maxsplit=1,flags=re.I)[0]
     values=tuple(item.strip() for item in criteria_part.split("|"))
     if (not 1<=len(values)<=8 or any(not _plain(item,80) or _private_text(item) or
             re.search(r"[;<>\\]|https?://|\b(?:and save|send|delete|execute|publish|upload|purchase|buy|pay|login|sign in|password|secret|token|private|confidential)\b",item,re.I)
@@ -473,8 +474,17 @@ def _subject_target_count(text):
     if type(text) is not str:return None
     if " with target subjects:" not in text.casefold():return 0
     if text.casefold().count(" with target subjects:")!=1 or not _subject_criteria(text):return None
-    match=re.search(r" with target subjects: ([1-4])(?= with eligibility: | and save (?:a )?summary directly as )",text,re.I)
+    match=re.search(r" with target subjects: ([1-4])(?= with recommendations: | with eligibility: | and save (?:a )?summary directly as )",text,re.I)
     return int(match.group(1)) if match else None
+
+
+def _subject_recommendation_count(text):
+    """Exact locally reviewed winner count; None means legacy unspecified, -1 invalid."""
+    if type(text) is not str:return -1
+    if " with recommendations:" not in text.casefold():return None
+    if text.casefold().count(" with recommendations:")!=1 or not _subject_criteria(text):return -1
+    match=re.search(r" with recommendations: ([01])(?= with eligibility: | and save (?:a )?summary directly as )",text,re.I)
+    return int(match.group(1)) if match else -1
 
 
 def _subject_constraints(text):
@@ -517,7 +527,7 @@ def _compound_request(text):
         return None
     value=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",_addressed_text(text).strip(),flags=re.I)
     if " and evaluate subjects by criteria:" in value.casefold():
-        if not _subject_criteria(text) or _subject_constraints(text) is None or _subject_target_count(text) is None:return None
+        if not _subject_criteria(text) or _subject_constraints(text) is None or _subject_target_count(text) is None or _subject_recommendation_count(text)==-1:return None
         value=re.sub(r" and evaluate subjects by criteria: .+?(?= and save (?:a )?summary directly as )",
                      " and compare them and recommend one source",value,count=1,flags=re.I)
     match=re.fullmatch(r"(?:research|find public information about|look for public information about|look up)\s+(?P<topic>.+?)(?:\s+using\s+(?P<count>two|three|2|3)\s+sources)?"
@@ -2136,6 +2146,7 @@ class ControlSession:
                          (not command.compound_compare or self.allow_compound_comparison) and
                          command.subject_criteria==_subject_criteria(command.transcript) and
                          command.subject_constraints==_subject_constraints(command.transcript) and command.subject_target_count==_subject_target_count(command.transcript) and
+                         command.subject_recommendation_count==_subject_recommendation_count(command.transcript) and
                          (not command.subject_criteria or self.allow_subject_comparison)) else None
 
     def compound_observation_not_before(self,command):
@@ -2292,7 +2303,7 @@ class ControlSession:
                 if state is not None:self._revoke_locked()
                 raise Rejected("No exact current subject comparison evidence.")
             request=SubjectComparisonRequest(command.compound_topic,command.subject_criteria,tuple(state["subject_evidence"]),
-                secrets.token_hex(24),command.epoch,command.cancel,constraints=command.subject_constraints,target_subject_count=command.subject_target_count)
+                secrets.token_hex(24),command.epoch,command.cancel,constraints=command.subject_constraints,target_subject_count=command.subject_target_count,recommendation_count=command.subject_recommendation_count)
             state["subject_request"]=request;state["subject_before"]=observation
             state["subject_reserved_at"]=self._clock();state["subject_records"]=tuple(state["records"])
             state["seen_revisions"].add(observation.revision);self._actions+=1
@@ -2305,7 +2316,7 @@ class ControlSession:
             valid=(state is not None and type(request) is SubjectComparisonRequest and state.get("subject_request") is request and
                    state["stage"]=="compare" and request.epoch==command.epoch and request.cancel is command.cancel and not request.cancel.is_set() and
                    request.objective==command.compound_topic and request.criteria==command.subject_criteria and
-                   request.constraints==command.subject_constraints and request.target_subject_count==command.subject_target_count and
+                   request.constraints==command.subject_constraints and request.target_subject_count==command.subject_target_count and request.recommendation_count==command.subject_recommendation_count and
                    state.get("subject_records")==tuple(state["records"]) and request.sources==tuple(state["subject_evidence"]))
             if not valid and state is not None and state.get("subject_request") is request:self._revoke_locked()
             return valid
@@ -2344,7 +2355,7 @@ class ControlSession:
             state=self._compound_current(command)
             if state is None or not command.subject_criteria or state["stage"] not in ("direct_save","complete"):return None
             request=state.get("subject_request");result=state.get("subject_result")
-            if (request is None or request.target_subject_count!=command.subject_target_count or
+            if (request is None or request.target_subject_count!=command.subject_target_count or request.recommendation_count!=command.subject_recommendation_count or
                     state.get("subject_records")!=tuple(state["records"]) or request.sources!=tuple(state["subject_evidence"]) or
                     not validate_subject_comparison(result,request)):return None
             return result.subject_count
@@ -2366,7 +2377,7 @@ class ControlSession:
                 request=state.get("subject_request");result=state.get("subject_result")
                 try:
                     if (request is None or state.get("subject_records")!=tuple(state["records"]) or request.sources!=tuple(state["subject_evidence"]) or
-                            request.criteria!=command.subject_criteria or request.constraints!=command.subject_constraints or request.target_subject_count!=command.subject_target_count or request.objective!=command.compound_topic or request.cancel is not command.cancel or
+                            request.criteria!=command.subject_criteria or request.constraints!=command.subject_constraints or request.target_subject_count!=command.subject_target_count or request.recommendation_count!=command.subject_recommendation_count or request.objective!=command.compound_topic or request.cancel is not command.cancel or
                             not validate_subject_comparison(result,request)):return None
                     rendered=render_subject_comparison(result,request)
                     if rendered!=state.get("subject_rendered"):return None
@@ -2778,14 +2789,15 @@ class ControlSession:
                 criteria=_subject_criteria(transcript)
                 constraints=_subject_constraints(transcript)
                 target_count=_subject_target_count(transcript)
+                recommendation_count=_subject_recommendation_count(transcript)
                 required=3*count+(1 if self._identities.get("chrome") else 2)+int(compare)
-                if (not valid or constraints is None or target_count is None or not self.allow_compound_research or (compare and not self.allow_compound_comparison) or
+                if (not valid or constraints is None or target_count is None or recommendation_count==-1 or not self.allow_compound_research or (compare and not self.allow_compound_comparison) or
                         (criteria and not self.allow_subject_comparison) or self._save_used or self.remaining_actions<required or
                         self.output_folder is None or not _safe_output(ntpath.join(self.output_folder,leaf) if self._root[0]=="windows" else str(PurePosixPath(self.output_folder)/leaf),self._root)):
                     raise Rejected("Compound public research requires explicit direct-file consent and enough remaining actions for every source and save.")
                 command=ControlCommand(self._epoch,voice_revision,command_revision,transcript,self._clock(),secrets.token_hex(24),
                     route.cancel if routed else threading.Event(),output_name=leaf,save_only=True,summary_save=True,direct_file_save=True,
-                    compound_research=True,compound_topic=topic,compound_source_count=count,compound_compare=compare,subject_criteria=criteria,subject_constraints=constraints,subject_target_count=target_count)
+                    compound_research=True,compound_topic=topic,compound_source_count=count,compound_compare=compare,subject_criteria=criteria,subject_constraints=constraints,subject_target_count=target_count,subject_recommendation_count=recommendation_count)
                 self._command=command;self._voice_current=voice_current
                 self._compound={"command":command,"stage":"search" if self._identities.get("chrome") else "launch",
                     "search_url":"","visited_urls":[],"records":[],"current_title":"","observed_after":self._clock(),"seen_revisions":set(),"subject_evidence":[]}

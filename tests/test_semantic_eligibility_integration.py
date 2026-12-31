@@ -95,7 +95,7 @@ class TypedReportIntegrationTests(unittest.TestCase):
         with patch("skydive_assist.direct_summary_output.WorkspaceRoot",return_value=backend):output=DirectSummaryOutput(root,confirmed=True)
         self.addCleanup(output.close);return output,backend
 
-    def run_case(self,output,*,choice="Lamp Beta",tamper=False,target_count=0,source_count=3,tamper_target=False):
+    def run_case(self,output,*,choice="Lamp Beta",tamper=False,target_count=0,source_count=3,tamper_target=False,recommendation_count=None,tamper_recommendation=False):
         scope=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=test_compound_research.HOSTS,
             allow_provider_frames=True,direct_file_save=True,output_folder=output.root,workspace_identity=output.identity_key,
             allow_compound_research=True,allow_compound_comparison=True,allow_subject_comparison=True,max_actions=24)
@@ -104,6 +104,8 @@ class TypedReportIntegrationTests(unittest.TestCase):
         d=draft(topic=self.topic,constraints=(),criteria=self.criteria,output=True,missing=());d["requirements"]=payload(self.rules)
         semantic=data("ready",d,(proposed,))
         utterance=("Compare "+str(target_count)+" desk lamps using "+str(source_count)+" sources" if target_count else "Compare desk lamps")+": at most 12 watts, exclude battery, prefer at most 2000 INR; save lamps.txt"
+        if recommendation_count is not None:
+            utterance+=(", no recommendation please" if recommendation_count==0 else ", recommend one")
         with patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-only"}):
             plan=intent.propose_semantic_intent(utterance,caps,remote_consent=True,guard_ok=lambda:True,transport=Mock(return_value=response(semantic)))
         canonical=intent.canonical_command(plan,caps)
@@ -113,6 +115,7 @@ class TypedReportIntegrationTests(unittest.TestCase):
         command=scope.begin_command(canonical,1,1,voice_current=lambda:True)
         self.assertEqual(command.subject_constraints,self.rules)
         self.assertEqual(command.subject_target_count,target_count)
+        self.assertEqual(command.subject_recommendation_count,recommendation_count)
         with patch.dict(test_compound_research.TOPICS,{self.topic:self.sources}):native=test_compound_research.NativeResearchFixture(self.topic)
         pending=[]
         def planner(transcript,context,*,allowed_kinds,pre_send,**kw):
@@ -133,6 +136,7 @@ class TypedReportIntegrationTests(unittest.TestCase):
             detail=json.loads(body["contents"][0]["parts"][0]["text"])
             self.assertEqual(detail["reviewed_constraints"],payload(self.rules))
             self.assertEqual(detail.get("target_subject_count",0),target_count)
+            self.assertEqual(detail.get("recommendation_count"),recommendation_count)
             self.assertEqual(len(detail["visible_evidence"]),source_count)
             names=[];subjects=[];cells=[]
             for index,source in enumerate(detail["visible_evidence"],1):
@@ -144,9 +148,11 @@ class TypedReportIntegrationTests(unittest.TestCase):
                     cells.append({"subject_id":sid,"criterion_id":f"criterion {j}","status":"missing" if missing else "observed","evidence":[] if missing else [quote],"inference":"Reported value is limited."})
             sid=f"subject {names.index(choice)+1}"
             obj={"subjects":subjects,"cells":cells,"recommendation":{"subject_id":sid,"basis":[{"subject_id":sid,"criterion_id":f"criterion {i}"} for i in (1,2,3)],"inference":"Model comparison based on the included evidence."},"uncertainty":"Reported specs only."}
+            if recommendation_count==0:obj["recommendation"]=None
             pending.append(detail)
             if tamper:scope._compound["subject_request"]=replace(scope._compound["subject_request"],constraints=())
             if tamper_target:scope._compound["subject_request"]=replace(scope._compound["subject_request"],target_subject_count=0)
+            if tamper_recommendation:scope._compound["subject_request"]=replace(scope._compound["subject_request"],recommendation_count=1)
             return response(obj)
         runner=ControlRunner(scope,direct_output=output,planner=planner,subject_comparator=partial(compare_subjects,transport=transport))
         self.addCleanup(runner.close)
@@ -186,6 +192,31 @@ class TypedReportIntegrationTests(unittest.TestCase):
         text=(folder/"lamps.txt").read_text(encoding="utf-8")
         self.assertIn("Retained visible source snapshots: 2",text)
         self.assertIn("Exact target shortfall: 2",text)
+        self.assertNotIn("Model recommendation:",text)
+
+    def test_explicit_no_recommendation_request_native_binding(self):
+        output,backend=self.synthetic_output()
+        self.assertTrue(self.run_case(output,target_count=1,source_count=2,recommendation_count=0).saved)
+        text=backend.create_text.call_args.args[1]
+        self.assertIn("Explicit requested recommendation count: 0",text)
+        self.assertIn("No recommendation was requested.",text)
+        self.assertNotIn("Model recommendation:",text)
+
+    def test_recommendation_request_substitution_refused_without_output(self):
+        output,backend=self.synthetic_output()
+        with self.assertRaises(Rejected):
+            self.run_case(output,target_count=1,source_count=2,recommendation_count=0,tamper_recommendation=True)
+        backend.create_text.assert_not_called()
+
+    @unittest.skipUnless(os.name=="nt","Actual pinned NTFS file requires Windows")
+    def test_actual_ntfs_explicit_recommendation_count_report(self):
+        tmp=TemporaryDirectory(prefix="AeroRecommendationCount");self.addCleanup(tmp.cleanup)
+        folder=Path(tmp.name).resolve(strict=True);output=DirectSummaryOutput(str(folder),confirmed=True);self.addCleanup(output.close)
+        result=self.run_case(output,target_count=1,source_count=2,recommendation_count=0)
+        self.assertTrue(result.saved)
+        text=(folder/"lamps.txt").read_text(encoding="utf-8")
+        self.assertIn("Explicit requested recommendation count: 0",text)
+        self.assertIn("No recommendation was requested.",text)
         self.assertNotIn("Model recommendation:",text)
 
     def test_ineligible_power_and_excluded_battery_fail_without_output(self):
