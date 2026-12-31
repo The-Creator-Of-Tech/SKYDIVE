@@ -990,13 +990,18 @@ class ConcurrentDesktopController(DesktopController):
         self._invalidate_scoped_frames()
         self._clear_result_guide()
         if not dto.follow_up and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True:
-            from .semantic_intent import exact_local_request,cancels_output,cancel_pending_output
+            from .semantic_intent import exact_local_request,cancels_output,cancel_pending_output,continues_read_only_without_output
             previous=self._current_semantic_objective(scope,gate)
             if cancels_output(dto.transcript):
                 self._drop_control_reply();scope.revoke_command()
                 cancelled=cancel_pending_output(previous)
                 self.semantic_objective=(scope,gate,cancelled,min(scope.deadline,time.monotonic()+240)) if cancelled is not None else None
                 self.semantic_pending=None;self.semantic_approval=None
+                if continues_read_only_without_output(dto.transcript):
+                    # The positive source collection is still a distinct
+                    # deliberate current turn, with no file authority.
+                    self._start_semantic_proposal(pending,scope,runner,gate)
+                    return
                 self._remember_semantic_user_turn(dto.transcript)
                 self.scoped_completed_revision=dto.revision
                 self._display("paused","Save request cancelled locally. No file action authorized; the earlier topic remains a draft only." if cancelled is not None else "Save request cancelled locally. No file action authorized.")

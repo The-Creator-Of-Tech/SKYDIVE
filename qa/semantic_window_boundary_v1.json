@@ -1,0 +1,273 @@
+[
+  [
+    "A01",
+    "en",
+    "Only summarize reviewed window 2 and reviewed window 4, not reviewed window 3.",
+    [
+      2,
+      4
+    ],
+    false,
+    true
+  ],
+  [
+    "A02",
+    "en",
+    "Only summarize reviewed window 2 and reviewed window 4, not reviewed window 3.",
+    [
+      2,
+      4,
+      3
+    ],
+    false,
+    false
+  ],
+  [
+    "A03",
+    "en",
+    "First summarize reviewed window 3, then reviewed window 1. Do not compare them.",
+    [
+      3,
+      1
+    ],
+    false,
+    true
+  ],
+  [
+    "A04",
+    "en",
+    "First summarize reviewed window 3, then reviewed window 1. Do not compare them.",
+    [
+      1,
+      3
+    ],
+    false,
+    false
+  ],
+  [
+    "A05",
+    "en",
+    "First summarize reviewed window 3, then reviewed window 1. Do not compare them.",
+    [
+      3,
+      1
+    ],
+    true,
+    false
+  ],
+  [
+    "A06",
+    "hi",
+    "पहले विंडो ३ का सारांश, फिर विंडो २ का सारांश लो। तुलना मत करना।",
+    [
+      3,
+      2
+    ],
+    false,
+    true
+  ],
+  [
+    "A07",
+    "hi",
+    "पहले विंडो ३ का सारांश, फिर विंडो २ का सारांश लो। तुलना मत करना।",
+    [
+      2,
+      3
+    ],
+    false,
+    false
+  ],
+  [
+    "A08",
+    "hi",
+    "पहले विंडो ३ का सारांश, फिर विंडो २ का सारांश लो। तुलना मत करना।",
+    [
+      3,
+      2
+    ],
+    true,
+    false
+  ],
+  [
+    "A09",
+    "hinglish",
+    "Window 4 aur window 2 ka summary lo, window 1 ko include mat karna.",
+    [
+      4,
+      2
+    ],
+    false,
+    true
+  ],
+  [
+    "A10",
+    "hinglish",
+    "Window 4 aur window 2 ka summary lo, window 1 ko include mat karna.",
+    [
+      4,
+      2,
+      1
+    ],
+    false,
+    false
+  ],
+  [
+    "A11",
+    "hinglish",
+    "Sirf window 2 aur window 3 ka summary chahiye.",
+    [
+      2,
+      3,
+      4
+    ],
+    false,
+    false
+  ],
+  [
+    "A12",
+    "hinglish",
+    "Sirf window 2 aur window 3 ka summary chahiye.",
+    [
+      2,
+      3
+    ],
+    false,
+    true
+  ],
+  [
+    "A13",
+    "en",
+    "Summarize every reviewed window except reviewed window 2.",
+    [
+      1,
+      3,
+      4
+    ],
+    false,
+    true
+  ],
+  [
+    "A14",
+    "en",
+    "Summarize every reviewed window except reviewed window 2.",
+    [
+      1,
+      2,
+      3,
+      4
+    ],
+    false,
+    false
+  ],
+  [
+    "A15",
+    "en",
+    "Summarize reviewed window 1 and reviewed window 2, then compare them.",
+    [
+      1,
+      2
+    ],
+    false,
+    false
+  ],
+  [
+    "A16",
+    "en",
+    "Summarize reviewed window 1 and reviewed window 2 without comparing.",
+    [
+      1,
+      2
+    ],
+    false,
+    true
+  ],
+  [
+    "A17",
+    "en",
+    "Summarize reviewed window 1 and reviewed window 2 without comparing.",
+    [
+      1,
+      2
+    ],
+    true,
+    false
+  ],
+  [
+    "A18",
+    "en",
+    "Summarize reviewed window 5 and reviewed window 2.",
+    [
+      1,
+      2
+    ],
+    false,
+    false
+  ],
+  [
+    "A19",
+    "en",
+    "Just summarize reviewed window 2 and reviewed window 1, nothing else.",
+    [
+      2,
+      1
+    ],
+    true,
+    false
+  ],
+  [
+    "A20",
+    "hi",
+    "केवल विंडो १ और विंडो २ का सारांश लो।",
+    [
+      1,
+      2,
+      3
+    ],
+    false,
+    false
+  ],
+  [
+    "A21",
+    "hi",
+    "केवल विंडो १ और विंडो २ का सारांश लो।",
+    [
+      1,
+      2
+    ],
+    false,
+    true
+  ],
+  [
+    "A22",
+    "hinglish",
+    "Pehle window 3 ka summary lo, phir window 2 ka. Compare bhi karo.",
+    [
+      3,
+      2
+    ],
+    true,
+    true
+  ],
+  [
+    "A23",
+    "hinglish",
+    "Pehle window 3 ka summary lo, phir window 2 ka. Compare bhi karo.",
+    [
+      3,
+      2
+    ],
+    false,
+    false
+  ],
+  [
+    "A24",
+    "en",
+    "Summarize reviewed window 2, then reviewed window 1, then reviewed window 2 again.",
+    [
+      2,
+      1
+    ],
+    false,
+    false
+  ]
+]

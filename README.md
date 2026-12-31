@@ -558,3 +558,28 @@ sequence. That fixture is not real external application/Gemini/microphone
 acceptance. Arbitrary application control, browser-to-selected-window compound
 plans, and unsupported or mixed external actions still require clarification
 or are refused. The known hosted elevated-token browser blocker remains.
+
+### Reviewed-window intent and local microphone selection
+
+The development candidate checks a model proposal against explicit reviewed
+window references, exclusions, counts, requested order, and comparison
+permission before displaying a local review. A numbered pin must already
+exist in the reviewed set. English, Hindi and Hinglish reference forms are
+supported conservatively; ambiguous or unsupported requests do not gain
+authority. An explicit positive summary with a no-save constraint may
+continue only after revoking the prior output request; it never creates a file.
+
+Settings now offers a **Microphone settings (local)** device selector. Refresh
+the local list, select a unique input and choose **Use chosen microphone**.
+The OS default is unchanged unless the user chooses a device. An explicit
+choice is held only in this process and its PortAudio index and descriptive
+metadata are checked before new Live, remote dictation, or offline recognition
+streams. This is not a permanent hardware ID; changed or ambiguous device
+metadata requires re-selection. Device labels are not sent to the provider.
+Actual physical microphone operation remains subject to existing consent and
+real Windows hardware testing.
+
+Provider access checks are tied to the explicit configuration revision.
+A revoked or superseded result cannot show stale success or authenticate a
+later key; an already-dispatched network request cannot be recalled. The
+metadata diagnostic is still not proof of real Live voice access.

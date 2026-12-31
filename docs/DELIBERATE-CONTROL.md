@@ -760,3 +760,24 @@ by this new sequence. Natural app names must uniquely bind to reviewed
 eligible aliases or be clarified. The existing isolated browser sequence and
 typed subject research remain distinct capabilities. Interactive real external
 application and Gemini/microphone acceptance is still pending.
+
+### Exact requested window boundary
+
+Selected-source model proposals now additionally pass a local independent
+window-intent validator. Explicit numbered/current and uniquely named
+reviewed sources, counts, all-except and named exclusions, and explicitly
+ordered references are checked against the exact sequence. English, Hindi
+and Hinglish ordinal references and direct negated comparison are supported
+within the bounded reviewed alias grammar. A numbered reference is not a
+model-selected HWND: it maps only to an existing reviewed numbered pin.
+Unrecognized, ambiguous or unsupported references require clarification;
+a one-step proposal cannot silently flatten a requested multi-source
+collection. No native/input action, file creation or permission consumption
+occurs during proposal decoding or before trusted local review.
+
+This remains a limited lexical constraint layer over semantic model reasoning,
+not a universal natural-language grammar or a measured live-model accuracy
+claim. The user's rendered offline regression is preserved without altering
+assertions (Library metadata 4500 bytes; rendered text 4499 bytes, SHA256
+9ded32a4ded241cbaa6ce8204aa00dee4113ad650eee663751d401fd6477e1a0; the original
+binary transfer could not be completed).

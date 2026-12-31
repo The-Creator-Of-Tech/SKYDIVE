@@ -88,3 +88,35 @@ class LiveAccessTests(unittest.TestCase):
                 while access._SLOT.locked() and time.monotonic() < deadline:
                     time.sleep(.005)
             self.assertFalse(access._SLOT.locked())
+
+
+    def test_snapshotted_key_is_not_replaced_by_later_environment_key(self):
+        with patch.object(access,"_request",return_value="sanitized") as request:
+            cancel=threading.Event()
+            self.assertEqual(access.check_live_access(key="earlier-fixture-key",cancel=cancel),"sanitized")
+        self.assertEqual(request.call_args.args[0],"earlier-fixture-key")
+        self.assertIs(request.call_args.args[2],cancel)
+
+    def test_revoked_before_worker_no_network(self):
+        cancel=threading.Event()
+        cancel.set()
+        with patch.object(access.http.client,"HTTPSConnection") as factory:
+            self.assertEqual(access.check_live_access(key="earlier-fixture-key",cancel=cancel),access._CANCELLED)
+        factory.assert_not_called()
+
+    def test_revoked_while_connecting_sends_no_credential(self):
+        cancel=threading.Event()
+        connection=Mock()
+        connection.connect.side_effect=cancel.set
+        with patch.object(access.http.client,"HTTPSConnection",return_value=connection):
+            self.assertEqual(access.check_live_access(key="earlier-fixture-key",cancel=cancel),access._CANCELLED)
+        connection.request.assert_not_called()
+        connection.close.assert_called_once()
+
+    def test_revoked_while_waiting_for_response_discards_result(self):
+        cancel=threading.Event()
+        def request(*args):
+            cancel.set()
+            return access._VISIBLE
+        with patch.object(access,"_request",side_effect=request):
+            self.assertEqual(access.check_live_access(key="earlier-fixture-key",cancel=cancel),access._CANCELLED)

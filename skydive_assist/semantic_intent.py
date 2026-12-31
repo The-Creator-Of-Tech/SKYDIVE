@@ -25,7 +25,7 @@ from .providers import GEMINI_URL, request_json, _unique_object
 from .semantic_guidance import MODEL
 from .session import Rejected
 from .constraint_amendment import (affirmative_edit,amendment_marker,targeted_loss_allowed,explicit_replacement,explicit_removal,
-    explicit_relaxation,explicit_strengthen,explicit_exclusion,explicit_include)
+    explicit_relaxation,explicit_strengthen,explicit_exclusion,explicit_include,explicit_reset)
 from .subject_eligibility import EligibilityConstraint,validated_constraints
 
 
@@ -122,7 +122,7 @@ and their generic application names. selected_active is the exact currently
 active alias. A reviewed selected sequence may switch_reviewed using one exact
 alias, summarize the current visible source, then repeat for another distinct
 reviewed source. Use exact unique application name to choose its alias; if
-ambiguous ask. Every switch must be immediately followed by summarize. A
+ambiguous ask. Every switch must be immediately followed by summarize. Preserve the exact named or numbered source set, exclusions, explicitly requested order, and whether comparison is wanted or forbidden. Clarify ambiguous references rather than substituting another reviewed source. A
 sequence may end with compare_retained (only if offered) and/or save_combined
 (one new .txt file); comparison is model inference over retained snapshots,
 not live multi-source factual verification. Never reuse earlier summaries.
@@ -275,6 +275,21 @@ def cancels_output(text):
     return bool(re.search(r"\b(?:do not|don't|dont|never|not)\s+(?:save|export|(?:create|make|generate|build) (?:a |the |any )?(?:new |fresh )?(?:file|document|report))\b|\bwithout saving\b|\bno (?:file|document|report) (?:needed|required)\b|\b(?:save|export)\s+(?:mat|nahi)\b|\b(?:mat|nahi)\s+save\b|(?:सेव|सहेज|फ़ाइल बनाना)\s*(?:मत|नहीं)|(?:मत|नहीं)\s*(?:सेव|सहेज|बना|लिख)|\b(?:mat|nahi)\s+(?:banao|banana|bana|likho|likhna)\b|\b(?:bana|likh)\s+(?:mat|nahi)\b",n))
 
 
+def continues_read_only_without_output(text):
+    """A positive collection/summary with an explicit no-file constraint.
+
+    Pure save cancellation still stops locally without a provider request.
+    A bounded selected-source summary may continue after revoking old output
+    authority, but no mixed action or negated summary is treated as positive.
+    """
+    if not cancels_output(text):return False
+    heard=_norm(_addressed_text(text))
+    if _selected_mixed_unsupported(heard):return False
+    if re.search(r"\b(?:do not|don't|never|not)\s+(?:summari[sz]e|explain|describe|read|compare)\b|(?:summary|summarize|explain|compare)\s+(?:mat|nahi|nahin)|(?:मत|नहीं)\s*(?:सार|समझ|तुलना)",heard):return False
+    return bool(re.search(r"\b(?:summari[sz]e|summary|explain|describe)\b|सारांश|सार बनाओ|समझाओ",heard) and
+                re.search(r"\b(?:windows?|reviewed app|approved app)\b|विंडो|विण्डो|स्वीकृत ऐप",heard))
+
+
 def _explicit_output_request(text):
     """Conservative affirmative save check, not execution authority."""
     n=_norm(_addressed_text(text))
@@ -295,12 +310,11 @@ def _count_constraint(text):
 
 def _explicit_replace(text):
     n=_norm(_addressed_text(text))
-    return affirmative_edit(text) and (bool(re.search(r"^(?:please )?(?:actually|instead|change|replace|new task|forget|start over|ruko|ruk jao|nahi|chhodo|chodo|ab naya|रुको|नहीं|बदलो|छोड़ो)(?:\b|[, :])",n)) or amendment_marker(text))
+    return _explicit_reset(text) or (affirmative_edit(text) and (bool(re.search(r"^(?:please )?(?:actually|instead|change|replace|new task|forget|start over|ruko|ruk jao|nahi|chhodo|chodo|ab naya|रुको|नहीं|बदलो|छोड़ो)(?:\b|[, :])",n)) or amendment_marker(text)))
 
 
 def _explicit_reset(text):
-    n=_norm(_addressed_text(text))
-    return affirmative_edit(text) and bool(re.search(r"^(?:please )?(?:new task|forget (?:the |that |previous |this )?(?:task|objective|request)|start over|chhodo|chodo|ab naya|छोड़ो)(?:\b|[, :])",n))
+    return explicit_reset(_addressed_text(text))
 
 
 def _requirement_payload(requirements):
@@ -579,52 +593,65 @@ def _draft_sequence_matches(draft,steps,*,missing_filename=False):
     return (_norm(draft.topic) in last and all(_norm(c) in last for c in draft.constraints if not _count_constraint(c)))
 
 
+def _selected_mixed_unsupported(heard):
+    return bool(re.search(r"\b(?:email|send|publish|post|upload|delete|erase|remove|buy|pay|click|scroll|type|drag|paste|rename|move|install|download|execute)\b|भेज|मिटा|क्लिक|स्क्रॉल|डिलीट|अपलोड|\b(?:bhejo|bhej|hatao|chalao)\b",heard) or
+        re.search(r"\b(?:and then|then|aur|phir)\s+(?:open|launch|start|close)\b|(?:फिर|और)\s*(?:खोल|बंद)",heard))
+
+
 def _selected_request_matches(plan, caps, transcript, context):
-    """Independent output, count and named reviewed-target checks."""
+    """Independently preserve explicit target set, exclusion, order, and output."""
+    from .window_intent import interpret,matches
     heard=_norm(transcript)
-    all_text=" ".join((*context,transcript))
-    count=sum(step.kind=="summarize" for step in plan.steps)
-    counts=_source_counts(transcript)
-    for number in re.findall(r"(?<!\w)(2|two|both|do|दो|3|three|teen|तीन|4|four|char|चार)\s+(?:reviewed |approved |open )?(?:windows?|apps?|sources?|screens?|विंडो|ऐप|स्रोत)",heard):
-        counts.add(2 if number in ("2","two","both","do","दो") else 3 if number in ("3","three","teen","तीन") else 4)
-    if counts and counts!={count}:return False
+    intent=interpret(transcript,caps.selected_sequence,caps.selected_active)
     wants_file=_explicit_output_request(transcript) or (plan.draft is not None and plan.draft.output_requested)
     if bool(wants_file)!=(plan.steps[-1].kind=="save_combined") or (wants_file and cancels_output(transcript)):return False
     compare=any(step.kind=="compare_retained" for step in plan.steps)
-    asks_compare=bool(re.search(r"\b(?:compar\w*|difference|differences|contrast|tulna)\b|तुलना|अंतर|फर्क",heard))
-    no_compare=bool(re.search(r"\b(?:don't|do not|never|not)\s+(?:compare|contrast)\b|(?:तुलना\s*(?:मत|नहीं)|(?:मत|नहीं)\s*तुलना)",heard))
-    if (compare and no_compare) or (asks_compare and not no_compare and not compare):return False
-    if compare and not re.search(r"\b(?:compar\w*|difference|differences|contrast|tulna)\b|तुलना|अंतर|फर्क",_norm(all_text)):return False
-    active=caps.selected_active;collected=set()
+    if compare and intent.compare!="required":
+        # Only an explicit current comparison request, or deliberate pending
+        # clarification retaining the prior comparison intent.
+        if intent.compare!="unspecified" or plan.draft is None or not any(
+                interpret(text,caps.selected_sequence,caps.selected_active).compare=="required" for text in context):return False
+    active=caps.selected_active;collected=[]
     for step in plan.steps:
         if step.kind=="switch_reviewed":active=step.argument
-        elif step.kind=="summarize":collected.add(active)
+        elif step.kind=="summarize":collected.append(active)
     # No mixed visible-action, external or file-management request may
     # silently degrade into a harmless partial summary plan.
-    if re.search(r"\b(?:email|send|publish|post|upload|delete|erase|remove|buy|pay|click|scroll|type|drag|paste|rename|move|install|download|execute)\b|भेज|मिटा|क्लिक|स्क्रॉल|डिलीट|अपलोड|\b(?:bhejo|bhej|hatao|chalao)\b",heard):return False
-    if re.search(r"\b(?:and then|then|aur|phir)\s+(?:open|launch|start|close)\b|(?:फिर|और)\s*(?:खोल|बंद)",heard):return False
-    aliases={a for a,_ in caps.selected_sequence}
-    if re.search(r"\bcurrent (?:reviewed )?window\b|वर्तमान विंडो",heard) and "current window" not in collected:return False
-    numeric=r"\d+|one|two|three|four|five|six|seven|eight|nine|ten|ek|do|teen|char|paanch|एक|दो|तीन|चार|पाँच"
-    named=re.findall(r"(?<!\w)(?:pinned|reviewed) window ("+numeric+r")(?=\s|[.,;!?]|$)",heard)
-    named+=re.findall(r"\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth) (?:reviewed|pinned) window\b",heard)
-    for number in named:
-        value={"one":1,"first":1,"ek":1,"एक":1,"two":2,"second":2,"do":2,"दो":2,
-               "three":3,"third":3,"teen":3,"तीन":3}.get(number)
-        if value is None and number.isdecimal():value=int(number)
-        alias="pinned window "+str(value)
-        if alias not in aliases or alias not in collected:return False
-    if re.search(r"\b(?:all|every) (?:reviewed |approved |pinned )?(?:windows?|apps?|sources?)\b|सभी (?:विंडो|ऐप|स्रोत)",heard) and collected!=aliases:return False
-    # Do not silently substitute a different visible known app.
-    for name,pattern in (("notepad",r"\bnote\s*pad\b|नोटपैड"),("paint",r"\b(?:ms\s*)?paint\b|पेंट"),("calculator",r"\bcalculator\b|कैलकुलेटर")):
-        if not re.search(pattern,heard):continue
-        allowed={a for a,n in caps.selected_sequence if n==name}
-        if not allowed:return False
-        if len(allowed)==1 and not allowed<=collected:return False
-        if len(allowed)>1:
-            explicit={a for a in allowed if re.search(r"(?<!\w)"+re.escape(a)+r"(?!\w)",heard)}
-            if not explicit or not explicit<=collected:return False
-    return True
+    if _selected_mixed_unsupported(heard):return False
+    return matches(intent,tuple(collected),tuple(a for a,_ in caps.selected_sequence),compared=compare)
+
+
+def _selected_single_matches(plan,caps,transcript,context):
+    """Do not flatten a recognizable multi-source objective into one action."""
+    from .window_intent import interpret,matches
+    intent=interpret(transcript,caps.selected_sequence,caps.selected_active)
+    step=plan.steps[0]
+    heard=_norm(transcript)
+    explicit_selected=bool(re.search(r"\b(?:window|windows|reviewed app|approved app|pinned app|selected app)\b|विंडो|विण्डो|स्वीकृत ऐप",heard) or
+        ((intent.requested or intent.excluded) and re.search(r"\b(?:summary|summari[sz]e|compare|contrast|describe|explain)\b|सार|तुलना|समझ",heard)))
+    # Ordinary public research may request several public sources; do not
+    # reinterpret that as local selected-window collection merely because
+    # this unified session also offers selected aliases.
+    if not explicit_selected and step.kind in ("research_report","subject_report","search","open_result","back","open_app","save_notepad"):return True
+    if step.kind=="compare_retained" and intent.compare in ("forbidden","ambiguous"):return False
+    if not intent.recognizable:return step.kind!="switch_reviewed"
+    if intent.invalid or intent.all_requested or len(intent.requested)>1 or any(n>1 for n in intent.counts) or _selected_mixed_unsupported(heard):
+        return False
+    if step.kind=="summarize":
+        return _selected_request_matches(plan,caps,transcript,context)
+    if step.kind=="switch_reviewed":
+        heard=_norm(transcript)
+        if re.search(r"\b(?:summary|summari[sz]e|explain|describe|compare|contrast|save|report|document)\b|सार|तुलना|सेव|समझ",heard):return False
+        return matches(intent,(step.argument,),tuple(a for a,_ in caps.selected_sequence),compared=False)
+    # Existing exact ordinary browser/app routes are retained when there
+    # is no explicit multi-window objective or selected alias conflict.
+    if step.kind in ("open_app","switch_app") and step.argument in caps.apps and not intent.requested and not intent.excluded:return True
+    if step.kind in ("open_app","switch_app") and len(intent.requested)==1 and not intent.excluded:
+        name=dict(caps.selected_sequence).get(intent.requested[0])
+        if step.argument==name and intent.compare=="unspecified" and not _explicit_output_request(transcript):
+            heard=_norm(transcript)
+            return not bool(re.search(r"\b(?:summary|summari[sz]e|explain|describe|compare)\b|सार|तुलना|समझ",heard))
+    return False
 
 
 def _selected_plan_matches(plan, caps, *, missing_filename=False):
@@ -707,6 +734,7 @@ def _decode(response,caps,*,previous=None,transcript="",context=()):
             if draft is not None and len(obj["steps"])==1 and not _draft_step_matches(draft,candidate,obj["status"],transcript):raise ValueError
             built.append(candidate)
         plan=SemanticPlan(obj["status"],obj["goal"],tuple(built),"",draft)
+        if caps.selected_sequence and len(built)==1 and not _selected_single_matches(plan,caps,transcript,context):raise ValueError
         if len(built)>1:
             missing_filename=obj["status"]=="needs_filename"
             if missing_filename:

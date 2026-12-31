@@ -493,6 +493,8 @@ class _Audio:
     def open(self):
         if self.stop.is_set():
             return
+        from .audio_device import preferred_input,input_stream_options
+        input_choice=preferred_input()
         # Track immediately so partially initialized streams are closed too.
         try:
             check = getattr(self.sd, "check_output_settings", None)
@@ -508,13 +510,21 @@ class _Audio:
         if self.stop.is_set():
             return
         try:
+            options=input_stream_options(self.sd,choice=input_choice)
             check = getattr(self.sd, "check_input_settings", None)
             if callable(check):
-                check(samplerate=16_000, channels=1, dtype="int16")
+                check(samplerate=16_000, channels=1, dtype="int16", **options)
+            if self.stop.is_set():
+                return
+            input_stream_options(self.sd,choice=input_choice)
             microphone = self.sd.RawInputStream(
                 samplerate=16_000, blocksize=320, channels=1, dtype="int16",
-                callback=self._mic_callback)
+                callback=self._mic_callback, **options)
             self.streams.append(microphone)
+            input_stream_options(self.sd,choice=input_choice)
+        except Rejected:
+            raise _failure("microphone_device", "audio",
+                "Selected microphone unavailable. Re-select it in Settings or choose the system default.") from None
         except Exception:
             raise _failure("microphone_device", "audio",
                 "Microphone could not open for 16 kHz PCM. Check Windows microphone permission and input device.") from None
@@ -527,7 +537,13 @@ class _Audio:
                 "Speaker playback could not start. Check Windows sound output settings.") from None
         if not self.stop.is_set():
             try:
+                input_stream_options(self.sd,choice=input_choice)
+                if self.stop.is_set():
+                    return
                 microphone.start()
+            except Rejected:
+                raise _failure("microphone_device", "audio",
+                    "Selected microphone unavailable. Re-select it in Settings or choose the system default.") from None
             except Exception:
                 raise _failure("microphone_device", "audio",
                     "Microphone capture could not start. Check Windows microphone permission and input device.") from None

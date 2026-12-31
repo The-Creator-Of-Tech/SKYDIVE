@@ -24,6 +24,7 @@ _NO_KEY = "ACCESS-KEY: No Gemini API key is configured. Enter your own key in Se
 _INVALID_KEY = "ACCESS-KEY: The configured key has an invalid local format. Check Settings."
 _TIMEOUT_MESSAGE = "ACCESS-TIMEOUT: Model metadata check timed out. This is not a Live-session result."
 _BUSY = "ACCESS-BUSY: An earlier metadata check is still completing. No new request sent."
+_CANCELLED = "ACCESS-CANCELLED: Earlier metadata check discarded. An already-sent request cannot be recalled."
 _VISIBLE = "ACCESS-200: Gemini Live 1 model metadata is visible. This does not prove Live voice-session access."
 _UNEXPECTED = "ACCESS-RESPONSE: Model metadata response was unexpected. Live access is not verified."
 
@@ -53,13 +54,15 @@ def _remaining(deadline):
     return seconds
 
 
-def _request(key, deadline):
+def _request(key, deadline, cancel=None):
     connection = None
     try:
         # Explicitly construct TLS client context rather than honoring
         # SSLKEYLOGFILE or any application proxy/alternate API endpoint.
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         tls.load_default_certs()
+        if cancel is not None and cancel.is_set():
+            return _CANCELLED
         connection = http.client.HTTPSConnection(
             _HOST, port=443, timeout=_remaining(deadline), context=tls)
         connection.set_debuglevel(0)
@@ -67,12 +70,16 @@ def _request(key, deadline):
         # A DNS or TLS call may have returned after the caller timed out.
         # Do not send a credential if the overall deadline has elapsed.
         connection.sock.settimeout(_remaining(deadline))
+        if cancel is not None and cancel.is_set():
+            return _CANCELLED
         connection.request("GET", _PATH, headers={
             "x-goog-api-key": key, "Accept": "application/json",
             "Connection": "close",
         })
         connection.sock.settimeout(_remaining(deadline))
         with connection.getresponse() as response:
+            if cancel is not None and cancel.is_set():
+                return _CANCELLED
             if response.status != 200:
                 return _status_message(response.status)
             # Never return or log a raw response body. A valid model identity
@@ -102,14 +109,22 @@ def _request(key, deadline):
                 pass
 
 
-def check_live_access():
+def check_live_access(*,key=None,cancel=None):
     """Return one sanitized message, within 8s; never opens mic or Live WS.
 
     Socket timeout does not bound a DNS resolver or every streaming read, so
     the caller also has a deadline. The single worker slot stays held until
     actual network cleanup completes, including after return on timeout.
+    The setup wizard passes the exact key snapshot and its revocation event.
+    Cancellation suppresses stale results and stops before a not-yet-dispatched
+    credential request where possible; it cannot recall already-sent bytes.
     """
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if cancel is not None and cancel.is_set():
+        return _CANCELLED
+    key = os.environ.get("GEMINI_API_KEY", "") if key is None else key
+    if type(key) is not str:
+        return _INVALID_KEY
+    key = key.strip()
     if not key:
         return _NO_KEY
     if len(key) > 4096 or not key.isascii() or any(not 33 <= ord(c) <= 126 for c in key):
@@ -121,7 +136,7 @@ def check_live_access():
 
     def worker():
         try:
-            outcome.put_nowait(_request(key, deadline))
+            outcome.put_nowait(_request(key, deadline, cancel))
         finally:
             _SLOT.release()
 
@@ -131,6 +146,7 @@ def check_live_access():
         _SLOT.release()
         return _UNEXPECTED
     try:
-        return outcome.get(timeout=_remaining(deadline))
+        result=outcome.get(timeout=_remaining(deadline))
+        return _CANCELLED if cancel is not None and cancel.is_set() else result
     except (queue.Empty, TimeoutError):
-        return _TIMEOUT_MESSAGE
+        return _CANCELLED if cancel is not None and cancel.is_set() else _TIMEOUT_MESSAGE

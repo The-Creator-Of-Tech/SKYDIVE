@@ -31,8 +31,21 @@ def listen(model_path, stop, seconds=5):
         end = monotonic() + seconds
         if stop.is_set():
             raise Rejected("Voice capture cancelled.")
-        with sd.RawInputStream(samplerate=16000, blocksize=1600, dtype="int16",
-                               channels=1, callback=callback):
+        from .audio_device import preferred_input,input_stream_options
+        choice=preferred_input()
+        options=input_stream_options(sd,choice=choice)
+        if stop.is_set():
+            raise Rejected("Voice capture cancelled.")
+        stream=sd.RawInputStream(samplerate=16000, blocksize=1600, dtype="int16",
+                                 channels=1, callback=callback, **options)
+        try:
+            input_stream_options(sd,choice=choice)
+            if stop.is_set():
+                raise Rejected("Voice capture cancelled.")
+        except Exception:
+            stream.close()
+            raise
+        with stream:
             while not stop.is_set() and monotonic() < end:
                 try:
                     data = samples.get(timeout=0.2)

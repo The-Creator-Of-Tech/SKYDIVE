@@ -47,8 +47,21 @@ def record_pcm(stop,meter=None,*,device=None):
             if len(content)>=MAX_PCM:
                 ready.set()
     try:
-        with device.RawInputStream(samplerate=RATE,blocksize=1600,dtype="int16",
-                                   channels=1,callback=callback):
+        from .audio_device import preferred_input,input_stream_options
+        choice=preferred_input()
+        options=input_stream_options(device,choice=choice)
+        if stop.is_set():
+            raise Rejected("Dictation cancelled.")
+        stream=device.RawInputStream(samplerate=RATE,blocksize=1600,dtype="int16",
+                                     channels=1,callback=callback,**options)
+        try:
+            input_stream_options(device,choice=choice)
+            if stop.is_set():
+                raise Rejected("Dictation cancelled.")
+        except Exception:
+            stream.close()
+            raise
+        with stream:
             deadline=monotonic()+SECONDS+0.5
             while not stop.is_set() and monotonic()<deadline and not ready.wait(.05):
                 pass
