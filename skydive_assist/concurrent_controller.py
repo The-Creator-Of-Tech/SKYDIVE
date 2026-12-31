@@ -28,6 +28,7 @@ class ConcurrentDesktopController(DesktopController):
         self.control_choices=None
         self.semantic_pending=None
         self.semantic_approval=None
+        self.semantic_objective=None
         self.semantic_context=()
         self.semantic_calls=0
         self.semantic_seen=-1
@@ -719,6 +720,7 @@ class ConcurrentDesktopController(DesktopController):
         self.control_final_pending=None
         self.semantic_pending=None
         self.semantic_approval=None
+        self.semantic_objective=None
         self.semantic_context=()
         self.semantic_calls=0
         self.semantic_seen=-1
@@ -801,6 +803,38 @@ class ConcurrentDesktopController(DesktopController):
             context=getattr(self,"semantic_context",())
             self.semantic_context=(context+(transcript,))[-6:]
 
+    def _current_semantic_objective(self,scope,gate):
+        from .semantic_intent import PendingObjective
+        entry=getattr(self,"semantic_objective",None)
+        if entry is None:return None
+        owner,owner_gate,draft,expiry=entry
+        if (owner is not scope or owner_gate is not gate or scope is not self.control_session or gate is not self.command_turn or
+                type(draft) is not PendingObjective or time.monotonic()>=expiry or scope.remaining_seconds<=0 or self.stop_requested or
+                getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is not True):
+            self.semantic_objective=None
+            self.semantic_context=()
+            return None
+        return draft
+
+    def _retain_semantic_objective(self,scope,gate,plan,previous,dto):
+        from .semantic_intent import next_pending
+        if self._current_semantic_objective(scope,gate) is not previous:return False
+        objective=next_pending(plan,previous,dto.transcript)
+        if objective is None:
+            self.semantic_objective=None
+            return True
+        self.semantic_objective=(scope,gate,objective,min(scope.deadline,time.monotonic()+240))
+        return True
+
+    @staticmethod
+    def _semantic_draft_text(draft):
+        if draft is None:return ""
+        return ("\n\nProposed pending objective (not authorized): "+draft.topic+
+                ("\nConstraints: "+"; ".join(draft.constraints) if draft.constraints else "")+
+                ("\nCriteria: "+"; ".join(draft.criteria) if draft.criteria else "")+
+                "\nSave requested: "+("yes" if draft.output_requested else "not yet")+
+                ("\nStill needed: "+", ".join(draft.missing) if draft.missing else ""))
+
     def _start_semantic_proposal(self,pending,scope,runner,gate):
         from .semantic_intent import capabilities_for, propose_semantic_intent
         lease,dto,revision=pending
@@ -810,6 +844,7 @@ class ConcurrentDesktopController(DesktopController):
             self.scoped_completed_revision=dto.revision
             return
         capabilities=capabilities_for(scope)
+        previous=self._current_semantic_objective(scope,gate)
         context=getattr(self,"semantic_context",())
         self.semantic_calls=getattr(self,"semantic_calls",0)+1
         self.semantic_seen=dto.revision
@@ -821,19 +856,25 @@ class ConcurrentDesktopController(DesktopController):
             def current():
                 return (not cancel.is_set() and generation==self.generation and activity.available
                         and self.hotkey.available and self._semantic_current(pending,scope,runner,gate)
+                        and self._current_semantic_objective(scope,gate) is previous
                         and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True)
             queued=False
             try:
                 if not self.hotkey.available or not activity.start() or not current():
                     raise Rejected("Native user-priority guard unavailable; no semantic transfer.")
-                plan=propose_semantic_intent(dto.transcript,capabilities,context=context,
+                plan=propose_semantic_intent(dto.transcript,capabilities,context=context,pending=previous,
                     remote_consent=True,guard_ok=current)
                 if not current():return False
-                self.media_events.put((lease,"semantic_plan",(pending,scope,runner,gate,capabilities,plan,generation,time.monotonic())))
+                self.media_events.put((lease,"semantic_plan",(pending,scope,runner,gate,capabilities,plan,previous,generation,time.monotonic())))
                 queued=True
                 return False
             finally:
-                if not queued:self.scoped_completed_revision=dto.revision
+                if not queued:
+                    self.scoped_completed_revision=dto.revision
+                    if self._semantic_current(pending,scope,runner,gate):
+                        # A failed current correction never silently restores
+                        # an older objective; a later command starts fresh.
+                        self.semantic_objective=None;self.semantic_context=()
                 activity.close()
         if not self._start("control-agent",run,"thinking","Interpreting the deliberate task as a bounded semantic proposal.",
                            "Opted-in text-only semantic planning; no native action yet"):
@@ -843,30 +884,53 @@ class ConcurrentDesktopController(DesktopController):
         entry=getattr(self,"semantic_pending",None)
         if entry is None or self._busy() or getattr(self,"semantic_reviewing",False):return
         self.semantic_pending=None
-        pending,scope,runner,gate,caps,plan,generation,issued=entry
+        pending,scope,runner,gate,caps,plan,previous,generation,issued=entry
         lease,dto,revision=pending
         def current():
             return (generation==self.generation and not self.cancel.is_set() and 0<=time.monotonic()-issued<=45
                     and self._semantic_current(pending,scope,runner,gate)
+                    and self._current_semantic_objective(scope,gate) is previous
                     and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True)
         if not current() or dto.revision<=getattr(self,"semantic_reviewed_revision",-1):return
         self.semantic_reviewed_revision=dto.revision
-        from .semantic_intent import SemanticPlan,canonical_command,capabilities_for
+        from .semantic_intent import SemanticPlan,canonical_command,capabilities_for,local_filename_plan,next_pending
         if type(plan) is not SemanticPlan or capabilities_for(scope)!=caps:return
-        if plan.status!="ready":
-            self._remember_semantic_user_turn(dto.transcript)
-            self._display("paused","Semantic "+plan.status+": "+plan.clarification+" No native action.")
-            self.bar.show_activity()
-            self._remember("[Semantic proposal] "+plan.clarification)
+        try:
+            if plan.draft is not None:next_pending(plan,previous,dto.transcript)
+            elif previous is not None:raise Rejected("Missing current pending objective.")
+        except Rejected:
+            self._display("paused","Semantic objective stale or incomplete; no action.")
             self.scoped_completed_revision=dto.revision
             return
+        if plan.status in ("clarify","unsupported"):
+            self._remember_semantic_user_turn(dto.transcript)
+            if plan.status=="clarify":self._retain_semantic_objective(scope,gate,plan,previous,dto)
+            else:self.semantic_objective=None;self.semantic_context=()
+            self._display("paused","Semantic "+plan.status+": "+plan.clarification+" No native action.")
+            self.bar.show_activity()
+            self._remember("[Semantic proposal] "+plan.clarification+self._semantic_draft_text(plan.draft))
+            self.scoped_completed_revision=dto.revision
+            return
+        local_leaf=False
+        if plan.status=="needs_filename":
+            filled=local_filename_plan(plan,caps,scope)
+            if filled is None:
+                self._retain_semantic_objective(scope,gate,plan,previous,dto)
+                self._remember_semantic_user_turn(dto.transcript)
+                self._display("paused","No safe default filename in the current approved folder. Specify one new .txt filename; no action.")
+                self.scoped_completed_revision=dto.revision
+                return
+            plan=filled;local_leaf=True
+            # The provider never sees the locally selected leaf. The exact
+            # adjusted plan is bound to the same original sealed turn.
+            entry=(pending,scope,runner,gate,caps,plan,previous,generation,issued)
         try:command_text=canonical_command(plan,caps)
         except Rejected:
             command_text=None
         if command_text is None:
-            self._remember_semantic_user_turn(dto.transcript)
+            self.semantic_objective=None;self.semantic_context=()
             self._display("paused","This multi-operation plan is not yet executable as one guarded task. No partial action was sent.")
-            self._remember("[Semantic plan, not executed] "+plan.goal)
+            self._remember("[Semantic plan, not executed] "+plan.goal+self._semantic_draft_text(plan.draft))
             self.bar.show_activity()
             self.scoped_completed_revision=dto.revision
             return
@@ -884,8 +948,10 @@ class ConcurrentDesktopController(DesktopController):
         try:
             approved=messagebox.askyesno("Review semantic task",
                 "You said:\n"+dto.transcript+"\n\nAI interpretation:\n"+plan.goal+
+                self._semantic_draft_text(plan.draft)+
+                ("\n\nCorrection/new objective: prior constraints are retained unless you explicitly reset them." if plan.draft is not None and plan.draft.mode=="replace" else "")+
                 "\n\nExact proposed operation (within your existing local permissions):\n"+command_text+
-                destination+"\n\nNo additional apps, websites or file locations are granted. Execute exactly this operation?",
+                ("\n\nFilename was unspecified; this new leaf was selected locally, not by Gemini. Decline and say save as a different filename, or cancel." if local_leaf else "")+destination+"\n\nNo additional apps, websites or file locations are granted. Execute exactly this operation?",
                 default="no",parent=self._dialog_parent())
         finally:self.semantic_reviewing=False
         if not approved or not current() or capabilities_for(scope)!=caps:
@@ -906,8 +972,18 @@ class ConcurrentDesktopController(DesktopController):
         self._invalidate_scoped_frames()
         self._clear_result_guide()
         if not dto.follow_up and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True:
-            from .semantic_intent import exact_local_request
-            if not exact_local_request(dto.transcript):
+            from .semantic_intent import exact_local_request,cancels_output,cancel_pending_output
+            previous=self._current_semantic_objective(scope,gate)
+            if cancels_output(dto.transcript):
+                self._drop_control_reply();scope.revoke_command()
+                cancelled=cancel_pending_output(previous)
+                self.semantic_objective=(scope,gate,cancelled,min(scope.deadline,time.monotonic()+240)) if cancelled is not None else None
+                self.semantic_pending=None;self.semantic_approval=None
+                self._remember_semantic_user_turn(dto.transcript)
+                self.scoped_completed_revision=dto.revision
+                self._display("paused","Save request cancelled locally. No file action authorized; the earlier topic remains a draft only." if cancelled is not None else "Save request cancelled locally. No file action authorized.")
+                return
+            if previous is not None or not exact_local_request(dto.transcript):
                 self._drop_control_reply()
                 self._start_semantic_proposal(pending,scope,runner,gate)
                 return
@@ -925,10 +1001,11 @@ class ConcurrentDesktopController(DesktopController):
             # admission. The only producer is the accepted trusted modal.
             if getattr(self,"semantic_approval",None) is not reviewed_entry:return
             self.semantic_approval=None
-            original,approved_scope,approved_runner,approved_gate,caps,plan,generation,issued=reviewed_entry
+            original,approved_scope,approved_runner,approved_gate,caps,plan,previous,generation,issued=reviewed_entry
             from .semantic_intent import canonical_command,capabilities_for
             if (original is not pending or approved_scope is not scope or approved_runner is not runner or approved_gate is not gate or
                     generation!=self.generation or not 0<=time.monotonic()-issued<=45 or self.cancel.is_set() or
+                    self._current_semantic_objective(scope,gate) is not previous or
                     getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is not True or caps!=capabilities_for(scope)):
                 return
             command_text=canonical_command(plan,caps)
@@ -949,6 +1026,7 @@ class ConcurrentDesktopController(DesktopController):
                 # voice current still binds the original actual sealed DTO.
                 command=scope.begin_command(dto.transcript if command_text is None else command_text,
                     revision,dto.revision,voice_current=current)
+                self.semantic_objective=None  # accepted exact turn supersedes untrusted draft
                 if command_text is None and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True:
                     self._remember_semantic_user_turn(dto.transcript)
         except Rejected as exc:
@@ -996,6 +1074,7 @@ class ConcurrentDesktopController(DesktopController):
         self.control_final_pending=None
         self.semantic_pending=None
         self.semantic_approval=None
+        self.semantic_objective=None
         self.semantic_context=()
         if self.coordinator.cancel_action():
             self._invalidate_action()
@@ -1011,6 +1090,7 @@ class ConcurrentDesktopController(DesktopController):
         self.control_final_pending=None
         self.semantic_pending=None
         self.semantic_approval=None
+        self.semantic_objective=None
         self.semantic_context=()
         gate=getattr(self,"command_turn",None)
         if gate is not None:
@@ -1035,6 +1115,10 @@ class ConcurrentDesktopController(DesktopController):
                 or not self.coordinator.current(lease) or self.stop_requested):
             return False
         if paused:
+            self.semantic_objective=None
+            self.semantic_pending=None
+            self.semantic_approval=None
+            self.semantic_context=()
             self._cancel_local_receipt()
             self._drop_control_reply()
             self._close_scoped_frames()  # explicit pause ends separate live-frame share; no silent restart

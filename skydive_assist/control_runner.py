@@ -659,7 +659,11 @@ class ControlRunner:
                     proposal=ControlProposal("direct_save","")
                 else:
                     report("thinking","Planning the next bounded research operation against the verified current state.")
-                    proposal=self.planner(command.transcript,context,allowed_kinds=kinds,screen_parts=screen_parts,
+                    # The independent local grant already owns the exact
+                    # filename. The provider needs only public topic and typed
+                    # criteria/context, never even a user-spoken output leaf.
+                    public_objective="Research "+command.compound_topic
+                    proposal=self.planner(public_objective,context,allowed_kinds=kinds,screen_parts=screen_parts,
                         guard_ok=plan_guard,remote_consent=True,pre_send=presend)
                 if not plan_guard():raise Rejected("CONTROL: Stale research proposal discarded before native authorization.")
                 if type(proposal) is not ControlProposal or proposal.kind not in kinds:

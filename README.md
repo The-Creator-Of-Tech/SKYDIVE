@@ -241,7 +241,13 @@ and scope. You do not need to memorize the canonical syntax, but the local
 review is retained for model interpretations and no model response grants new
 permissions. Exact routine commands still follow their existing automatic path.
 Clarifications retain a bounded sequence of prior deliberately spoken user
-utterances (up to six), not a hidden screen transcript. Multi-operation plans
+utterances (up to six) and a versioned, unapproved structured public objective
+(topic, constraints, criteria and missing fields) in the current session, not a
+hidden screen transcript. Refinements retain prior constraints; explicit
+corrections may change topic while retaining others, and a local no-save
+correction cancels pending output. A stale, rejected or expired correction does
+not revive an older objective. A four-turn free course → Hindi → beginner →
+save interaction can remain one draft until final approval. Multi-operation plans
 that lack an implemented secure compound executor are presented as unsupported;
 no harmless subset is silently executed. General task execution and multilingual
 live understanding remain unverified.
@@ -259,6 +265,13 @@ Distinct approved URLs are not necessarily independent organizations. The older
 reading-source recommendation remains a separate operation. This subject report
 uses secure direct output, not Notepad; it requires explicit raw visible-text
 sharing consent, no sensitive public pages, and the local destination review.
+If an explicit save request has no named file and an existing dedicated direct
+output folder is granted, the assistant may propose a deterministic local leaf
+(e.g. Comparison report.txt, with an unoccupied numbered suffix before review).
+The exact folder and leaf must be accepted once; no provider transmission of
+the local choice, scope expansion, overwrite or alternate-name retry follows.
+It is not general automated multi-application execution; while a structured
+research objective is incomplete no browser action is dispatched.
 
 **Status:** this is an implementation candidate, not verified complete
 continuous interactive Windows/Gemini acceptance. See

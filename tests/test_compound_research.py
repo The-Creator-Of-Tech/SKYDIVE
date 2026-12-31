@@ -149,6 +149,8 @@ class CompoundResearchRunnerTests(unittest.TestCase):
             allow_subject_comparison=subject,max_actions=max_actions,**authority_options)
         def planner(transcript,context,*,allowed_kinds,screen_parts,guard_ok,remote_consent,pre_send):
             self.assertTrue(remote_consent);self.assertTrue(guard_ok());self.assertTrue(pre_send())
+            self.assertEqual(transcript,"Research "+topic)
+            self.assertNotIn("research.txt",transcript);self.assertNotIn("Comparison report",transcript)
             self.assertTrue(context["compound_research"]);self.assertEqual(context["research_topic"],topic)
             self.assertEqual(context["required_sources"],count);self.assertNotIn("workspace_identity",context)
             self.plans.append(tuple(allowed_kinds))
@@ -353,7 +355,7 @@ class CompoundResearchRunnerTests(unittest.TestCase):
                 with self.assertRaises(Rejected):self.run_turn(self._comparison_utterance(self.topic,3))
                 self.assertEqual(self.plans,[]);self.assertEqual(self.comparison_calls,[]);backend.create_text.assert_not_called()
 
-    def _subject_workflow(self,output,variant=""):
+    def _subject_workflow(self,output,variant="",semantic_default=False):
         from skydive_assist.subject_comparison import compare_subjects
         self.setup_runner(output,"Lunar geology",count=3,comparison=True,subject=True)
         def transport(url,payload,key):
@@ -376,6 +378,20 @@ class CompoundResearchRunnerTests(unittest.TestCase):
             return {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(result)}]}}]}
         self.runner.subject_comparator=partial(compare_subjects,transport=transport)
         command="Research Lunar geology using 3 sources and evaluate subjects by criteria: visible coverage and save summary directly as research.txt"
+        if semantic_default:
+            from skydive_assist.semantic_intent import (propose_semantic_intent,capabilities_for,canonical_command,local_filename_plan)
+            from tests.test_semantic_pending import draft,data
+            from tests.test_semantic_intent import response,step
+            caps=capabilities_for(self.scope)
+            fixture=data("needs_filename",draft(topic="Lunar geology",constraints=(),criteria=("visible coverage",),output=True,missing=("filename",)),
+                         (step("subject_report","Lunar geology",3,False,("visible coverage",)),))
+            with patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-only"}):
+                plan=propose_semantic_intent("Compare Lunar geology by visible coverage and save a document",caps,remote_consent=True,guard_ok=lambda:True,
+                    transport=Mock(return_value=response(fixture)))
+            self.assertIsNone(canonical_command(plan,caps))
+            reviewed=local_filename_plan(plan,caps,self.scope)
+            self.assertIsNotNone(reviewed)
+            command=canonical_command(reviewed,caps)
         return self.run_turn(command)
 
     def test_connected_subject_comparison_synthetic_browser_model_exact_file(self):
@@ -410,6 +426,20 @@ class CompoundResearchRunnerTests(unittest.TestCase):
         self.assertIn("visible coverage — observed",text)
         self.assertIn("Model recommendation:",text)
         self.assertNotIn("Recommended source:",text)
+
+    @unittest.skipUnless(os.name=="nt","Actual pinned NTFS output requires Windows")
+    def test_actual_ntfs_semantic_local_default_subject_report(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        tmp=TemporaryDirectory(prefix="AeroLocalDefaultResearch");self.addCleanup(tmp.cleanup)
+        folder=Path(tmp.name).resolve(strict=True)
+        original=folder/"Comparison report.txt";original.write_bytes(b"preserve exact bytes")
+        output=DirectSummaryOutput(str(folder),confirmed=True);self.addCleanup(output.close)
+        self.assertTrue(self._subject_workflow(output,semantic_default=True).saved)
+        self.assertEqual(original.read_bytes(),b"preserve exact bytes")
+        new=folder/"Comparison report 2.txt";self.assertTrue(new.is_file())
+        text=new.read_text(encoding="utf-8")
+        self.assertIn("visible coverage — observed",text);self.assertIn("Model recommendation:",text)
 
     @unittest.skipUnless(os.name=="nt","Actual pinned NTFS output requires Windows")
     def test_actual_ntfs_compared_research_report_exact_bytes(self):

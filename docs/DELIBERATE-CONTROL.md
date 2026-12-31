@@ -480,6 +480,38 @@ report capability invokes its already implemented independently verified
 compound executor. No automatic arbitrary execution or action-oriented
 wake-free authority is added here.
 
+Clarifications can carry a structured public pending objective with a local
+monotonic revision, topic, up to eight constraints/criteria, explicit output
+request state and bounded missing-field enums. It is conversation data only,
+never a native permit. Refinement must name the current base revision and
+retain same topic, prior constraints and criteria; explicit corrections may
+replace topic while retaining others, and an explicit source-count correction
+may replace only a standalone old count. An explicit new-task reset may discard
+the prior draft. An existing draft routes subsequent deliberately sealed turns
+through semantic interpretation rather than accidentally treating a qualifier
+as an unrelated exact command. The model cannot restore cancelled output without
+a fresh explicit user save request. Explicit no-save utterances cancel locally,
+without a provider call. Invalid current proposals clear draft/context; Stop,
+manual takeover, pause, scope change or expiry invalidate pending authority.
+A draft is scoped to the current local session, expires at the earlier of session
+expiry and 240 seconds since last accepted clarification, and is erased when
+the final approved exact turn is admitted. No disk persistence or wake-free
+mutation is introduced. A pending draft is not proof that information has been
+researched; incomplete research is held until an executable reviewed task exists.
+
+If the user explicitly requests a file without naming it, a separately typed
+`needs_filename` proposal carries no filename and cannot execute. Only an
+already-approved dedicated direct output folder permits local selection: at
+most 32 deterministic candidate leaves, check absence without enumerating the
+folder, present exactly one filename and folder in the trusted local approval.
+No name is chosen by the model in this path or transferred back to it. A decline
+or stale modal sends no action; an approved filename is immutable. A collision
+between approval and actual create fails the existing native exclusive-create
+guard; no automatic alternative, overwrite or cleanup. The actual criteria-
+bearing pending research must use subject_report with all retained criteria,
+not save an unrelated previous summary. This does not implement unspecified
+Notepad output, arbitrary multi-command execution, or actual live model proof.
+
 The optional subject comparison is separate from source-summary comparison and
 requires its own raw visible-text checkbox. An explicitly reviewed exact subject
 report binds the public topic, 2/3 source count, 1–8 criteria and new filename.
