@@ -45,6 +45,9 @@ class NoRedirect(HTTPRedirectHandler):
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
 
+class ProviderResponseJSONRejected(Rejected):
+    """A completed provider transport returned invalid outer JSON."""
+
 def request_json(url, payload, key=None):
     data = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
@@ -61,7 +64,9 @@ def request_json(url, payload, key=None):
             body = res.read(MAX_RESPONSE + 1)
         if len(body) > MAX_RESPONSE:
             raise Rejected("Provider response was too large.")
-        return json.loads(body)
+        try:return json.loads(body)
+        except (ValueError,UnicodeError):
+            raise ProviderResponseJSONRejected("Provider returned invalid response JSON.") from None
     except HTTPError as exc:
         # Status only. Never disclose remote error bodies or credential details.
         if exc.code == 429:

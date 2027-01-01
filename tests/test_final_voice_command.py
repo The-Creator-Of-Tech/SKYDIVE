@@ -122,6 +122,43 @@ class CommandASRTests(unittest.TestCase):
         item=copy.deepcopy(RESPONSE);item["promptFeedback"]={"blockReason":"SAFETY"};responses.append(item)
         for response in responses:
             with self.subTest(response=response),self.assertRaises(Rejected):self.recognize(response)
+    def test_documented_thought_metadata_never_becomes_a_transcript(self):
+        from skydive_assist.remote_dictation import CommandRecognitionRejected
+        response=copy.deepcopy(RESPONSE)
+        final=response["candidates"][0]["content"]["parts"][0]
+        final["thoughtSignature"]="opaque-provider-metadata"
+        self.assertEqual(self.recognize(response)[0],"Chrome kholo")
+        # A preceding thought can never be interpreted as the user command.
+        thought={"text":'{"transcript":"wrong command","clear":true}',"thought":True,"thoughtSignature":"opaque"}
+        response["candidates"][0]["content"]["parts"]=[thought,final]
+        self.assertEqual(self.recognize(response)[0],"Chrome kholo")
+        for parts in ([thought],[final,thought],[final,final],[{"functionCall":{"name":"bad"}},final],
+                      [{**final,"thoughtSignature":123}],[{**final,"unexpected":"data"}],
+                      [{**final,"thought":True}]):
+            response["candidates"][0]["content"]["parts"]=parts
+            with self.assertRaises(CommandRecognitionRejected) as err:self.recognize(response)
+            self.assertEqual(err.exception.reason,"response_parts")
+
+    def test_fixed_diagnostic_categories_not_raw_provider_input(self):
+        from skydive_assist.remote_dictation import CommandRecognitionRejected
+        from skydive_assist.providers import ProviderResponseJSONRejected
+        secret="RAW-PRIVATE-DO-NOT-DISPLAY"
+        def response(text):
+            item=copy.deepcopy(RESPONSE);item["candidates"][0]["content"]["parts"]=[{"text":text}];return item
+        finish=copy.deepcopy(RESPONSE);finish["candidates"][0]["finishReason"]=secret
+        feedback={"promptFeedback":{"blockReason":secret}}
+        invalid=response("not JSON "+secret)
+        for item,category in (({},"response_shape"),(finish,"finish_reason"),(feedback,"provider_blocked"),(invalid,"response_json"),
+            (response('{"transcript":"'+secret+'","clear":false}'),"unclear_speech"),
+            (response('{"transcript":"'+secret+'","clear":1}'),"response_schema"),
+            (response('{"transcript":"[inaudible]","clear":true}'),"invalid_transcript")):
+            with self.subTest(category=category),self.assertRaises(CommandRecognitionRejected) as err:self.recognize(item)
+            self.assertEqual(err.exception.reason,category);self.assertNotIn(secret,str(err.exception))
+        for exc,category in ((RuntimeError(secret),"transport"),(ProviderResponseJSONRejected(secret),"response_json")):
+            transport=Mock(side_effect=exc)
+            with self.assertRaises(CommandRecognitionRejected) as err:self.recognize(transport=transport)
+            self.assertEqual(err.exception.reason,category);self.assertNotIn(secret,str(err.exception));transport.assert_called_once()
+
     def test_cancelled_transport_discards_text(self):
         stop=threading.Event()
         def transport(*args):
@@ -130,6 +167,16 @@ class CommandASRTests(unittest.TestCase):
             transcribe_command_pcm(COMMAND_TRANSCRIPT_MODEL,PCM,stop,consent=True,transport=transport)
 
 class FinalCommandLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_recognition_status_is_fixed_and_never_hands_off(self):
+        from skydive_assist.remote_dictation import CommandRecognitionRejected
+        gate=CommandTurn(final_capture=True);seal(gate)
+        stop=threading.Event();messages=[];called=[]
+        def recognizer(*_a,**_kw):raise CommandRecognitionRejected("unclear_speech")
+        def emit(message):messages.append(message);stop.set()
+        await asyncio.wait_for(_final_commands(gate,stop,emit,called.append,COMMAND_TRANSCRIPT_MODEL,KEY,recognizer),1)
+        self.assertEqual(called,[]);self.assertFalse(gate.valid_final(1))
+        self.assertEqual(len(messages),1);self.assertIn("provider reported the spoken audio was unclear",messages[0]);self.assertIn("no task authorized",messages[0])
+
     async def test_exact_current_once_and_no_bidi_authority(self):
         gate=CommandTurn(final_capture=True);revision=seal(gate)
         stop=threading.Event();called=[]

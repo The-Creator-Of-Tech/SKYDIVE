@@ -161,7 +161,8 @@ class WakeGateTests(unittest.TestCase):
     def test_only_exact_wake_prefix(self):
         self.assertEqual(strip_wake("Cloudy, Chrome kholo","cloudy"),"Chrome kholo")
         self.assertEqual(strip_wake("Aero ruko, Java search karo","aero"),"ruko, Java search karo")
-        for text in ("not Cloudy open Chrome","Cloudy","Cloudy.","Cloudyish open","Aero open"):
+        self.assertEqual(strip_wake("Cloudy. Search Python tutorials","cloudy"),"Search Python tutorials")
+        for text in ("not Cloudy open Chrome","Cloudy","Cloudy.","Cloudy. ...","Cloudy, ?","Cloudyish open","Aero open","Cloudy.search tutorials","Search Python tutorials"):
             self.assertIsNone(strip_wake(text,"cloudy"))
     def test_offline_vosk_requires_first_high_confidence_word(self):
         for words,expected in (
@@ -191,20 +192,23 @@ class WakeWorkerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             stop.set();await asyncio.wait_for(worker,1)
     async def test_unary_wake_mismatch_drop_and_match_exact(self):
-        for text,expected in (("Aero open Chrome",None),("open Chrome",None),("Cloudy open Chrome","open Chrome")):
+        for text,expected in (("Aero open Chrome",None),("open Chrome",None),("Cloudy open Chrome","open Chrome"),("Cloudy. Search Python tutorials","Search Python tutorials")):
             gate=CommandTurn(final_capture=True,hands_free=True)
             cap=candidate(gate);item=cap.take_candidate()
             gate.confirm_handsfree_candidate(item.revision,item.pcm,"cloudy")
             while (evt:=gate.next_wire()) is not None:gate.sent(evt)
-            stop=threading.Event();got=[]
+            stop=threading.Event();got=[];messages=[]
             def sink(dto):
                 got.append(dto);return True
-            task=asyncio.create_task(_final_commands(gate,stop,lambda _:None,sink,
+            task=asyncio.create_task(_final_commands(gate,stop,messages.append,sink,
                 COMMAND_TRANSCRIPT_MODEL,"fake",lambda *a,**k:text))
             try:
                 await asyncio.sleep(.1)
                 self.assertEqual(got,[] if expected is None else [FinalVoiceCommand(item.revision,expected)])
                 self.assertEqual(gate.valid_final(item.revision,expected),expected is not None)
+                if expected is None:
+                    self.assertTrue(any("exact leading wake word plus a command" in msg and "no task authorized" in msg for msg in messages))
+                    self.assertNotIn(text," ".join(messages))
             finally:
                 stop.set();await asyncio.wait_for(task,1)
 

@@ -24,7 +24,8 @@ from typing import Callable
 
 from .session import Rejected
 from .command_turn import CommandTurn, canonical_follow_up
-from .remote_dictation import COMMAND_TRANSCRIPT_MODEL, transcribe_command_pcm
+from .remote_dictation import (COMMAND_TRANSCRIPT_MODEL, transcribe_command_pcm,
+    CommandRecognitionRejected, command_recognition_message)
 from .local_receipt_speech import ReceiptSpeechStatus, SpeechReceipt, synthesize_receipt
 from .hands_free import LocalWakeCapture, load_wake_model, recognize_wake, recognize_follow_up, strip_wake
 from .conversation_receipt import ConversationReceipt, receipt_fields
@@ -981,13 +982,16 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
                         # Independent provider final transcription must agree
                         # with the already verified offline leading wake word.
                         text = strip_wake(text,turn.wake)
+                        if text is None:raise CommandRecognitionRejected("wake_mismatch")
                     elif turn.follow_up_intent is not None and canonical_follow_up(text)!=turn.follow_up_intent:
-                        text=None
-                    value = (True, text)
+                        raise CommandRecognitionRejected("reply_mismatch")
+                    value = (True, text, None)
+                except CommandRecognitionRejected as exc:
+                    value = (False, None, exc.reason)
                 except Exception:
                     # Neither provider exceptions nor audio/text escape
                     # through a diagnostic.
-                    value = (False, None)
+                    value = (False, None, "unknown")
                 if not cancel.is_set():
                     out.put_nowait(value)
             finally:
@@ -1001,16 +1005,17 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
         deadline = loop.time() + COMMAND_ASR_TIMEOUT
         while not cancelled.is_set() and loop.time() < deadline:
             try:
-                ok, transcript = result.get_nowait()
+                ok, transcript, reason = result.get_nowait()
             except queue.Empty:
                 await asyncio.sleep(.02)
                 continue
             if cancelled.is_set():
                 break
             if (not ok or not gate.complete_final(sealed, transcript)):
-                gate.reject_final(sealed)
-                _emit(emit, "No clear final conversation turn. Repeat or type; no task authorized." if continuous
-                      else "No clear final held command. Hold again or type; no task authorized.")
+                if gate.reject_final(sealed):
+                    category=reason if not ok else "turn_validation"
+                    _emit(emit, "VOICE-ASR: "+command_recognition_message(category)
+                          +" Repeat the addressed turn or type; no task authorized.")
                 break
             # Gate is checked again immediately before the nonblocking
             # controller handoff. Controller must also check on dispatch.

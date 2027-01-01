@@ -20,10 +20,14 @@ def strip_wake(transcript,wake):
     """Require independent full final ASR to agree on exact leading wake."""
     if type(transcript) is not str or type(wake) is not str or wake not in WAKE_WORDS:
         return None
-    match=re.fullmatch(re.escape(wake)+r"[, :]+([^\r\n]+)",transcript,re.I)
+    # A full stop followed by a space is valid transcript sentence
+    # punctuation after the same exact addressed word, not a missing wake.
+    # Do not accept a bare wake, a different wake, or a prefix substring.
+    match=re.fullmatch(re.escape(wake)+r"(?:[, :]+|\. +)([^\r\n]+)",transcript,re.I)
     if match is None:return None
     command=match.group(1).strip()
-    return command if command and command.isprintable() else None
+    from .voice_activity import has_review_words
+    return command if command and command.isprintable() and any(c.isalnum() for c in command) and has_review_words(command) else None
 
 
 def _validate_local_model_tree(path):

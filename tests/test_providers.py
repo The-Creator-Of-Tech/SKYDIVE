@@ -127,6 +127,15 @@ class TransportBoundaryTests(unittest.TestCase):
         self.assertEqual(request.get_header("X-goog-api-key"),"unit-test-only")
         self.assertIsNone(request.get_header("Authorization"))
         self.assertNotIn("unit-test-only",request.full_url)
+    def test_malformed_outer_json_has_fixed_safe_category(self):
+        from unittest.mock import MagicMock
+        from skydive_assist.providers import request_json, GEMINI_URL, ProviderResponseJSONRejected
+        opener=MagicMock();opener.open.return_value.__enter__.return_value.read.return_value=b'NOT-JSON PRIVATE-CONTENT'
+        with patch("skydive_assist.providers.build_opener",return_value=opener), self.assertRaises(ProviderResponseJSONRejected) as err:
+            request_json(GEMINI_URL+"gemini-test:generateContent",{},"synthetic-key")
+        self.assertNotIn("PRIVATE-CONTENT",str(err.exception))
+        opener.open.assert_called_once()
+
     def test_invalid_destination_rejects_key_before_network(self):
         from skydive_assist.providers import request_json
         with patch("skydive_assist.providers.build_opener") as opener:
