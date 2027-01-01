@@ -294,6 +294,44 @@ def _filename(name):
             and _validated_filename(name[:-4])==name)
 
 
+def _filename_mentions(text):
+    """One admitted extension spelling, independent of the provider."""
+    return _norm(_addressed_text(text)).replace(" dot txt",".txt")
+
+
+def _leaf_turn(text,context):
+    """Latest explicit filename mention wins; never scan a blended history."""
+    for turn in (text,*reversed(context)):
+        if cancels_output(turn):return None
+        spoken=_filename_mentions(turn)
+        if re.search(r"\.txt\b",spoken):return spoken
+    return None
+
+
+def _leaf_matches(leaf,text,context):
+    spoken=_leaf_turn(text,context)
+    if not spoken or not _filename(leaf) or len(re.findall(r"\.txt\b",spoken))!=1:return False
+    # Unrelated negative criteria (e.g. 'no recommendation ... and save')
+    # may be valid; only negative/alternative filename wording is ambiguous.
+    saves=list(re.finditer(r"\b(?:save|write|export|store)\b|सेव|सहेज|लिखो",spoken))
+    before_leaf=[m for m in saves if m.end()<spoken.index(".txt")]
+    clause=spoken[before_leaf[-1].start():] if before_leaf else spoken
+    if re.search(r"\b(?:not|except|rather|without|nahi|nahin|or|ya)\b|नहीं|मत",clause):return False
+    candidate=_norm(leaf)
+    # Preserve the whole leaf rather than a substring of a longer corrected
+    # name. Explicit app/path qualifiers are checked separately before review.
+    match=re.search(r"(?<![\w./\\:-])"+re.escape(candidate)+r"(?![\w./\\:-])",spoken)
+    if match is None:return False
+    prefix=spoken[:match.start()].rstrip(" \t\"'")
+    # Strong explicit introducers own the entire remaining leaf phrase.
+    # E.g. 'as Annual report New.txt' cannot authorize only 'New.txt'.
+    strong=list(re.finditer(r"\b(?:as|named|called|filename|to|into)\s+(?:[\"']\s*)?",spoken[:match.end()]))
+    if before_leaf:strong=[m for m in strong if m.start()>=before_leaf[-1].start()]
+    if strong and strong[-1].end()!=match.start():return False
+    if not prefix:return True
+    return bool(re.search(r"(?:^|\s)(?:as|to|into|named|called|filename|file|report|summary|banao|bana|save|write|likho|likh|hai|name|aur|and|then|phir)\s*$|(?:नाम|फ़ाइल|फाइल|बनाओ|सेव|लिखो)\s*$",prefix))
+
+
 _MISSING=frozenset({"topic","constraints","criteria","destination","filename","scope","clarification"})
 _SAVE_KINDS=frozenset({"research_report","subject_report","save_direct","save_combined","save_notepad"})
 _LOCAL_LEAF_KINDS=_SAVE_KINDS
@@ -918,13 +956,12 @@ def _decode(response,caps,*,previous=None,transcript="",context=(),strict_schema
                 if draft is not None and draft.constraints:original+="; "+"; ".join(draft.constraints)
                 if not preserves_recognized_requirements(original,criteria,requirements):raise ValueError
             if obj["status"]=="needs_filename" and len(built)==len(obj["steps"])-1:
-                if draft is None or not draft.output_requested or not _missing_leaf_step(candidate,caps):raise ValueError
+                if draft is None or not draft.output_requested or not _missing_leaf_step(candidate,caps) or _leaf_turn(transcript,context) is not None or cancels_output(transcript):raise ValueError
             else:
                 _step_command(candidate,caps)
-                if caps.local_filename_choice and candidate.kind in _LOCAL_LEAF_KINDS:
+                if candidate.kind in _LOCAL_LEAF_KINDS:
                     leaf=candidate.argument.split("\n")[-1]
-                    spoken=" ".join(_norm(text).replace(" dot txt",".txt") for text in (*context,transcript))
-                    if _norm(leaf) not in spoken:raise ValueError
+                    if not _leaf_matches(leaf,transcript,context):raise ValueError
             if draft is not None and len(obj["steps"])==1 and not _draft_step_matches(draft,candidate,obj["status"],transcript):raise ValueError
             built.append(candidate)
         plan=SemanticPlan(obj["status"],obj["goal"],tuple(built),"",draft)
@@ -939,8 +976,7 @@ def _decode(response,caps,*,previous=None,transcript="",context=(),strict_schema
                 if cancels_output(transcript) or not (_explicit_output_request(transcript) or (draft is not None and draft.output_requested)):
                     raise ValueError
                 if not missing_filename:
-                    spoken=" ".join(_norm(text).replace(" dot txt",".txt") for text in (*context,transcript))
-                    if _norm(built[-1].argument) not in spoken:raise ValueError
+                    if not _leaf_matches(built[-1].argument,transcript,context):raise ValueError
             if draft is not None and not (_selected_plan_matches(plan,caps,missing_filename=missing_filename) if caps.selected_sequence else _draft_sequence_matches(draft,tuple(built),missing_filename=missing_filename)):raise ValueError
         return plan
     except (ValueError,TypeError,KeyError,AttributeError,IndexError,Rejected):

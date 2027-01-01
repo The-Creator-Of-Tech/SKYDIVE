@@ -32,6 +32,23 @@ class SemanticIntentTests(unittest.TestCase):
         self.assertIsNone(canonical_command(plan,CAPS))
         self.assertIn("filename",plan.clarification)
         self.assertEqual(json.loads(transport.call_args.args[1]["contents"][0]["parts"][0]["text"])["previous_context"],["Find free beginner networking courses"])
+    def test_latest_explicit_filename_cannot_be_replaced_or_defaulted(self):
+        from tests.test_semantic_pending import data,draft
+        for kind in ("save_notepad","save_direct"):
+            caps=replace(CAPS,operations=(kind,),apps=("notepad",),local_filename_choice=True)
+            old=("Save report as Old.txt",)
+            for utterance in ("Actually save it as New.txt","Save it as New Old.txt","Save report as Annual report Old.txt","Save it as New.txt or Old.txt","Not Old.txt"):
+                with self.subTest(kind=kind,utterance=utterance),self.assertRaises(Rejected):
+                    self.provider(utterance,ready(step(kind,"Old.txt")),caps=caps,context=old)
+            plan,_=self.provider("Actually save it as New.txt",ready(step(kind,"New.txt")),caps=caps,context=old)
+            self.assertEqual(plan.steps[0].argument,"New.txt")
+            plan,_=self.provider("Save it",ready(step(kind,"New.txt")),caps=caps,context=(*old,"Actually save it as New.txt"))
+            self.assertEqual(plan.steps[0].argument,"New.txt")
+            with self.assertRaises(Rejected):self.provider("Save it",ready(step(kind,"Old.txt")),caps=caps,context=(*old,"Actually save it as New.txt"))
+            with self.assertRaises(Rejected):self.provider("Save it",ready(step(kind,"Old.txt")),caps=caps,context=(*old,"Don't save it"))
+            with self.assertRaises(Rejected):
+                self.provider("Save the summary as New.txt",data("needs_filename",draft(topic="summary",constraints=(),criteria=(),output=True,missing=("filename",)),(step(kind),)),caps=caps)
+
     def test_subject_plan_maps_to_actual_scoped_native_admission(self):
         scope=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com","example.org"),allow_provider_frames=True,
             direct_file_save=True,output_folder=r"C:\Users\Fixture\Research",workspace_identity="fixture",allow_compound_research=True,
