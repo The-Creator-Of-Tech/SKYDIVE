@@ -39,6 +39,7 @@ class ConcurrentDesktopController(DesktopController):
         self.agent_voice_task_ticket=None
         self.agent_voice_receipt_ticket=None
         self.agent_voice_history=None
+        self.agent_voice_ledger=()
         self.agent_voice_deadline=0.
         self.agent_voice_vision=None
         self.agent_voice_vision_draining=None
@@ -892,17 +893,44 @@ class ConcurrentDesktopController(DesktopController):
         previous=getattr(self,"agent_voice_history",None)
         if previous is not None and previous[1].status=="pending":
             from .agent_voice_intent import VoiceTaskContext
-            self.agent_voice_history=(previous[0],VoiceTaskContext(previous[1].objective,"unverified"))
+            aborted=VoiceTaskContext(previous[1].objective,"unverified")
+            ledger=getattr(self,"agent_voice_ledger",())
+            if ledger and previous[0] is getattr(self,"agent_voice_binding",None):
+                self._record_agent_voice_context(previous[0],ledger[-1][0],aborted)
+            else:
+                self.agent_voice_history=(previous[0],aborted)
         if end:
             self.agent_voice_binding=None
             self.agent_voice_context=()
             self.agent_voice_seen=-1
             self.agent_voice_history=None
+            self.agent_voice_ledger=()
             self.agent_voice_deadline=0.
 
     def _agent_voice_prior(self,binding):
         entry=getattr(self,"agent_voice_history",None)
         return entry[1] if entry is not None and entry[0] is binding else None
+
+    def _record_agent_voice_context(self,binding,revision,context):
+        """UI-owned bounded history; never accept records for a revoked scope."""
+        from .agent_voice_intent import advance_voice_history
+        if binding is None or binding is not getattr(self,"agent_voice_binding",None):
+            return False
+        try:
+            self.agent_voice_ledger=advance_voice_history(
+                getattr(self,"agent_voice_ledger",()),revision,context)
+        except Rejected:
+            return False
+        self.agent_voice_history=(binding,context)
+        return True
+
+    def _agent_voice_projection(self,binding):
+        from .agent_voice_intent import VoiceTaskHistory
+        prior=self._agent_voice_prior(binding)
+        ledger=getattr(self,"agent_voice_ledger",())
+        if prior is not None and len(ledger)>1 and ledger[-1][1] is prior:
+            return VoiceTaskHistory(ledger)
+        return prior
 
     def _accept_agent_voice_result(self,entry):
         ticket,status,receipt=entry
@@ -929,7 +957,8 @@ class ConcurrentDesktopController(DesktopController):
                         else " Overall requested goal not independently verified."))
             spoken=(ReceiptSpeechStatus.COMPLETED_VERIFIED if fields["independently_verified_goal"] else
                     ReceiptSpeechStatus.VERIFIED_STEPS if fields["verified_steps"] else ReceiptSpeechStatus.FAILED)
-        self.agent_voice_history=(binding,previous)
+        if not self._record_agent_voice_context(binding,dto.revision,previous):
+            return False
         self._display("idle",message)
         self._remember(message)
         lock=getattr(self,"local_receipt_lock",None)
@@ -972,6 +1001,7 @@ class ConcurrentDesktopController(DesktopController):
         self.agent_voice_seen=dto.revision
         context=getattr(self,"agent_voice_context",())
         prior=self._agent_voice_prior(binding)
+        projection=self._agent_voice_projection(binding)
         visual=getattr(self,"agent_voice_vision",None)
         visual_context=bool(visual is not None and visual.context_available)
         def run(cancel,generation):
@@ -981,7 +1011,7 @@ class ConcurrentDesktopController(DesktopController):
                         and self._agent_voice_current(pending,binding,gate))
             if not current():
                 return False
-            route=classify_voice_intent(dto.transcript,context=context,prior_task=prior,
+            route=classify_voice_intent(dto.transcript,context=context,prior_task=projection,
                 visual_context=bool(visual_context and visual is not None and visual.context_available),
                 remote_consent=True,guard_ok=current)
             if current():
@@ -1028,10 +1058,10 @@ class ConcurrentDesktopController(DesktopController):
             panel.question.set(dto.transcript)
             options={"expected_voice_revision":revision,"consent_guard":current}
             if prior is not None:
-                options["voice_context"]=prior
+                options["voice_context"]=self._agent_voice_projection(binding)
             if panel.ask(**options) is True and self._agent_voice_current(pending,binding,gate):
-                self.agent_voice_history=(binding,VoiceTaskContext(dto.transcript,"pending"))
-                self.agent_voice_receipt_ticket=self.agent_voice_task_ticket
+                if self._record_agent_voice_context(binding,dto.revision,VoiceTaskContext(dto.transcript,"pending")):
+                    self.agent_voice_receipt_ticket=self.agent_voice_task_ticket
         finally:
             self.agent_voice_task_guard=None
             self.agent_voice_task_ticket=None
@@ -1867,7 +1897,7 @@ class ConcurrentDesktopController(DesktopController):
         labels="\n".join(i.label for i in binding[1])
         disclosure=("Talk with Aero and ask it to inspect or navigate these locally reviewed windows:\n"
                     +labels+"\n\nOnly deliberate audio goes to Gemini Live and independent speech recognition. "
-                    "The exact transcript and up to four earlier addressed turns plus a prior approved objective and content-free verified receipt may go to Gemini for text routing. "
+                    "The exact transcript and up to four earlier addressed turns plus up to four prior approved objectives and content-free verified receipts may go to Gemini for text routing. This history is held only in memory during the scoped session. "
                     "A proposed desktop task opens the existing local review of its exact goal, historical prior task context, approved windows and provider images. "
                     "A fixed local Windows voice may speak the independently verified result status; the visible count and overall-goal proof remain authoritative. "
                     "No other apps, ambient instructions or unapproved sensitive operations gain authority. "

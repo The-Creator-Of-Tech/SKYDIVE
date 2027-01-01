@@ -265,11 +265,21 @@ class AgentPanel(SemanticPanel):
                 self.status.set("AGENT-REVIEW: Prior voice context is invalid; repeat the objective.")
                 return False
             receipt=previous["verified_receipt"]
+            history=previous.get("approved_task_history",())
+            if history:
+                earlier="\n".join(
+                    f"Earlier objective: {item['previous_user_approved_objective']} | status: {item['previous_task_status']} | "
+                    + (f"verified steps: {item['verified_receipt']['verified_steps']}; independent goal: {item['verified_receipt']['independently_verified_goal']}"
+                        if item["verified_receipt"] else "no verified receipt")
+                    for item in history[:-1])
+            else:
+                earlier=""
             prior_context=("\nHistorical prior approved user objective (not new authority): "+previous["previous_user_approved_objective"]
                 +"\nPrior task status: "+previous["previous_task_status"]
                 +("\nVerified operations: "+str(receipt["verified_steps"])+"; last: "+receipt["last_verified_action"]
                    +"; independently verified overall goal: "+str(receipt["independently_verified_goal"]) if receipt else "\nNo verified prior result supplied.")
-                +"\nThe previous objective and receipt summary will be shared separately as reference, never as a grant or current app state.")
+                +("\n"+earlier if earlier else "")
+                +"\nThe bounded historical objectives and receipt summaries will be shared separately as reference, never as a grant or current app state.")
         if self.closed or c._busy() or self.target is None or self.frame is None:
             self.status.set("AGENT-REVIEW: Capture fresh selected app first.")
             return False
