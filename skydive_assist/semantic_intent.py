@@ -882,9 +882,13 @@ def _missing_leaf_sequence(plan,caps):
 
 
 def _decode(response,caps,*,previous=None,transcript="",context=(),strict_schema=None):
+    # Fixed local stage labels only. Never surface response content, raw
+    # exceptions, provider metadata or user text in rejection diagnostics.
+    stage="CANDIDATE: incomplete or unexpected provider candidate"
     try:
         candidates=response["candidates"]
         if type(candidates) is not list or len(candidates)!=1 or candidates[0]["finishReason"]!="STOP":raise ValueError
+        stage="PARTS: unexpected provider content shape"
         parts=candidates[0]["content"]["parts"]
         if type(parts) is not list or not 1<=len(parts)<=16:raise ValueError
         pieces=[]
@@ -893,10 +897,13 @@ def _decode(response,caps,*,previous=None,transcript="",context=(),strict_schema
                     type(part.get("text")) is not str or ("thought" in part and type(part["thought"]) is not bool)):
                 raise ValueError
             if not part.get("thought",False):pieces.append(part["text"])
+        stage="JSON: invalid or oversized final JSON"
         raw="".join(pieces)
         if not raw or len(raw)>10000:raise ValueError
         obj=json.loads(raw,object_pairs_hook=_unique_object)
+        stage="SCHEMA: final JSON does not match the exact response schema"
         if strict_schema is not None and not matches_semantic_schema(obj,strict_schema):raise ValueError
+        stage="LOCAL: proposal failed independent local plan validation"
         if (type(obj) is not dict or set(obj) not in ({"status","goal","steps","clarification"},{"status","goal","steps","clarification","draft"}) or
                 obj["status"] not in ("ready","clarify","unsupported","needs_filename") or not _plain(obj["goal"],350) or
                 not _plain(obj["clarification"],400,empty=True) or type(obj["steps"]) is not list or len(obj["steps"])>(10 if caps.selected_sequence else 5 if caps.sequence_enabled else 4)):raise ValueError
@@ -981,7 +988,7 @@ def _decode(response,caps,*,previous=None,transcript="",context=(),strict_schema
             if draft is not None and not (_selected_plan_matches(plan,caps,missing_filename=missing_filename) if caps.selected_sequence else _draft_sequence_matches(draft,tuple(built),missing_filename=missing_filename)):raise ValueError
         return plan
     except (ValueError,TypeError,KeyError,AttributeError,IndexError,Rejected):
-        raise Rejected("Gemini did not return a valid bounded semantic plan.") from None
+        raise Rejected("SEMANTIC-PLAN/"+stage+". No plan authorized.") from None
 
 
 def propose_semantic_intent(transcript,capabilities,*,context=(),pending=None,remote_consent=False,

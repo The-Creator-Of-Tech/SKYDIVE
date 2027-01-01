@@ -94,6 +94,26 @@ class SemanticIntentTests(unittest.TestCase):
                 self.assertIn(expected,str(err.exception));self.assertIn("No plan authorized",str(err.exception))
                 self.assertNotIn("PRIVATE-RAW",str(err.exception));transport.assert_called_once()
 
+    def test_rejection_stage_only_no_raw_provider_content(self):
+        from skydive_assist.semantic_intent import _decode
+        from skydive_assist.semantic_schema import semantic_response_schema
+        schema=semantic_response_schema(CAPS.operations)
+        cases=(
+            ({"candidates":[{"finishReason":"PRIVATE-RAW"}]}, "CANDIDATE", None),
+            ({"candidates":[{"finishReason":"STOP","content":{"parts":[{"toolCall":"PRIVATE-RAW"}]}}]}, "PARTS", None),
+            ({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"PRIVATE-RAW"}]}}]}, "JSON", None),
+            ({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":'{"status":"ready","status":"PRIVATE-RAW"}'}]}}]}, "JSON", None),
+            (response({"status":"PRIVATE-RAW"}), "SCHEMA", schema),
+            (response(ready(step("search","secret token 123456"))), "LOCAL", None),
+        )
+        for wire,stage,contract in cases:
+            with self.subTest(stage=stage),self.assertRaises(Rejected) as err:
+                _decode(wire,CAPS,transcript="Find ocean facts",strict_schema=contract)
+            self.assertIn("SEMANTIC-PLAN/"+stage+":",str(err.exception))
+            self.assertIn("No plan authorized",str(err.exception))
+            self.assertNotIn("PRIVATE-RAW",str(err.exception))
+            self.assertNotIn("123456",str(err.exception))
+
     def test_private_input_never_reaches_transport(self):
         for utterance in ("मेरे फ़ोन का पासवर्ड","secret token 123456","10.0.0.1 log query","my company financial report"):
             with self.subTest(utterance=utterance):
