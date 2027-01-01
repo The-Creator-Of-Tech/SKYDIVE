@@ -210,8 +210,7 @@ class ConcurrentDesktopController(DesktopController):
 
     def submit(self,objective,*,expected_app=None,reviewed_proposal=None):
         if getattr(self,"control_session",None) is not None:
-            self._display("paused","Use deliberate Hold talk inside the active control session, or End control first.")
-            return False
+            return self._submit_typed_routine(objective) if reviewed_proposal is None and expected_app is None else False
         # A speech correction or cancellation during a task-scope dialog
         # invalidates the exact proposal before any lease may be opened.
         self.scope_voice_revision=(reviewed_proposal.voice_revision if reviewed_proposal else self.voice_revision)
@@ -223,6 +222,42 @@ class ConcurrentDesktopController(DesktopController):
         finally:
             self.scope_voice_revision=None
             self.scope_task_call=None
+
+    def _submit_typed_routine(self, objective):
+        from .local_interaction import parse_routine
+        from .live_guidance import LiveUserEvent
+        scope=self.control_session;gate=getattr(self,"command_turn",None);lease=getattr(self,"media_lease",None)
+        if (not getattr(scope,"selected_structural",False) or gate is None or not gate.local_clip_only or
+                parse_routine(objective) is None):
+            self._display("paused","During this scoped session, type exact local navigation requests only in a reviewed selected app, or use deliberate voice.")
+            return False
+        if (self._busy() or self.stop_requested or scope.remaining_seconds<=0 or
+                not self.coordinator.current(lease) or getattr(self,"control_final_pending",None) is not None or
+                self._current_semantic_objective(scope,gate) is not None):
+            self._display("paused","Wait for the existing turn or resolve the pending request first. No new action.")
+            return False
+        self._cancel_local_receipt()
+        self._drop_control_reply()
+        scope.revoke_command()
+        self._invalidate_scoped_frames()
+        self._clear_result_guide()
+        command=gate.accept_typed_routine(objective)
+        if command is None:
+            self._display("paused","Wait for the active voice capture to finish. No typed action authorized.")
+            return False
+        self._on_user_event(lease,LiveUserEvent("onset"))
+        self.control_final_pending=(lease,command,self.voice_revision)
+        self._dispatch_control_final()
+        return True
+
+    @staticmethod
+    def _current_deliberate_turn(gate,dto):
+        from .local_interaction import TypedRoutineCommand
+        from .live_guidance import FinalVoiceCommand
+        if gate is None: return False
+        if type(dto) is TypedRoutineCommand:
+            return gate.valid_typed_routine(dto)
+        return type(dto) is FinalVoiceCommand and gate.valid_final(dto.revision,dto.transcript)
 
     def _new_cancel(self):
         return self.action_lease.cancel
@@ -1160,7 +1195,7 @@ class ConcurrentDesktopController(DesktopController):
                 or scope.remaining_seconds<=0 or lease is not self.media_lease
                 or not self.coordinator.current(lease) or self.stop_requested
                 or generation!=self.generation or self.cancel.is_set() or self.voice_revision!=revision
-                or gate is None or not gate.valid_final(dto.revision,dto.transcript)
+                or not self._current_deliberate_turn(gate,dto)
                 or type(result) is not ControlResult):
             if type(result) is ControlResult and result.reply_offer is not None:
                 scope.cancel_reply_offer(result.reply_offer)
@@ -1198,7 +1233,7 @@ class ConcurrentDesktopController(DesktopController):
         return (scope is not None and self.control_session is scope and self.control_runner is runner
                 and scope.remaining_seconds>0 and lease is self.media_lease and self.coordinator.current(lease)
                 and gate is self.command_turn and self.voice_revision==revision and gate is not None
-                and gate.valid_final(dto.revision,dto.transcript) and not self.stop_requested)
+                and self._current_deliberate_turn(gate,dto) and not self.stop_requested)
 
     def _remember_semantic_user_turn(self,transcript):
         from .semantic_intent import _plain
@@ -1402,7 +1437,10 @@ class ConcurrentDesktopController(DesktopController):
                 default="no",parent=self._dialog_parent())
         finally:self.semantic_reviewing=False
         if not approved or not current() or capabilities_for(scope)!=caps:
-            self._display("paused","Semantic proposal declined or revoked; no native action.")
+            reason=("Semantic proposal declined" if not approved else
+                    "Semantic proposal expired while awaiting review" if time.monotonic()-issued>45 else
+                    "Semantic proposal no longer matches the active session")
+            self._display("paused",reason+"; no native action.")
             self.scoped_completed_revision=dto.revision
             return
         self._remember_semantic_user_turn(dto.transcript)
@@ -1418,6 +1456,14 @@ class ConcurrentDesktopController(DesktopController):
         if not self._semantic_current(pending,scope,runner,gate):return
         self._invalidate_scoped_frames()
         self._clear_result_guide()
+        from .local_interaction import parse_routine
+        # The general local navigation lane is direct only for a sealed
+        # deliberate command in the already reviewed selected-app scope.
+        if (not dto.follow_up and getattr(scope,"selected_structural",False)
+                and parse_routine(dto.transcript) is not None
+                and self._current_semantic_objective(scope,gate) is None):
+            self._execute_control_final(pending)
+            return
         if not dto.follow_up and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True:
             from .semantic_intent import exact_local_request,cancels_output,cancel_pending_output,continues_read_only_without_output
             previous=self._current_semantic_objective(scope,gate)
@@ -1446,6 +1492,10 @@ class ConcurrentDesktopController(DesktopController):
         scope=self.control_session;runner=self.control_runner;gate=self.command_turn
         def current():return self._semantic_current(pending,scope,runner,gate)
         if not current():return
+        from .local_interaction import TypedRoutineCommand,parse_routine
+        if type(dto) is TypedRoutineCommand and (reviewed_entry is not None or
+                not getattr(scope,"selected_structural",False) or parse_routine(dto.transcript) is None):
+            return
         command_text=None;commands=None
         if reviewed_entry is not None:
             # One-use exact local approval receipt, not an arbitrary replacement
@@ -2070,8 +2120,9 @@ class ConcurrentDesktopController(DesktopController):
         deliberate=mode in {"command","control","agent-voice"}
         transcript=mode in {"transcript","audio","screen","command"}
         task_mode=mode in {"audio","screen","command"}
+        local_control_cap=1800 if mode=="control" and getattr(self,"control_session",None) is not None and not self.control_session.allow_live_frames else 300
         if (mode not in {"compat","transcript","audio","screen","command","control","agent-voice"} or type(seconds) is not int
-                or not 1<=seconds<=(120 if attached else 300) or attached and not available):
+                or not 1<=seconds<=(120 if attached else local_control_cap) or attached and not available):
             self._show_error("LIVE-SESSION: Invalid session duration or sharing mode.")
             return False
         # Separate explicit consent for input transcripts and any task sharing.
@@ -2096,8 +2147,12 @@ class ConcurrentDesktopController(DesktopController):
             self._show_error("Hands-free requires a locally selected extracted offline Vosk model; no microphone opened.")
             return False
         follow_up=bool(hands_free and not continuous and getattr(self.control_choices,"allow_followup_reply",False) is True)
-        command_gate=CommandTurn(final_capture=control or agent_voice,hands_free=hands_free,follow_up=follow_up,continuous=continuous) if deliberate else None
         control_scope=getattr(self,"control_session",None) if control else None
+        # Local addressed listening needs no idle Gemini Live connection.
+        # Explicit separate live-image scopes retain the reviewed Bidi path.
+        clip_only=bool(control_scope is not None and not control_scope.allow_live_frames)
+        command_gate=CommandTurn(final_capture=control or agent_voice,hands_free=hands_free,follow_up=follow_up,
+                                 continuous=continuous,local_clip_only=clip_only) if deliberate else None
         self._clear_agent_voice_turns(end=True)
         self.agent_voice_binding=binding if agent_voice else None
         if agent_voice:
@@ -2374,7 +2429,9 @@ class ConcurrentDesktopController(DesktopController):
         else:
             self.bar.set_media_activity(actual_phase,level,sample=sample)
         ready=not self._busy() and not canceled and not active
-        self.bar.set_interaction_allowed({"submit":ready,"capture":ready,"select":ready,
+        typed_ready=bool(active and not self._busy() and not canceled and gate is not None
+                         and getattr(gate,"local_clip_only",False) and self.control_session.selected_structural)
+        self.bar.set_interaction_allowed({"submit":ready or typed_ready,"capture":ready,"select":ready,
                                           "mic":True,"live":True,"guide":ready})
 
     def poll(self):

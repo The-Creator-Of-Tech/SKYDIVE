@@ -41,6 +41,19 @@ class LocalChoicesTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             standard_control_choices("unavailable",model_check=lambda _:False)
 
+    def test_explicit_long_standard_start_includes_only_reviewed_window_and_public_browser(self):
+        result=standard_control_choices(None,selected_label="Exact reviewed app",extended_local=True)
+        self.assertTrue(result.selected_structural and result.unified_control)
+        self.assertEqual((result.ttl_seconds,result.max_tasks,result.max_actions),(1800,20,64))
+        self.assertEqual(result.domains,("www.google.com",))
+        self.assertFalse(result.allow_live_scoped_frames or result.unified_live_browser_frames or result.unified_live_selected_frames)
+        self.assertIsNone(result.output_path)
+        self.assertIsNone(result.output_folder)
+        with self.assertRaises(Rejected):
+            self.choices(ttl="1800",extended_local_session=True)
+        with self.assertRaises(Rejected):
+            standard_control_choices(None,selected_label="",extended_local=True)
+
     def test_exact_scope_and_limits(self):
         result = self.choices()
         self.assertIs(type(result), ControlSessionChoices)
@@ -480,7 +493,7 @@ class ActualConsentModalTests(unittest.TestCase):
                 self.assertIs(choice,sentinel)
                 advanced.assert_called_once_with(self.root,selected_structural_label="Exact reviewed app")
             else:
-                self.assertEqual(choice,sentinel)
+                self.assertEqual(choice,standard_control_choices(None,selected_label="Exact reviewed app",extended_local=True))
                 advanced.assert_not_called()
 
     @staticmethod

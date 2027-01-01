@@ -77,13 +77,16 @@ class CommandTurn:
     ``next_wire``/``sent`` are exclusively transport-side; a queued message is
     not considered delivered until ``sent`` confirms the identical event.
     """
-    def __init__(self, clock=time.monotonic, *, final_capture=False, hands_free=False, follow_up=False, continuous=False):
+    def __init__(self, clock=time.monotonic, *, final_capture=False, hands_free=False, follow_up=False, continuous=False, local_clip_only=False):
         self._clock = clock
         self._lock = threading.RLock()
         if (type(final_capture) is not bool or type(hands_free) is not bool or type(follow_up) is not bool
                 or type(continuous) is not bool or (hands_free and not final_capture)
                 or (follow_up and not hands_free) or (continuous and (not hands_free or follow_up))):
             raise ValueError("Invalid deliberate capture mode.")
+        if type(local_clip_only) is not bool or (local_clip_only and (not final_capture or continuous)):
+            raise ValueError("Local addressed clips require final capture, not continuous conversation.")
+        self._local_clip_only = local_clip_only
         self._final_capture = final_capture
         self._hands_free = hands_free
         # Only explicit session setup may select continuous local VAD.
@@ -104,6 +107,7 @@ class CommandTurn:
         self._active_sealed = None
         self._final_token = None
         self._final_text = None
+        self._typed_text = None
         self._state = "idle"
         self._last_playback = float("-inf")
         self._playback_epoch = 0
@@ -118,6 +122,27 @@ class CommandTurn:
         self._last_text_end = None
         self._last_fragment = None
         self._claimed = False
+
+    @property
+    def local_clip_only(self):
+        return self._local_clip_only
+
+    def _seal_local_clip(self):
+        # This separate path has no Bidi transport. No sent-event receipts
+        # are fabricated. Only the exact locally completed clip is available
+        # for one current consented recognition request.
+        if (not self._local_clip_only or not self._reply_current()
+                or len(self._final_pcm)!=self._captured_samples*2
+                or not MIN_FINAL_PCM<=len(self._final_pcm)<=PCM_RATE*2*MAX_HOLD_SECONDS):
+            self._clear_final()
+            self._state="idle"
+            return False
+        self._final_token=object()
+        self._sealed=SealedCommandAudio(self._revision,self._final_token,
+            bytes(self._final_pcm),self._wake,self._follow_up_intent,self._follow_up_deadline)
+        self._final_pcm.clear()
+        self._state="review"
+        return True
 
     @property
     def failed(self):
@@ -377,6 +402,8 @@ class CommandTurn:
         self._final_pcm.extend(pcm)
         self._captured_samples = len(pcm)//2
         self._start = self._end = self._last_text_end = None
+        if self._local_clip_only:
+            return self._seal_local_clip()
         self._queue.append(CommandWireEvent(revision,"start"))
         # Bounded exact pre-captured PCM; no idle audio or partial speech
         # uploaded. Blocks are batched to 100ms for finite transmission.
@@ -418,6 +445,32 @@ class CommandTurn:
         self._active_sealed = None
         self._final_token = None
         self._final_text = None
+        self._typed_text = None
+
+    def accept_typed_routine(self, text):
+        """Exact local entry box submission sharing the current turn order.
+
+        No microphone capture or final voice token is fabricated. Only local
+        clip sessions can admit a separate explicit ordinary typed routine.
+        """
+        from .local_interaction import parse_routine, TypedRoutineCommand
+        with self._lock:
+            if (not self._local_clip_only or self._state not in {"idle","review"}
+                    or parse_routine(text) is None):
+                return None
+            self._revision+=1
+            self._clear_final()
+            self._state="review"
+            self._typed_text=text
+            return TypedRoutineCommand(self._revision,text)
+
+    def valid_typed_routine(self, command):
+        from .local_interaction import TypedRoutineCommand
+        with self._lock:
+            return (type(command) is TypedRoutineCommand and self._local_clip_only and
+                    self._state=="review" and command.revision==self._revision and
+                    self._typed_text is not None and command.transcript==self._typed_text and
+                    command.follow_up is False and command.local_intent is None)
 
     def _fail(self):
         self._clear_final()
@@ -446,7 +499,8 @@ class CommandTurn:
             self._captured_samples = 0
             self._start = self._end = self._last_text_end = None
             self._claimed = False
-            self._queue.append(CommandWireEvent(self._revision, "start"))
+            if not self._local_clip_only:
+                self._queue.append(CommandWireEvent(self._revision, "start"))
             return self._revision
 
     def release(self, revision):
@@ -457,6 +511,8 @@ class CommandTurn:
             if self._clock() - self._captured_at > MAX_HOLD_SECONDS:
                 self._fail()
                 return False
+            if self._local_clip_only:
+                return self._seal_local_clip()
             self._state = "draining"
             self._queue.append(CommandWireEvent(revision, "end"))
             return True
@@ -528,11 +584,14 @@ class CommandTurn:
             self._captured_samples += PCM_BYTES//2
             if self._final_capture:
                 self._final_pcm.extend(pcm)
-            self._queue.append(CommandWireEvent(self._revision, "audio", pcm))
+            if not self._local_clip_only:
+                self._queue.append(CommandWireEvent(self._revision, "audio", pcm))
 
     def next_wire(self):
         """Retrieve one held capture event; never overlap transport delivery."""
         with self._lock:
+            if self._local_clip_only:
+                return None
             if self._state=="draining" and not self._reply_current():
                 self.close()
             if self._state == "held" and self._clock() - self._captured_at > MAX_HOLD_SECONDS:
@@ -545,6 +604,8 @@ class CommandTurn:
     def sent(self, event):
         """Record exact successfully submitted event. Any unexpected order fails."""
         with self._lock:
+            if self._local_clip_only:
+                return False
             if self._state=="draining" and not self._reply_current():
                 self.close()
             if self._state in {"failed", "closed"}:

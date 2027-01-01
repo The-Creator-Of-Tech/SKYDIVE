@@ -478,10 +478,9 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
             seen.add(runtime)
             if element.CurrentProcessId != self.identity.pid or sem._uia_bool(element.CurrentIsPassword):
                 raise Rejected("Native navigation crossed identity or sensitive scope.")
-            handle = element.CurrentNativeWindowHandle
-            if type(handle) is not int or handle < 0 or (handle and (
-                not native.native.IsWindow(handle) or sem.checks._owner_pid(handle) != self.identity.pid
-                or native._Ancestor(handle, 2) != hwnd)):
+            handle = sem._verified_native_handle(element, allow_virtual=not is_root)
+            if handle and (not native.native.IsWindow(handle) or sem.checks._owner_pid(handle) != self.identity.pid
+                           or native._Ancestor(handle, 2) != hwnd):
                 raise Rejected("Native navigation element crossed window scope.")
             kind = element.CurrentControlType
             offscreen = sem._uia_bool(element.CurrentIsOffscreen)
@@ -523,7 +522,7 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
                 controls.append(control)
                 if uid in resolved:
                     raise Rejected("Ambiguous native control identity.")
-                resolved[uid] = (control, element, runtime, patterns)
+                resolved[uid] = (control, element, runtime, patterns, handle)
             child = walker.GetFirstChildElement(element)
             while child:
                 visit(child, depth + 1)
@@ -542,7 +541,7 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
                 raise Rejected("Native navigation observation became stale.")
             if action.control_id not in resolved:
                 raise Rejected("Native navigation control disappeared.")
-            control, element, runtime, patterns = resolved[action.control_id]
+            control, element, runtime, patterns, observed_handle = resolved[action.control_id]
             if not known:
                 # No model-provided control can promote an unfamiliar app
                 # beyond its pinned local reviewed capability.
@@ -561,8 +560,8 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
                     or _ROLES.get(element.CurrentControlType) != control.role
                     or _navigation_label(element,element.CurrentControlType,self.identity,walker,known) != control.name):
                     raise Rejected("Native navigation control changed.")
-                native_handle = element.CurrentNativeWindowHandle
-                if type(native_handle) is not int or native_handle < 0 or (native_handle and (
+                native_handle = sem._verified_native_handle(element, allow_virtual=True)
+                if native_handle != observed_handle or (native_handle and (
                     not native.native.IsWindow(native_handle) or sem.checks._owner_pid(native_handle) != self.identity.pid
                     or native._Ancestor(native_handle,2) != hwnd)):
                     raise Rejected("Native navigation control window changed.")

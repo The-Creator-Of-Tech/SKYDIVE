@@ -16,6 +16,7 @@ from .agent_session import (AgentSession, GoalCheck, NextAction, PolicyBroker,
                             MAX_APPROVAL_AGE, MAX_AGE)
 from .control_session import ControlSession, _norm, _contains_literal, selected_structural_kinds
 from .control_runner import ControlResult
+from .local_interaction import parse_routine, resolve_routine
 from .session import Rejected
 from .semantic_guidance import explain_semantic, SemanticExplanation
 from .retained_comparison import compare_retained
@@ -296,7 +297,11 @@ class StructuralControlRunner:
             return self._compare_retained_current(command,cancel,guard_ok=guard_ok,emit=emit)
         if command.read_only:
             return self._explain_current(command,cancel,guard_ok=guard_ok,emit=emit)
-        self._used = True
+        # A literal routine is resolved locally from actual reviewed UIA
+        # state. This path cannot create scope or bypass the existing broker.
+        local_intent = parse_routine(command.transcript) if self.planner is plan_step else None
+        # Pure local admission failures must not consume the approved
+        # preview. Only after preflight succeeds may the native lane be used.
         allowed = selected_structural_kinds(command)
         if not allowed:
             raise Rejected("Command does not explicitly authorize a supported structural operation.")
@@ -312,9 +317,21 @@ class StructuralControlRunner:
                 raise Rejected("No unique unselected exact safe visible named tab in the reviewed app. No operation.")
             selected_tab=tabs[0]
         seconds = int(self.scope.remaining_seconds)
-        steps = min(1 if selected_tab is not None else 8, self.scope.remaining_actions)
+        steps = min(1 if selected_tab is not None or local_intent is not None else 8, self.scope.remaining_actions)
         if seconds < 1 or steps < 1:
             raise Rejected("Selected structural scope expired or exhausted.")
+        if local_intent is not None:
+            # This is an *admission-only* check against the prior reviewed
+            # snapshot. It cannot observe, reserve, focus or dispatch.
+            # If it is ambiguous, the user can give a new explicit command.
+            # Any subsequent dispatch still requires an independently fresh
+            # matching observation and the full broker/cancellation checks.
+            preflight=AgentSession(self.target.identity, command.transcript,
+                command.epoch,time.monotonic(),seconds,steps,allowed_ops=allowed,
+                goal=GoalCheck(selected_tab.id,"selected",True) if selected_tab is not None else None,
+                allowed_control_ids=(selected_tab.id,) if selected_tab is not None else None)
+            resolve_routine(local_intent,preflight,self.reviewed)
+        self._used = True
         def guard():
             try:
                 return (not self._closed and not cancel.is_set() and self.scope.current(command)
@@ -354,7 +371,12 @@ class StructuralControlRunner:
                     if not same_observation(frame, self.reviewed) or frame.png != self.reviewed.png:
                         raise Rejected("Reviewed selected-app image changed; no provider transfer.")
                     first = False
-                proposal = self.planner(session, frame, **kwargs)
+                if local_intent is not None:
+                    # Exact one-action request, unique current eligible
+                    # control, no remote model call and no fallback on doubt.
+                    proposal = resolve_routine(local_intent, session, frame)
+                else:
+                    proposal = self.planner(session, frame, **kwargs)
                 if not guard() or type(proposal) is not NextAction:
                     raise Rejected("Invalid or stale selected structural proposal.")
                 if proposal.kind not in ("done", "guide"):
@@ -392,6 +414,8 @@ class StructuralControlRunner:
                 self._used = False
             if selected_tab is not None and receipt[-1].independently_verified_goal and verified==["select"]:
                 return ControlResult(tuple(verified), "Exact requested safe visible tab selection independently verified.")
+            if local_intent is not None and verified==[local_intent.kind]:
+                return ControlResult(tuple(verified), "Requested local "+local_intent.kind+" independently verified. Ready for the next deliberate command.")
             return ControlResult(tuple(verified), "Selected app operations recorded; final objective needs review.")
         finally:
             timer.cancel()

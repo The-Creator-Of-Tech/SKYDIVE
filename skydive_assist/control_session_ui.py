@@ -128,7 +128,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   unified_live_browser_frames=False, unified_live_selected_frames=False,
                   allow_retained_comparison=False, allow_compound_research=False,
                   allow_compound_comparison=False, allow_semantic_intent=False, allow_subject_comparison=False,
-                  browser_engine="chrome"):
+                  browser_engine="chrome",extended_local_session=False):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
@@ -249,7 +249,16 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
     else:
         output_path = None
         output_folder = None
-    return ControlSessionChoices(output_path, _bounded_int(ttl, 1, 300),
+    # Longer explicit consent is only for ordinary local-clip navigation
+    # and public search. It never extends live screen/audio streaming, file
+    # output, followup slots, or other newly inferred capabilities.
+    if type(extended_local_session) is not bool or (extended_local_session and
+            (allow_live_scoped_frames or unified_live_browser_frames or unified_live_selected_frames
+             or notepad or output_path is not None or output_folder is not None or direct_file_save
+             or selected_structural_direct_save or selected_structural_pair or selected_structural_set
+             or allow_followup_reply or allow_compound_research or allow_retained_comparison)):
+        raise Rejected("Extended local session is limited to ordinary selected-window navigation and isolated public browsing.")
+    return ControlSessionChoices(output_path, _bounded_int(ttl, 1, 1800 if extended_local_session else 300),
                                  _bounded_int(commands, 1, 20),
                                  _bounded_int(actions, 1, 64),
                                  frames and (chrome or selected_structural), voice, selected, domains,
@@ -298,23 +307,33 @@ def _default_wake_model_candidate(resolver=None, check=_model_dir):
         return None
 
 
-def standard_control_choices(model_path=None, *, model_check=_model_dir):
+def standard_control_choices(model_path=None, *, model_check=_model_dir, selected_label=None, extended_local=False):
     """Exact small scope explicitly described in the standard Start dialog.
 
     This is choices data only: no local authority, capture, voice, or native
     activity occurs until the existing controller validates a local Start.
     """
-    return build_choices(output_path=None, ttl="300", commands="8", actions="24",
+    selected=selected_label is not None
+    if selected and not _eligible_label(selected_label):
+        raise Rejected("Selected window needs a fresh exact local review.")
+    return build_choices(output_path=None, ttl="1800" if extended_local is True else "300",
+                         commands="20" if extended_local is True else "8",
+                         actions="64" if extended_local is True else "24",
                          voice=True, frames=True, chrome=True, notepad=False,
                          hosts="www.google.com", browser_engine="edge",
                          allow_hands_free=model_path is not None,
                          hands_free_model_path=model_path, model_check=model_check,
-                         allow_semantic_intent=True)
+                         allow_semantic_intent=True,selected_structural=selected,
+                         selected_structural_label=selected_label,unified_control=selected,
+                         unified_selected_frames=selected,unified_browser_frames=selected,
+                         extended_local_session=extended_local)
 
 
 def review_standard_control_session(parent, **advanced_scope):
     """One visible local consent to the narrow, explicit Talk & Act scope."""
     model_path = _default_wake_model_candidate()
+    selected_label=advanced_scope.get("selected_structural_label")
+    if not _eligible_label(selected_label): selected_label=None
     dialog=tk.Toplevel(parent)
     dialog.withdraw()
     dialog.title("Start Talk & Act")
@@ -323,14 +342,16 @@ def review_standard_control_session(parent, **advanced_scope):
     body.pack(fill="both",expand=True)
     width=max(240,min(450,parent.winfo_screenwidth()-80))
     ttk.Label(body,text="Start Talk & Act",font=("Segoe UI",15,"bold")).pack(anchor="w")
-    wake=("Say Aero or Cloudy before each request. Nearby voices can match; this is not speaker authentication. The local wake detector sends matched speech clips to Gemini."
+    wake=("Say Aero or Cloudy before each request. Nearby voices can match; this is not speaker authentication. The local wake detector sends matched speech clips to Gemini for individual recognition requests. No idle Live socket is needed."
           if model_path is not None else
           "Hold the talk button to speak. No bundled wake model is available. Only held microphone audio is sent to Gemini.")
     for text in (
-        "This session can search Google in a new isolated Microsoft Edge window without your personal browser profile. Only www.google.com is approved; other sites, selected apps, files and Notepad require Advanced.",
+        "One session: isolated Microsoft Edge for Google search (www.google.com only). "+(
+            "Also the exact previously reviewed window "+selected_label+". Direct ordinary local scroll and named tab commands can use voice or text. Say the exact approved app/window to switch." if selected_label else
+            "Select and review an ordinary app first for direct selected-window commands. Other sites, files and Notepad require separate scope."),
         wake,
-        "Allow task-specific images and visible text from the approved browser to go to Gemini. No whole-desktop or continuous screen sharing. Natural-language proposals may send your current request and up to six previous deliberate requests to Gemini; each proposed non-exact task needs local review.",
-        "No sign-in, passwords, purchases, sending, downloads, deletion or overwrite. Five minutes, eight requests and 24 operations maximum. Stop, emergency shortcut or human input can stop native work. Google quota/data terms apply."):
+        "Allow task-specific images and visible text from the expressly approved app/browser to go to Gemini. No whole-desktop or continuous screen sharing. Exact local routine commands resolve on-device. Natural-language proposals may send the current request and up to six previous deliberate requests; inferred or sensitive tasks retain review.",
+        "No sign-in, passwords, purchases, sending, downloads, deletion or overwrite. Up to 30 minutes, 20 requests and 64 operations, or Stop earlier. Only addressed clips are uploaded; no idle Live socket. Google quota/data terms apply."):
         ttk.Label(body,text=text,wraplength=width,justify="left").pack(anchor="w",fill="x",pady=(7,0))
     status=tk.StringVar(master=dialog,value="No microphone, screen sharing or control has started.")
     ttk.Label(body,textvariable=status,wraplength=width,justify="left").pack(anchor="w",fill="x",pady=(8,0))
@@ -357,7 +378,7 @@ def review_standard_control_session(parent, **advanced_scope):
             status.set("Start and Cancel must both be visible. Nothing started.")
             return
         try:
-            result=standard_control_choices(model_path)
+            result=standard_control_choices(model_path,selected_label=selected_label,extended_local=True)
         except Rejected as exc:
             status.set(str(exc))
             return
@@ -785,7 +806,7 @@ def review_control_session(parent, *, initial_directory=None,
     voice = tk.BooleanVar(master=dialog, value=False)
     ttk.Checkbutton(body, variable=voice,
         text="Allow my deliberate held-command microphone audio to Gemini").pack(anchor="w")
-    label("Each deliberate held audio turn is sent to the Gemini Live conversation and separately to a one-shot Gemini speech-to-text request over the exact sealed audio. Idle/ambient audio is not sent in held-command mode. Actual execution status is shown locally; voice replies are not proof of completed work.")
+    label("Each deliberate held audio turn is sent as one exact sealed clip to a Gemini speech-to-text request. If you separately opt into live app frames, the Live conversation also receives the addressed clip. Idle/ambient audio is not sent in held-command mode. Actual execution status is shown locally; voice replies are not proof of completed work.")
     frames_choice=ttk.Checkbutton(body, variable=frames,
         text="Allow fresh frames and visible text from the approved selected targets to Gemini")
     frames_choice.pack(anchor="w")
@@ -818,7 +839,7 @@ def review_control_session(parent, *, initial_directory=None,
     hands_free = tk.BooleanVar(master=dialog, value=False)
     ttk.Checkbutton(body, variable=hands_free,
         text="Allow hands-free microphone commands during this exact session").pack(anchor="w")
-    label("Off by default. After explicit start, this bounded mode locally processes microphone audio using voice activity detection and an installed extracted Vosk model. Begin every deliberate command with Aero or Cloudy. Only locally wake-matched candidate clips go to Gemini Live and a separate Gemini speech-to-text request; the provider transcript must also match the wake prefix before command processing. Unaddressed candidates are not uploaded. False activation is possible, nearby voices may be captured, and the prefix is not speaker authentication. Use in a private setting. The offline model is selected locally; no automatic download or model path upload. Playback and a quiet period block wake capture; this is not a guarantee of echo cancellation. Pause mic or Stop at any time; no background permission beyond this session.")
+    label("Off by default. After explicit start, this bounded mode locally processes microphone audio using voice activity detection and an installed extracted Vosk model. Begin every deliberate command with Aero or Cloudy. Only locally wake-matched candidate clips go to a Gemini speech-to-text request (and Gemini Live if separately authorized live frames are enabled); the provider transcript must also match the wake prefix before command processing. Unaddressed candidates are not uploaded. False activation is possible, nearby voices may be captured, and the prefix is not speaker authentication. Use in a private setting. The offline model is selected locally; no automatic download or model path upload. Playback and a quiet period block wake capture; this is not a guarantee of echo cancellation. Pause mic or Stop at any time; no background permission beyond this session.")
     bundled_candidate = _default_wake_model_candidate()
     model_path = tk.StringVar(master=dialog, value=bundled_candidate or "")
     model_caption = tk.StringVar(master=dialog, value=(
@@ -954,7 +975,6 @@ def review_control_session(parent, *, initial_directory=None,
         followup_reply.set(False);live_frames.set(False)
         status.set("Browser engine changed. Review the selected browser and renew its frame consent.")
     browser_engine.trace_add("write",engine_changed)
-
     selected = [None]
 
     def finish(value):

@@ -1758,6 +1758,54 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
         raise failure from None
 
 
+async def _addressed_audio_health(audio, gate, stop):
+    while not stop.is_set():
+        if audio.failed.is_set() or gate.failed:
+            raise _failure("command_capture","audio","Local command audio capture failed; session ended without new command authority.")
+        if gate.closed: return
+        await asyncio.sleep(.025)
+
+
+async def _run_addressed(gate, key, stop, emit, seconds, sd, meter, final_command,
+                         command_model, local_receipt=None, wake_model=None, user_event=None):
+    """One local mic session with independent finite addressed ASR requests.
+
+    No idle Live socket, no provider output or tool calls, no ambient
+    transmission. An ASR failure rejects its current utterance; it neither
+    auto-retries nor authorizes a task. The original session expiry remains.
+    """
+    deadline=time.monotonic()+seconds
+    capture=LocalWakeCapture(gate) if wake_model is not None else None
+    audio=_Audio(sd,stop,meter,gate,None,capture)
+    workers=[]
+    try:
+        if stop.is_set() or seconds<=0: return
+        audio.open()
+        if stop.is_set() or time.monotonic()>=deadline: return
+        _emit(emit,"Local microphone active: "+("wake-matched clips" if capture is not None else "hold-to-command clips")+
+              " use individual Gemini recognition requests. No idle upload or Live socket.")
+        workers=[asyncio.create_task(_addressed_audio_health(audio,gate,stop)),
+                 asyncio.create_task(_final_commands(gate,stop,emit,final_command,command_model,key,user_event=user_event)),
+                 asyncio.create_task(_stopper(stop,max(0.,deadline-time.monotonic())))]
+        if capture is not None:
+            workers.append(asyncio.create_task(_local_wake_turns(capture,gate,stop,wake_model,user_event,emit)))
+        if local_receipt is not None:
+            workers.append(asyncio.create_task(_local_receipts(audio,gate,stop,local_receipt,emit)))
+        done,_=await asyncio.wait(workers,return_when=asyncio.FIRST_COMPLETED)
+        for worker in done: worker.result()
+    finally:
+        # Revoke before audio cleanup or any late unary ASR result.
+        gate.close()
+        audio.close()
+        for worker in workers: worker.cancel()
+        if workers: await asyncio.gather(*workers,return_exceptions=True)
+    if not stop.is_set():
+        if time.monotonic()>=deadline:
+            _emit(emit,"Local command session time limit reached.")
+        else:
+            _emit(emit,"Local command session ended; no further command authorized.")
+
+
 async def _stopper(stop, seconds):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + seconds
@@ -1922,6 +1970,7 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
     stream opening may delay worker exit; an in-flight message cannot be
     recalled. Free-tier provider policies apply; no local recordings or logs.
     """
+    started=time.monotonic()
     try:
         if stop.is_set():
             _emit(emit, "Live guidance stopped.")
@@ -1967,6 +2016,10 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
             raise _failure("screen_scope","local","Selected-app Live frame consent must be explicit.")
         agent_vision=agent_voice_frames_consent is True
         hands_free_frames = hands_free_frames_consent is True or agent_vision
+        clip_only=bool(type(command_turn) is CommandTurn and command_turn.local_clip_only)
+        if clip_only and (not final_mode or continuous or hands_free_frames or any(x is not None for x in
+                (frame,frame_source,screen_guard,task_request,task_cancel,task_outcome)) or allow_paused_frames):
+            raise _failure("command_capture","local","Local clip session cannot share Live images or receive provider tool calls.")
         if hands_free_frames:
             if ((not handsfree and not agent_vision) or not final_mode or frame is not None or
                     not callable(frame_source) or not callable(screen_guard) or allow_paused_frames is not True):
@@ -1979,7 +2032,7 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
             raise _failure("screen_scope", "local", "Screen authorization guard requires an approved image.")
         if type(allow_paused_frames) is not bool or (allow_paused_frames and ((frame is None and not hands_free_frames) or not callable(frame_source))):
             raise _failure("screen_scope", "local", "Paused screen updates require an approved app image and source.")
-        cap = MAX_SCREEN_SECONDS if frame is not None or hands_free_frames else MAX_AUDIO_SECONDS
+        cap = MAX_SCREEN_SECONDS if frame is not None or hands_free_frames else 1800 if clip_only else MAX_AUDIO_SECONDS
         if type(seconds) is not int or not 1 <= seconds <= cap:
             raise _failure("duration", "local", f"Live guidance duration must be 1–{cap} seconds for this mode.")
         if model != MODEL:
@@ -1999,11 +2052,12 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
             raise _failure("missing_key", "local", "Set GEMINI_API_KEY before using live guidance.")
         if len(key) > 512 or not key.isascii() or any(ch.isspace() or not ch.isprintable() for ch in key):
             raise _failure("key_format", "local", "Gemini API key contains invalid formatting. Re-enter it privately.")
-        try:
-            from websockets.asyncio.client import connect  # noqa: F401
-        except (ImportError, OSError):
-            raise _failure("transport_dependency", "local",
-                           "Live WebSocket dependency is missing. Reinstall the official Aero package.") from None
+        if not clip_only:
+            try:
+                from websockets.asyncio.client import connect  # noqa: F401
+            except (ImportError, OSError):
+                raise _failure("transport_dependency", "local",
+                               "Live WebSocket dependency is missing. Reinstall the official Aero package.") from None
         try:
             sd = _audio_module()
         except (ImportError, OSError):
@@ -2011,6 +2065,18 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
                            "Live audio support is unavailable. Reinstall Aero and check Windows audio support.") from None
         if handsfree and not continuous:
             wake_model=_load_local_wake(hands_free_model,stop)
+        if clip_only:
+            _emit(emit,"Starting addressed local microphone. Stop cancels this session.")
+            try:
+                asyncio.run(_run_addressed(command_turn,key,stop,emit,
+                    max(0.,seconds-(time.monotonic()-started)),sd,meter,final_command,command_model,
+                    local_receipt,wake_model,user_event))
+            except Rejected:
+                raise
+            except Exception:
+                raise _failure("internal","local","Addressed microphone session failed locally. Session stopped.") from None
+            _emit(emit,"Local command session stopped.")
+            return
         _emit(emit, "Connecting to Gemini Live. Stop cancels this session.")
         try:
             asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source, meter, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model, local_receipt, wake_model, hands_free_frames, agent_vision))

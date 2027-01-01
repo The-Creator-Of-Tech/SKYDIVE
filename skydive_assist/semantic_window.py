@@ -205,6 +205,40 @@ def _uia_bool(value):
     raise Rejected("Selected UI Automation property was unavailable.")
 
 
+# UIA_NativeWindowHandlePropertyId, documented VT_I4 / zero for a child
+# that has no native HWND. The comtypes accessor is a c_void_p return: a
+# successful NULL pointer can be represented as Python None. A None result
+# on its own is not proof that the property was supported.
+_NATIVE_WINDOW_HANDLE_PROPERTY_ID = 30020
+
+
+def _verified_native_handle(element, *, allow_virtual=False):
+    """Normalize only a separately corroborated no-HWND child.
+
+    A root still requires its exact nonzero HWND at the existing root gate.
+    Reject unsupported properties, a COM failure, default-only metadata,
+    mismatches and all malformed values. Never manufacture an HWND or use
+    this as a substitute for process/root/ancestor/foreground checks.
+    """
+    value = element.CurrentNativeWindowHandle
+    if type(value) is int and value >= 0:
+        return value
+    if value is None and allow_virtual is True:
+        try:
+            # TRUE asks UIA *not* to substitute the default for an
+            # unsupported property. A genuine no-window element may return
+            # an explicit integer zero. Reserved NotSupported, another
+            # value, None, bool or any failure is not valid evidence.
+            corroboration = element.GetCurrentPropertyValueEx(_NATIVE_WINDOW_HANDLE_PROPERTY_ID, True)
+            current = element.CurrentNativeWindowHandle
+        except Exception:
+            raise Rejected("Selected UI Automation window metadata was unavailable.") from None
+        if type(corroboration) is int and corroboration == 0 and (
+                current is None or type(current) is int and current == 0):
+            return 0
+    raise Rejected("Selected UI Automation window metadata was unavailable.")
+
+
 def _walk_semantics(uia, root, identity, geometry, guard):
     """Bounded raw view, including off-screen nodes for password/identity checks.
 
@@ -226,9 +260,7 @@ def _walk_semantics(uia, root, identity, geometry, guard):
             raise Rejected("Selected UI Automation tree crossed a process boundary.")
         if _uia_bool(element.CurrentIsPassword):
             raise Rejected("A password control is present. No capture delivered.")
-        handle = element.CurrentNativeWindowHandle
-        if type(handle) is not int or handle < 0:
-            raise Rejected("Selected UI Automation window metadata was unavailable.")
+        handle = _verified_native_handle(element, allow_virtual=not is_root)
         if handle and (not adapter.native.IsWindow(handle) or checks._owner_pid(handle) != identity.pid
                        or adapter._Ancestor(handle, 2) != identity.hwnd):
             raise Rejected("Selected UI Automation element crossed a native window boundary.")
@@ -238,7 +270,8 @@ def _walk_semantics(uia, root, identity, geometry, guard):
         offscreen = _uia_bool(element.CurrentIsOffscreen)
         enabled = _uia_bool(element.CurrentIsEnabled)
         # Record structural identity only even for offscreen and content nodes.
-        metadata.append((runtime, depth, kind, offscreen, enabled))
+        # A native-handle change must make reviewed observations stale.
+        metadata.append((runtime, depth, kind, offscreen, enabled, handle))
         if not is_root and not offscreen and enabled and kind in _CONTROL_TYPES:
             if len(controls) >= MAX_CONTROLS:
                 raise Rejected("Selected app exposes too many visible controls.")

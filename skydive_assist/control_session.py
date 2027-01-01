@@ -787,6 +787,10 @@ def selected_structural_kinds(command):
     if (type(command) is not ControlCommand or command.read_only or command.ordinal_only or
             command.reference_only or command.back_only or command.follow_up or command.selected_switch_alias is not None or command.search_query is not None):
         return ()
+    from .local_interaction import parse_routine
+    literal=parse_routine(command.transcript)
+    if literal is not None and literal.kind in {"scroll","expand","collapse","focus","select"}:
+        return (literal.kind,)
     heard=_norm(command.transcript)
     words={"scroll":("scroll","स्क्रॉल"),"expand":("expand","विस्तार"),
            "collapse":("collapse","सिकोड़ो"),"focus":("focus","फोकस"),

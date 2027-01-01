@@ -103,6 +103,65 @@ class SemanticBoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(Rejected,"password"):
             self.walk()
 
+    def test_com_null_child_requires_explicit_supported_zero(self):
+        # ctypes exposes a returned NULL c_void_p as None. Microsoft UIA
+        # documents zero for a child without an HWND, not an unknown window.
+        from ctypes import c_void_p
+        self.button.CurrentNativeWindowHandle = c_void_p(0).value
+        self.assertIsNone(self.button.CurrentNativeWindowHandle)
+        self.button.GetCurrentPropertyValueEx = Mock(return_value=0)
+        before, controls = self.walk()
+        self.button.GetCurrentPropertyValueEx.assert_called_once_with(30020, True)
+        self.assertEqual(controls[0].name, "Open")
+        self.button.CurrentNativeWindowHandle = 0
+        after, controls = self.walk()
+        self.assertEqual(before, after)
+
+    def test_null_child_unknown_default_or_nonzero_rejects(self):
+        for value in (None, False, True, "0", object(), -1, 27):
+            with self.subTest(value=value):
+                self.button.CurrentNativeWindowHandle = None
+                self.button.GetCurrentPropertyValueEx = Mock(return_value=value)
+                self.button.name_reads = 0
+                with self.assertRaisesRegex(Rejected,"metadata was unavailable"):
+                    self.walk()
+                self.button.GetCurrentPropertyValueEx.assert_called_once_with(30020, True)
+                self.assertEqual(self.button.name_reads, 0)
+        self.button.GetCurrentPropertyValueEx = Mock(side_effect=RuntimeError("provider inaccessible"))
+        with self.assertRaisesRegex(Rejected,"metadata was unavailable"):
+            self.walk()
+
+    def test_root_null_is_never_normalized(self):
+        self.root.CurrentNativeWindowHandle = None
+        self.root.GetCurrentPropertyValueEx = Mock(return_value=0)
+        with self.assertRaisesRegex(Rejected,"metadata was unavailable"):
+            self.walk()
+        self.root.GetCurrentPropertyValueEx.assert_not_called()
+
+    def test_null_handle_race_or_invalid_native_handle_fails(self):
+        self.button.CurrentNativeWindowHandle = None
+        def changed(*args):
+            self.button.CurrentNativeWindowHandle = 77
+            return 0
+        self.button.GetCurrentPropertyValueEx = Mock(side_effect=changed)
+        with self.assertRaisesRegex(Rejected,"metadata was unavailable"):
+            self.walk()
+        for invalid in (False, -1, "0", 0.0):
+            self.button.CurrentNativeWindowHandle = invalid
+            self.button.GetCurrentPropertyValueEx.reset_mock()
+            with self.assertRaisesRegex(Rejected,"metadata was unavailable"):
+                self.walk()
+            self.button.GetCurrentPropertyValueEx.assert_not_called()
+
+    def test_handle_change_is_part_of_reviewed_metadata_digest(self):
+        before,_ = self.walk()
+        self.button.CurrentNativeWindowHandle=88
+        with patch.object(semantic.adapter.native,"IsWindow",return_value=True,create=True), patch.object(
+                semantic.checks,"_owner_pid",return_value=self.identity.pid),patch.object(
+                semantic.adapter,"_Ancestor",return_value=self.identity.hwnd,create=True):
+            after,_ = self.walk()
+        self.assertNotEqual(before,after)
+
     def test_unknown_password_property_rejects(self):
         self.document.CurrentIsPassword = None
         with self.assertRaisesRegex(Rejected,"property was unavailable"):
