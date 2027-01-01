@@ -787,7 +787,7 @@ async def _capture_frame(frame_source, stop, allow_paused_frames=False):
         abandoned.set()
 
 
-async def _frames(ws, frame_source, stop, allow_paused_frames=False, screen_guard=None, *, optional_scope=False, emit=None):
+async def _frames(ws, frame_source, stop, allow_paused_frames=False, screen_guard=None, *, optional_scope=False, emit=None, agent_vision=False):
     """Send only fresh results, never overlap captures or exceed one frame/s."""
     while not stop.is_set():
         # Windows asyncio timers may wake one scheduler tick early. Enforce
@@ -819,15 +819,15 @@ async def _frames(ws, frame_source, stop, allow_paused_frames=False, screen_guar
                     # None forever after actual revocation. Never resend
                     # this denied frame or bypass its final guard.
                     if emit is not None:
-                        _emit(emit,"Hands-free microphone active: selected-app frame discarded; this frame not sent.")
+                        _emit(emit,("Scoped Live vision" if agent_vision else "Hands-free microphone active")+": selected-app frame discarded; this frame not sent.")
                     continue
                 if emit is not None:
-                    _emit(emit,"Hands-free microphone active: approved selected-app frame sent.")
+                    _emit(emit,("Scoped Live vision" if agent_vision else "Hands-free microphone active")+": approved selected-app frame sent.")
         except Exception:
             if not optional_scope:
                 raise
             if not stop.is_set() and emit is not None:
-                _emit(emit,"Hands-free microphone active: selected-app frame sharing unavailable; no further images.")
+                _emit(emit,("Scoped Live vision" if agent_vision else "Hands-free microphone active")+": selected-app frame sharing unavailable; no further images.")
             # Optional visual lane failure must not end unrelated voice via
             # FIRST_COMPLETED, and cannot restart or escalate its scope.
             while not stop.is_set():
@@ -1539,7 +1539,7 @@ def _setup_profile(frame, user_event, task_lane=None, command_turn=None, hands_f
         else "+transcription" if user_event is not None else "") + ("+task-review" if task_lane is not None else "") + ("+sealed-command" if command_turn is not None and command_turn.final_capture else "+hold-command" if command_turn is not None else "")
 
 
-async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None, final_command=None, command_model=None, local_receipt=None, wake_model=None, hands_free_frames=False):
+async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None, final_command=None, command_model=None, local_receipt=None, wake_model=None, hands_free_frames=False, agent_vision=False):
     if stop.is_set():
         return
     stage = "connect"
@@ -1619,7 +1619,7 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                 if stop.is_set():
                     return
                 if hands_free_frames:
-                    _emit(emit,"Hands-free microphone active: authorized selected-app frames pending; no image sent.")
+                    _emit(emit,("Scoped Live vision" if agent_vision else "Hands-free microphone active")+": authorized selected-app frames pending; no image sent.")
                 elif frame is None:
                     _emit(emit, "Live guidance active: microphone opened for audio-only Gemini. No screen shared.")
                 elif not image_sent:
@@ -1648,7 +1648,7 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                     workers.append(asyncio.create_task(_outcomes(ws, stop, task_lane)))
                 if frame_source is not None:
                     workers.append(asyncio.create_task(_frames(ws, frame_source, stop, allow_paused_frames, screen_guard,
-                        optional_scope=hands_free_frames,emit=emit if hands_free_frames else None)))
+                        optional_scope=hands_free_frames,emit=emit if hands_free_frames else None,agent_vision=agent_vision)))
                 done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
                 for worker in done:
                     worker.result()
@@ -1677,9 +1677,9 @@ async def _stopper(stop, seconds):
         await asyncio.sleep(0.02)
 
 
-async def _run(model, frame, key, stop, emit, seconds, sd, frame_source, meter=None, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None, final_command=None, command_model=None, local_receipt=None, wake_model=None, hands_free_frames=False):
+async def _run(model, frame, key, stop, emit, seconds, sd, frame_source, meter=None, user_event=None, allow_paused_frames=False, screen_guard=None, task_lane=None, command_turn=None, final_command=None, command_model=None, local_receipt=None, wake_model=None, hands_free_frames=False, agent_vision=False):
     progress = _Progress()
-    session = asyncio.create_task(_session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model, local_receipt, wake_model, hands_free_frames))
+    session = asyncio.create_task(_session(model, frame, key, stop, emit, sd, frame_source, meter, progress, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model, local_receipt, wake_model, hands_free_frames, agent_vision))
     watcher = asyncio.create_task(_stopper(stop, seconds))
     try:
         done, _ = await asyncio.wait((session, watcher),
@@ -1727,7 +1727,8 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
              hands_free_model: str | None = None,
              hands_free_consent: bool = False,
              hands_free_frames_consent: bool = False,
-             follow_up_consent: bool = False) -> None:
+             follow_up_consent: bool = False,
+             agent_voice_frames_consent: bool = False) -> None:
     """Run on a worker thread, after explicit one-session remote/media consent.
 
     Optional user_event additionally requires explicit transcription consent.
@@ -1790,7 +1791,13 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
     Provider NON_BLOCKING calls do not reliably emit remote cancellation;
     controller must revoke on input onset, Stop, scope/lease change, and expiry.
 
-    frame=None ordinarily means genuine audio-only. The sole exception is
+    frame=None ordinarily means genuine audio-only. Optional explicitly
+    consented Talk & Act selected-app vision (agent_voice_frames_consent)
+    likewise requires a sealed local command gate, no initial image and
+    exact guarded local source; it supports deliberate Hold or local wake.
+    It receives only fresh approved foreground images from the caller,
+    including existing broker observations during an active task. Model
+    voice has no native authority. The older independent control scope uses
     separately and explicitly opted-in hands-free selected-app frame sharing:
     hands_free_frames_consent=True requires frame=None, exact guarded local
     frame_source, screen_guard and allow_paused_frames=True. No initial image,
@@ -1852,13 +1859,15 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
                 (follow_up_consent is True and (not handsfree or not command_turn.follow_up_enabled))
                 or (type(command_turn) is CommandTurn and command_turn.follow_up_enabled and follow_up_consent is not True)):
             raise _failure("command_capture","local","Read-only reply slots require separate explicit consent and a matching hands-free gate.")
-        if type(hands_free_frames_consent) is not bool:
+        if (type(hands_free_frames_consent) is not bool or type(agent_voice_frames_consent) is not bool
+                or hands_free_frames_consent and agent_voice_frames_consent):
             raise _failure("screen_scope","local","Selected-app Live frame consent must be explicit.")
-        hands_free_frames = hands_free_frames_consent is True
+        agent_vision=agent_voice_frames_consent is True
+        hands_free_frames = hands_free_frames_consent is True or agent_vision
         if hands_free_frames:
-            if (not handsfree or not final_mode or frame is not None or
+            if ((not handsfree and not agent_vision) or not final_mode or frame is not None or
                     not callable(frame_source) or not callable(screen_guard) or allow_paused_frames is not True):
-                raise _failure("screen_scope","local","Hands-free selected-app frames require separate consent, no initial image and an exact guarded source.")
+                raise _failure("screen_scope","local","Scoped selected-app frames require separate consent, no initial image and an exact guarded source.")
         elif final_mode and any(x is not None for x in (frame,frame_source,screen_guard)):
             raise _failure("screen_scope","local","Final spoken control cannot share images without separately consented hands-free selected-app scope.")
         wake_model = None
@@ -1901,7 +1910,7 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
             wake_model=_load_local_wake(hands_free_model,stop)
         _emit(emit, "Connecting to Gemini Live. Stop cancels this session.")
         try:
-            asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source, meter, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model, local_receipt, wake_model, hands_free_frames))
+            asyncio.run(_run(model, frame, key, stop, emit, seconds, sd, frame_source, meter, user_event, allow_paused_frames, screen_guard, task_lane, command_turn, final_command, command_model, local_receipt, wake_model, hands_free_frames, agent_vision))
         except Rejected:
             raise
         except Exception:

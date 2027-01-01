@@ -361,6 +361,9 @@ class AgentPanel(SemanticPanel):
                 or tuple(getattr(self,"pinned",()))+((target,reviewed),)!=app_pairs
                 or any(not 0<=time.monotonic()-f.captured_at<=MAX_REVIEW_AGE for _,f in app_pairs)):
             return False
+        # Exact transient local voice ticket from the accepted controller
+        # review, never model-provided data. A typed/legacy task has none.
+        visual_ticket=getattr(c,"agent_voice_task_ticket",None)
         def work(cancel,gen):
             from .agent_task import AgentTaskRouter,AppGrant,new_grant_id
             guard=None
@@ -471,6 +474,8 @@ class AgentPanel(SemanticPanel):
                             c._emit(gen,"paused","Model prepared an unverified local draft; review before new editor authorization.",None)
                         else:
                             self._publish(gen,"progress",(msg,obs))
+                            if visual_ticket is not None and obs is not None and phase in {"thinking","capturing","idle","paused"}:
+                                c._offer_agent_voice_observation(visual_ticket,gen,obs)
                             c._emit(gen,phase,msg,None)
                 summaries=[]
                 options={"structured_plan":ordered_plan,"plan_review":approve_plan if ordered_plan else None}

@@ -36,6 +36,8 @@ class ConcurrentDesktopController(DesktopController):
         self.agent_voice_receipt_ticket=None
         self.agent_voice_history=None
         self.agent_voice_deadline=0.
+        self.agent_voice_vision=None
+        self.agent_voice_vision_draining=None
         self.control_choices=None
         self.semantic_pending=None
         self.semantic_approval=None
@@ -218,6 +220,30 @@ class ConcurrentDesktopController(DesktopController):
         return self.action_lease.cancel
 
     def _start(self,kind,fn,phase,message,privacy,*,review_generation=None):
+        # Separate idle Live capture and the native action admission boundary.
+        # Merely invalidating a frame is insufficient: AgentNativeTarget.observe
+        # updates its own current observation. Hold this nonblocking barrier
+        # before publishing an action lease or starting its worker so neither
+        # lane can race a capture still completing on that same target.
+        draining=getattr(self,"agent_voice_vision_draining",None)
+        visual=getattr(self,"agent_voice_vision",None)
+        held=[]
+        try:
+            for source in (draining,visual):
+                if source is None or any(source is value for value in held):
+                    continue
+                if not source.try_begin_action():
+                    self._display("paused","Selected-window visual observation is still completing. Retry the same task; no native input started.")
+                    return False
+                held.append(source)
+            return self._start_with_lease(kind,fn,phase,message,privacy,review_generation=review_generation)
+        finally:
+            for source in reversed(held):
+                source.end_action_start()
+                if source is getattr(self,"agent_voice_vision_draining",None):
+                    self.agent_voice_vision_draining=None
+
+    def _start_with_lease(self,kind,fn,phase,message,privacy,*,review_generation=None):
         if getattr(self,"control_session",None) is not None and kind!="control-agent":
             self._display("paused","End the active deliberate control session before starting another desktop task.")
             return False
@@ -774,6 +800,55 @@ class ConcurrentDesktopController(DesktopController):
             return None
         return panel,tuple(t.identity for t,_ in pairs)
 
+    def _agent_voice_visual_pairs(self,binding):
+        # Only exact ordinary AgentNativeTarget local previews, not a literal
+        # editor target or an arbitrary selected application descriptor.
+        from .agent_native import AgentNativeTarget
+        panel=binding[0]
+        if panel is not getattr(self,"agent_panel",None) or panel.closed:
+            return None
+        pairs=tuple(getattr(panel,"pinned",()))+((panel.target,panel.frame),)
+        if (not pairs or any(type(t) is not AgentNativeTarget or f is None or f.identity!=t.identity for t,f in pairs)
+                or tuple(t.identity for t,_ in pairs)!=binding[1]):
+            return None
+        return pairs
+
+    def _review_agent_voice_visual(self,pairs):
+        labels="\n".join(t.identity.label for t,_ in pairs)
+        return messagebox.askyesno("Share selected windows with Live voice?",
+            "Allow Gemini Live to receive fresh images of only these reviewed ordinary windows while they are foreground?\n"
+            +labels+"\n\nAt most one frame per second for up to two minutes. No entire desktop, background windows, "
+            "password controls or unreviewed apps; privacy/identity checks can stop sharing. Images may contain other visible "
+            "text, so keep non-sensitive content only. Native tasks use their existing verified observation, not a competing capture. "
+            "This is visual context, not action authority. Stop ends sharing. No keeps the session voice-only.",
+            parent=self._dialog_parent()) is True
+
+    def _agent_voice_visual_marker(self,binding,gate,lease):
+        if (binding is not getattr(self,"agent_voice_binding",None) or gate is not getattr(self,"command_turn",None)
+                or lease is not self.media_lease or not self.coordinator.current(lease)
+                or gate.closed or getattr(self,"stop_requested",False)):
+            return None
+        current=getattr(self,"action_lease",None)
+        marker=(self.generation,self.voice_revision,gate.handsfree_capture_marker[0])
+        if current is not None and self.coordinator.current(current):
+            return ("task",current,*marker) if getattr(self,"kind",None)=="general-agent" else None
+        worker=getattr(self,"worker",None)
+        if ((worker is not None and worker.is_alive()) or getattr(self,"agent_voice_reviewing",False)
+                or getattr(self,"agent_voice_pending",None) is not None or getattr(self,"agent_voice_route",None) is not None):
+            return None
+        return ("idle",*marker)
+
+    def _offer_agent_voice_observation(self,ticket,generation,frame):
+        """Only exact voice-originated AgentPanel broker observations are offered."""
+        vision=getattr(self,"agent_voice_vision",None)
+        if vision is None or ticket is None or generation!=self.generation:
+            return False
+        pending,binding,gate=ticket
+        if not self._agent_voice_current(pending,binding,gate):
+            return False
+        marker=self._agent_voice_visual_marker(binding,gate,pending[0])
+        return bool(marker is not None and marker[0]=="task" and vision.offer_task(frame,marker))
+
     def _agent_voice_current(self,pending,binding,gate,*,fresh=False):
         lease,dto,revision=pending
         if (binding is None or binding is not getattr(self,"agent_voice_binding",None)
@@ -792,6 +867,23 @@ class ConcurrentDesktopController(DesktopController):
         self.agent_voice_pending=None
         self.agent_voice_route=None
         self.agent_voice_receipt_ticket=None
+        vision=getattr(self,"agent_voice_vision",None)
+        if vision is not None:
+            if end:
+                vision.close()
+                # Never lose the admission barrier while the closed source
+                # still owns an actual native capture. A new task/session
+                # cannot bypass cleanup just because its media lane ended.
+                if vision.try_begin_action():
+                    vision.end_action_start()
+                else:
+                    self.agent_voice_vision_draining=vision
+            else:
+                vision.invalidate()
+        if end:
+            # The active share always becomes inactive immediately. Only its
+            # closed draining barrier may remain, never an image or consent.
+            self.agent_voice_vision=None
         self._cancel_local_receipt()
         previous=getattr(self,"agent_voice_history",None)
         if previous is not None and previous[1].status=="pending":
@@ -876,6 +968,8 @@ class ConcurrentDesktopController(DesktopController):
         self.agent_voice_seen=dto.revision
         context=getattr(self,"agent_voice_context",())
         prior=self._agent_voice_prior(binding)
+        visual=getattr(self,"agent_voice_vision",None)
+        visual_context=bool(visual is not None and visual.context_available)
         def run(cancel,generation):
             from .agent_voice_intent import classify_voice_intent
             def current():
@@ -883,7 +977,9 @@ class ConcurrentDesktopController(DesktopController):
                         and self._agent_voice_current(pending,binding,gate))
             if not current():
                 return False
-            route=classify_voice_intent(dto.transcript,context=context,prior_task=prior,remote_consent=True,guard_ok=current)
+            route=classify_voice_intent(dto.transcript,context=context,prior_task=prior,
+                visual_context=bool(visual_context and visual is not None and visual.context_available),
+                remote_consent=True,guard_ok=current)
             if current():
                 self.media_events.put((lease,"agent_voice_route",(pending,binding,gate,route,prior)))
             return False
@@ -1374,6 +1470,9 @@ class ConcurrentDesktopController(DesktopController):
         if agent_voice:
             accepted=gate.set_hands_free_paused(paused)
             if paused:
+                visual=getattr(self,"agent_voice_vision",None)
+                if visual is not None:
+                    visual.close()  # explicit microphone pause also ends optional sharing
                 self._on_user_event(lease,LiveUserEvent("onset"))
                 self._clear_agent_voice_turns()
             if gate.closed:
@@ -1788,6 +1887,14 @@ class ConcurrentDesktopController(DesktopController):
             self.coordinator.cancel_media()
             self._revoke_screen()
             return False
+        draining=getattr(self,"agent_voice_vision_draining",None)
+        if draining is not None:
+            if not draining.try_begin_action():
+                self._show_error("Previous selected-window observation is still completing. Wait for local cleanup before starting Live.")
+                return False
+            draining.end_action_start()
+            if draining is getattr(self,"agent_voice_vision_draining",None):
+                self.agent_voice_vision_draining=None
         if self.kind=="dictation" and self._busy():
             return False
         if not os.environ.get("GEMINI_API_KEY","").strip():
@@ -1801,6 +1908,7 @@ class ConcurrentDesktopController(DesktopController):
             return False
         binding=self._agent_voice_selection() if not control else None
         wake_choice=None
+        agent_vision_pairs=None
         if binding is not None:
             wake_choice=self._review_agent_voice_session(binding)
             if wake_choice is None:
@@ -1809,7 +1917,16 @@ class ConcurrentDesktopController(DesktopController):
             if current is None or current[0] is not binding[0] or current[1]!=binding[1]:
                 self._show_error("Selected app review changed during Talk & Act consent.")
                 return False
-            choice=("agent-voice",300)
+            visual_pairs=self._agent_voice_visual_pairs(binding)
+            if visual_pairs is not None and self._review_agent_voice_visual(visual_pairs):
+                # Re-check exact target object membership after the consent
+                # dialog. A different/expired preview is never silently used.
+                now_pairs=self._agent_voice_visual_pairs(binding)
+                if now_pairs is None or any(a[0] is not b[0] or a[1] is not b[1] for a,b in zip(visual_pairs,now_pairs)):
+                    self._show_error("Selected app review changed during Live vision consent.")
+                    return False
+                agent_vision_pairs=visual_pairs
+            choice=("agent-voice",120 if agent_vision_pairs is not None else 300)
         else:
             choice=("control",self.control_choices.ttl_seconds) if control and self.control_session is not None else self._choose_live_mode(available,compatibility=True)
         if choice is None:
@@ -1857,6 +1974,37 @@ class ConcurrentDesktopController(DesktopController):
         self.command_revision=None
         self.media_lease=lease
         scoped_frames=None
+        agent_frames=None
+        if agent_voice and agent_vision_pairs is not None:
+            from .agent_voice_vision import AgentVoiceVision
+            expected_targets=tuple(t for t,_ in agent_vision_pairs)
+            def agent_lease():
+                return (binding is self.agent_voice_binding and lease is self.media_lease
+                        and self.coordinator.current(lease) and command_gate is self.command_turn
+                        and not command_gate.closed and not command_gate.hands_free_paused
+                        and not self.stop_requested)
+            def selection_current():
+                panel=binding[0]
+                pairs=tuple(getattr(panel,"pinned",()))+((panel.target,panel.frame),)
+                return (panel is getattr(self,"agent_panel",None) and not panel.closed
+                        and len(pairs)==len(expected_targets)
+                        and all(pair[0] is target for pair,target in zip(pairs,expected_targets))
+                        and tuple(t.identity for t in expected_targets)==binding[1])
+            def foreground_hwnd():
+                from . import win32
+                return win32.GetForegroundWindow()
+            try:
+                agent_frames=AgentVoiceVision(agent_vision_pairs,authorized=True,lease_current=agent_lease,
+                    selection_current=selection_current,
+                    marker=lambda:self._agent_voice_visual_marker(binding,command_gate,lease),
+                    foreground=foreground_hwnd,deadline=self.agent_voice_deadline)
+            except Rejected as exc:
+                command_gate.close()
+                self.coordinator.finish(lease)
+                self._clear_agent_voice_turns(end=True)
+                self._show_error(str(exc))
+                return False
+            self.agent_voice_vision=agent_frames
         if hands_free and control_scope is not None and control_scope.allow_live_frames:
             from .scoped_live_frames import ScopedLiveFrames
             runner=self.control_runner
@@ -1939,6 +2087,10 @@ class ConcurrentDesktopController(DesktopController):
                         raise Rejected("LIVE-SCREEN: Screen scope ended during capture.")
                 def status(msg):
                     lower=msg.lower()
+                    if agent_frames is not None and "approved selected-app frame sent." in lower:
+                        agent_frames.note_sent()
+                    elif agent_frames is not None and "selected-app frame sharing unavailable; no further images." in lower:
+                        agent_frames.close()
                     if scoped_frames is not None and "approved selected-app frame sent." in lower:
                         self.media_events.put((lease,"scoped_frame_sent",None))
                     elif scoped_frames is not None and "selected-app frame sharing unavailable; no further images." in lower:
@@ -1958,15 +2110,17 @@ class ConcurrentDesktopController(DesktopController):
                     final_args["follow_up_consent"]=True
                 if scoped_frames is not None:
                     final_args["hands_free_frames_consent"]=True
+                if agent_frames is not None:
+                    final_args["agent_voice_frames_consent"]=True
                 if agent_voice:
                     final_args["local_receipt"]=lambda:self._take_agent_voice_receipt(lease,binding,command_gate)
                 elif control and getattr(self.control_choices,"allow_local_receipt_speech",False) is True:
                     final_args["local_receipt"]=lambda:self._take_local_receipt(lease,control_scope,command_gate)
                 run_live(LIVE_MODEL,initial,lease.cancel,status,seconds=seconds,
-                         frame_source=scoped_frames.capture if scoped_frames is not None else (lambda:self._frame_source(lease)) if attached else None,
+                         frame_source=agent_frames.capture if agent_frames is not None else scoped_frames.capture if scoped_frames is not None else (lambda:self._frame_source(lease)) if attached else None,
                          meter=meter,user_event=(lambda event:self._on_user_event(lease,event)) if transcript or hands_free or agent_voice else None,
-                         allow_paused_frames=attached or scoped_frames is not None,
-                         screen_guard=scoped_frames.consume if scoped_frames is not None else (lambda png:self._screen_delivery(lease,png)) if attached else None,
+                         allow_paused_frames=attached or scoped_frames is not None or agent_frames is not None,
+                         screen_guard=agent_frames.consume if agent_frames is not None else scoped_frames.consume if scoped_frames is not None else (lambda png:self._screen_delivery(lease,png)) if attached else None,
                          task_request=(lambda req:self._on_task_request(lease,req)) if task_mode else None,
                          task_cancel=(lambda cid:self._on_task_cancel(lease,cid)) if task_mode else None,
                          task_outcome=(lambda:self._next_task_outcome(lease)) if task_mode else None,
@@ -2037,7 +2191,9 @@ class ConcurrentDesktopController(DesktopController):
             self.bar.set_local_receipt_voice(authorized=authorized,muted=getattr(self,"local_receipt_muted",True))
         if hasattr(self.bar,"set_live_scoped_frames"):
             share=getattr(self,"scoped_live_frames",None)
-            self.bar.set_live_scoped_frames(bool(share is not None and share.active and getattr(self,"scoped_frames_sent",False)))
+            visual=getattr(self,"agent_voice_vision",None)
+            self.bar.set_live_scoped_frames(bool(visual is not None and visual.sharing
+                or share is not None and share.active and getattr(self,"scoped_frames_sent",False)))
         if hasattr(self.bar,"set_hands_free"):
             self.bar.set_hands_free(active=(active or agent_active) and busy and hands_free and not gate.closed,
                                     paused=bool(getattr(gate,"hands_free_paused",True)))
@@ -2065,7 +2221,10 @@ class ConcurrentDesktopController(DesktopController):
                               "Local wake • matched clips + scoped app → Gemini" if self.control_session.allow_provider_frames else
                               "Local wake • matched clips only → Gemini") if active and hands_free else
                              ("Held speech + scoped app → Gemini" if self.control_session.allow_provider_frames else "Held speech only → Gemini") if active else
-                             ("Local wake • addressed audio + routing text → Gemini" if hands_free else "Held audio + routing text → Gemini") if agent_active else
+                             (("Local wake • " if hands_free else "Hold • ")+
+                              ("approved foreground images + addressed audio → Gemini" if getattr(self,"agent_voice_vision",None) is not None and self.agent_voice_vision.sharing
+                               else "addressed audio + routing text → Gemini; visual waiting/paused" if getattr(self,"agent_voice_vision",None) is not None and self.agent_voice_vision.active
+                               else "addressed audio + routing text → Gemini")) if agent_active else
                              "Explicit hold only → Gemini" if gate is not None else
                              ("Mic + app → Gemini"+(" • "+getattr(self,"screen_observation_status","") if getattr(self,"screen_observation_status","") and not self.media_task else "")) if not self.screen_revoked else
                              "Mic → Gemini • screen paused" if self.media_target else "Mic only → Gemini")
