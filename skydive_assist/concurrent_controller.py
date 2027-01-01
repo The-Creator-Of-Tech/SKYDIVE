@@ -434,7 +434,7 @@ class ConcurrentDesktopController(DesktopController):
                 raise Rejected("CONTROL: Separate explicit research comparison consent requires the bounded research grant.")
             if type(compound) is not bool or (compound and (getattr(choices,"direct_file_save",False) is not True or selected_export
                     or choices.allow_provider_frames is not True or folder is None)):
-                raise Rejected("CONTROL: Separate bounded public research consent requires the exact Chrome direct output grant.")
+                raise Rejected("CONTROL: Separate bounded public research consent requires the exact selected browser direct output grant.")
             if type(export_aliases) is not tuple:raise Rejected("CONTROL: Exact explicit selected summary alias consent required.")
             if type(comparison) is not bool or (comparison and (selected_export is not True or len(export_aliases)<2)):
                 raise Rejected("CONTROL: Separate explicit retained-summary comparison consent requires at least two export sources.")
@@ -470,7 +470,7 @@ class ConcurrentDesktopController(DesktopController):
                         or getattr(choices,"unified_browser_frames",False) is not True
                         or "chrome" not in choices.applications or getattr(choices,"allow_live_scoped_frames",False)
                         or getattr(choices,"allow_followup_reply",False)):
-                    raise Rejected("CONTROL: Composite requires separately reviewed current app and approved isolated Chrome; no ambient frame/reply scope.")
+                    raise Rejected("CONTROL: Composite requires separately reviewed current app and approved isolated browser; no ambient frame/reply scope.")
                 if selected_targets and not set_eligible():
                     raise Rejected("CONTROL: Composite review set changed or expired.")
                 if selected_export and ("notepad" in choices.applications or getattr(choices,"direct_file_save",False)):
@@ -487,7 +487,8 @@ class ConcurrentDesktopController(DesktopController):
                     raise Rejected("CONTROL: Separate unified live-frame consent requires an eligible source, hands-free and at most 120 seconds.")
                 authority=UnifiedSessionAuthority(authorized=True,allow_live_frames=browser_live or selected_live,**limits)
                 browser_scope=ControlSession(authorized=True,approved_apps=choices.applications,
-                    approved_hosts=choices.domains,output_path=None if selected_export else choices.output_path,
+                    approved_hosts=choices.domains,browser_engine=getattr(choices,"browser_engine","chrome"),
+                    output_path=None if selected_export else choices.output_path,
                     output_folder=None if selected_export else folder,allow_provider_frames=True,**limits,
                     hands_free_consent=getattr(choices,"allow_hands_free",False),allow_live_frames=browser_live,
                     direct_file_save=getattr(choices,"direct_file_save",False) and not selected_export,
@@ -523,7 +524,8 @@ class ConcurrentDesktopController(DesktopController):
                 panel.status.set("Exact reviewed and isolated browser lanes authorized; one shared session budget. Focus Current window.")
             else:
                 scope=ControlSession(authorized=True,approved_apps=choices.applications,
-                    approved_hosts=choices.domains,output_path=choices.output_path,output_folder=folder,
+                    approved_hosts=choices.domains,browser_engine=getattr(choices,"browser_engine","chrome"),
+                    output_path=choices.output_path,output_folder=folder,
                     allow_provider_frames=choices.allow_provider_frames,ttl_seconds=choices.ttl_seconds,
                     max_commands=choices.max_commands,max_actions=choices.max_actions,
                     selected_structural=choices.selected_structural,
@@ -2029,7 +2031,7 @@ class ConcurrentDesktopController(DesktopController):
         agent_active=getattr(self,"agent_voice_binding",None) is not None
         active=getattr(self,"control_session",None) is not None
         if hasattr(self.bar,"set_control_session"):
-            self.bar.set_control_session(active or agent_active,"Talk & Act • per-task exact local scope review" if agent_active else (("Unified reviewed/isolated browser • active: "+str(self.control_session.active_lane)) if hasattr(self.control_session,"active_lane") else ("Exact selected app; bounded structural control" if self.control_session.selected_structural else "Isolated public Chrome / new Notepad scope")) if active else "")
+            self.bar.set_control_session(active or agent_active,"Talk & Act • per-task exact local scope review" if agent_active else (("Unified reviewed/isolated browser • active: "+str(self.control_session.active_lane)) if hasattr(self.control_session,"active_lane") else ("Exact selected app; bounded structural control" if self.control_session.selected_structural else "Isolated public "+("Microsoft Edge" if self.control_session.browser_engine=="edge" else "Google Chrome")+" / new Notepad scope")) if active else "")
         if hasattr(self.bar,"set_local_receipt_voice"):
             authorized=(active or agent_active) and self._local_receipt_authorized()
             self.bar.set_local_receipt_voice(authorized=authorized,muted=getattr(self,"local_receipt_muted",True))

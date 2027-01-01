@@ -315,6 +315,10 @@ class ActionEvidence:
     path: str = field(default="",repr=False)
     source_url: str = field(default="",repr=False)
     blank: bool = False
+    browser_engine: str = ""
+
+    def __post_init__(self):
+        if self.app=="chrome" and self.browser_engine=="":object.__setattr__(self,"browser_engine","chrome")
 
 
 @dataclass(frozen=True)
@@ -611,27 +615,33 @@ def _rank_request(text):
     return None
 
 
-def _direct_app_request(text):
+def _browser_app_words(browser_engine):
+    generic=("browser","ब्राउज़र")
+    return (("edge","microsoft edge","एज","माइक्रोसॉफ्ट एज") if browser_engine=="edge" else ("chrome","google chrome","क्रोम"))+generic
+
+
+def _direct_app_request(text,browser_engine="chrome"):
     """Whole explicit app launch/focus request, fixed reusable app identities."""
     value=_norm(_addressed_text(text)).strip(" .!")
     value=re.sub(r"^(?:(?:please|kindly|ab|now)\b[ ,:]+)+","",value)
-    aliases={"chrome":("chrome","browser","क्रोम","ब्राउज़र"),
+    aliases={"chrome":("chrome","google chrome","क्रोम"),"edge":("edge","microsoft edge","एज","माइक्रोसॉफ्ट एज"),
+             "browser":("browser","ब्राउज़र"),"brave":("brave","brave browser","ब्रेव"),
              "notepad":("notepad","note pad","नोटपैड","नोट पैड")}
     for app,words in aliases.items():
         target="(?:"+"|".join(map(re.escape,words))+")"
         if (re.fullmatch(r"(?:open|launch|start)\s+(?:the\s+)?"+target,value) or
                 re.fullmatch(target+r"\s+(?:kholo|khol do|open karo|खोलो|खोल दो)",value)):
-            return app,"open"
+            return ("chrome" if app in (browser_engine,"browser") else ("unapproved_browser" if app in ("chrome","edge","brave") else app)),"open"
         if (re.fullmatch(r"(?:switch to|return to|go back to)\s+(?:the\s+)?"+target,value) or
                 re.fullmatch(target+r"\s+(?:(?:par|mein|me)\s+)?(?:wapas jao|waapas jao|switch karo|वापस जाओ)",value)):
-            return app,"switch"
+            return ("chrome" if app in (browser_engine,"browser") else ("unapproved_browser" if app in ("chrome","edge","brave") else app)),"switch"
     return None,None
 
 
 def sequence_command_kind(text):
     """Independent exact vocabulary; no model-derived action fields."""
     if not _plain(text,MAX_TRANSCRIPT) or _private_text(text):return None
-    if text=="Open chrome" or text=="Open Chrome":return "open_chrome"
+    if text in ("Open chrome","Open Chrome","Open browser","Open Browser","Open Edge","Open edge","Open Microsoft Edge"):return "open_chrome"
     if text.startswith("Search for ") and _direct_search_query(text)==text[len("Search for "):]:return "search"
     if text in tuple("Open "+rank+" result" for rank in ("first","second","third","fourth","fifth")) and _rank_request(text) is not None:return "open_result"
     if text=="Summarize this screen" and _read_only_request(text):return "summarize"
@@ -1250,7 +1260,7 @@ class UnifiedSessionAuthority:
         self._admit_switch_turn(transcript,voice_revision,command_revision,voice_current)
         browser=self._lanes["browser"]
         interpreted=_addressed_text(transcript)
-        app,mode=_direct_app_request(interpreted)
+        app,mode=_direct_app_request(interpreted,browser.browser_engine)
         if (self._active!="selected" or "chrome" not in browser.approved_apps or
                 _private_text(transcript) or "?" in transcript or _indirect(interpreted) or
                 (query is not None and not _imperative(interpreted)) or
@@ -1387,7 +1397,12 @@ class UnifiedSessionAuthority:
                     return child._begin_command(transcript,voice_revision,command_revision,voice_current=voice_current,named_alias=alias)
                 self._admit_switch_turn(transcript,voice_revision,command_revision,voice_current)
                 raise Rejected("Named reviewed target is unavailable, ambiguous, or already the selected lane's exact active window; no input sent.")
-            if self.active_lane=="selected" and (direct_query is not None or _direct_app_request(interpreted) in (("chrome","open"),("chrome","switch"))):
+            browser_scope=self._lanes.get("browser")
+            direct_app_request=_direct_app_request(interpreted,browser_scope.browser_engine if browser_scope is not None else "chrome")
+            if direct_app_request[0]=="unapproved_browser":
+                self._admit_switch_turn(transcript,voice_revision,command_revision,voice_current)
+                raise Rejected("Requested browser is not the explicitly selected engine; no fallback or launch.")
+            if self.active_lane=="selected" and (direct_query is not None or direct_app_request in (("chrome","open"),("chrome","switch"))):
                 return self._reserve_route(transcript,voice_revision,command_revision,voice_current=voice_current,query=direct_query)
             child=self.active_scope
             if child is None:raise Rejected("No active reviewed unified lane.")
@@ -1471,6 +1486,7 @@ class ControlSession:
                  allow_compound_research=False,
                  allow_compound_comparison=False,
                  allow_subject_comparison=False,
+                 browser_engine="chrome",
                  selected_route_identity=None,
                  authority=None, lane=None,
                  clock=time.monotonic):
@@ -1478,6 +1494,8 @@ class ControlSession:
                 type(selected_structural) is not bool or
                 type(allow_live_frames) is not bool or type(hands_free_consent) is not bool or type(allow_reply_slot) is not bool or type(direct_file_save) is not bool or
                 type(approved_apps) is not tuple or (not approved_apps and not selected_structural) or
+                type(browser_engine) is not str or browser_engine not in ("chrome","edge") or
+                (browser_engine!="chrome" and "chrome" not in approved_apps) or
                 type(selected_targets) is not tuple or
                 (bool(selected_targets) and (not selected_structural or allow_live_frames or
                                              not _validate_selected_pair(selected_targets,active_selected_alias))) or
@@ -1542,6 +1560,7 @@ class ControlSession:
         self._output_folder=output_folder
         self._output_directory=str(path.parent) if output_path is not None else output_folder
         self._approved_apps=approved_apps
+        self._browser_engine=browser_engine
         self._approved_hosts=approved_hosts
         self._allow_provider_frames=allow_provider_frames
         self._allow_live_frames=allow_live_frames
@@ -1624,6 +1643,8 @@ class ControlSession:
     def output_directory(self): return self._output_directory
     @property
     def approved_apps(self): return self._approved_apps
+    @property
+    def browser_engine(self):return self._browser_engine
     @property
     def approved_hosts(self): return self._approved_hosts
     @property
@@ -2181,7 +2202,7 @@ class ControlSession:
             if not _identity_valid(frame.identity):return False
             identity_key=":".join(str(getattr(frame.identity,name)) for name in ("app","hwnd","pid","creation_time","nonce"))
             _validate_frame(frame,frame.identity,now)
-            return (frame.identity.app=="chrome" and identity_key==self._identities.get("chrome") and
+            return (frame.identity.app=="chrome" and frame.identity.browser_engine==self.browser_engine and identity_key==self._identities.get("chrome") and
                     frame.verified_url==self._browser_url==state["records"][-1][0] and
                     _public_url(frame.verified_url,self.approved_hosts,result=True) and
                     frame.settled is True and sum(a.id=="chrome_results" for a in frame.affordances)==1 and
@@ -2594,6 +2615,7 @@ class ControlSession:
                    if selected and self.paired_selected and self.selected_structural_direct_save else sequence_kinds(commands))
             if (kinds is None or (selected and (not self.paired_selected or not self.selected_structural_direct_save)) or
                     (not selected and (getattr(self,"_authority",None) is not None or "chrome" not in self.approved_apps)) or
+                    (not selected and kinds is not None and any(kind=="open_chrome" and _direct_app_request(command,self.browser_engine)!=("chrome","open") for command,kind in zip(commands,kinds))) or
                     not self._live() or self._commands>=self.max_commands or type(voice_revision) is not int or voice_revision<=self._last_voice or
                     type(command_revision) is not int or command_revision<=self._last_turn or not callable(voice_current)):
                 raise Rejected("No exact locally reviewed sequence for the current capability is authorized.")
@@ -2835,7 +2857,7 @@ class ControlSession:
                           _word(_norm(transcript),("first","second","third","fourth","fifth","1st","2nd","3rd","4th","5th","1","2","3","4","5","pehla","pehli","dusra","doosra","teesra","पहला","पहली","दूसरा","दूसरी","तीसरा","चौथा","पाँचवाँ")))
             reference_only=(not read_only and direct_query is None and not ordinal_only and _reference_request(interpreted))
             candidate=_search_candidate(interpreted)
-            direct_app,direct_app_mode=(None,None) if mapped_alias is not None else _direct_app_request(interpreted)
+            direct_app,direct_app_mode=(None,None) if mapped_alias is not None else _direct_app_request(interpreted,self.browser_engine)
             if direct_app is not None and (direct_app not in self.approved_apps or
                     (direct_app_mode=="switch" and not self._identities.get(direct_app)) or
                     (direct_app=="notepad" and self.output_folder is not None and
@@ -2985,7 +3007,7 @@ class ControlSession:
             observed_revision=""
             if kind=="launch":
                 if not value and not url and not title and ordinal==0 and evidence is None and not current:
-                    appwords=("chrome","क्रोम","browser","ब्राउज़र") if app=="chrome" else ("notepad","note pad","नोटपैड","नोट पैड")
+                    appwords=_browser_app_words(self.browser_engine) if app=="chrome" else ("notepad","note pad","नोटपैड","नोट पैड")
                     explicit=_word(heard,appwords) and _word(heard,("open","launch","start","kholo","khol","खोलो","खोल"))
                     implied=(app=="chrome" and self._search_intent(heard,self._last_search) or
                              app=="notepad" and (_word(heard,appwords) or self._summary is not None and self.output_directory is not None) and _word(heard,("write","type","save","likho","likh","लिखो","लिख","सेव")))
@@ -3068,7 +3090,7 @@ class ControlSession:
                 # structural effect review. Chrome navigation must use links.
                 ok=(value in STRUCTURAL and value in selected_structural_kinds(command) and not url and not title and ordinal==0 and evidence is None)
             elif kind=="switch":
-                appwords=("chrome","क्रोम","browser","ब्राउज़र") if app=="chrome" else ("notepad","note pad","नोटपैड","नोट पैड")
+                appwords=_browser_app_words(self.browser_engine) if app=="chrome" else ("notepad","note pad","नोटपैड","नोट पैड")
                 ok=(not value and not url and not title and ordinal==0 and evidence is None and
                     (command.direct_app==app or (_word(heard,appwords) and
                     _word(heard,("switch","open","show","kholo","खोलो","write","save","likh","लिख")))))
@@ -3168,6 +3190,7 @@ class ControlSession:
             else:
                 valid=(type(evidence) is ActionEvidence and evidence.kind==permit.kind and evidence.app==permit.app and
                     evidence.verified is True and _plain(evidence.identity_key,256) and
+                    evidence.browser_engine==(self.browser_engine if permit.app=="chrome" else "") and
                     (not permit.expected_identity or evidence.identity_key==permit.expected_identity))
             if valid:
                 kind=permit.kind

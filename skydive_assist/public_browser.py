@@ -118,6 +118,7 @@ class PublicBrowserScope:
     hosts: tuple[str, ...]
     max_actions: int = 16
     ttl_seconds: int = 300
+    browser_engine: str = "chrome"
 
 
 def _validate_scope(scope):
@@ -127,6 +128,8 @@ def _validate_scope(scope):
             or type(scope.max_actions) is not int or not 1 <= scope.max_actions <= 64
             or type(scope.ttl_seconds) is not int or not 1 <= scope.ttl_seconds <= 1800):
         raise Rejected("Authorize exact lowercase public host names and bounded browser budgets.")
+    if type(scope.browser_engine) is not str or scope.browser_engine not in ("chrome","edge"):
+        raise Rejected("Explicitly select one installed supported browser engine.")
 
 
 @dataclass(frozen=True)
@@ -595,8 +598,9 @@ class PublicBrowserTarget(native.DesktopTarget):
     """One isolated owned Chrome, exact local scope, one cancellable operation lane."""
     def __init__(self, descriptor, scope: PublicBrowserScope):
         _validate_scope(scope)
-        if type(descriptor) is not native.DesktopWindow or descriptor.application != "chrome":
-            raise Rejected("Public browsing requires the exact freshly launched isolated Chrome.")
+        if (type(descriptor) is not native.DesktopWindow or descriptor.application != "chrome"
+                or descriptor.browser_engine!=scope.browser_engine):
+            raise Rejected("Public browsing requires the exact freshly launched isolated selected browser engine.")
         super().__init__(descriptor)
         self._scope = scope
         self._deadline = time.monotonic() + scope.ttl_seconds
@@ -633,15 +637,14 @@ class PublicBrowserTarget(native.DesktopTarget):
         geometry = native._geometry(hwnd)
         root = native._root(uia, hwnd, pid)
         _, tab_id = self._tab(uia, root)
-        fields = [item for item in native._visible_elements(uia, root, 50004, pid)
-                  if item.CurrentName == "Address and search bar"]
+        fields = self._browser_address_fields(uia,root)
         if len(fields) != 1:
-            raise Rejected("Chrome address and search bar is unavailable or ambiguous.")
+            raise Rejected("Selected browser address and search bar is unavailable or ambiguous.")
         edit = fields[0]
         native._element_safe(edit, pid)
         actual = native._value(edit, module).CurrentValue
         if not self._expected(actual, expected, query):
-            raise Rejected("Selected Chrome is not on the exact approved page; no page content captured.")
+            raise Rejected("Selected browser is not on the exact approved page; no page content captured.")
         doc_id = doc_bounds = None
         links = visible_text = ranked_results = ()
         if actual != "about:blank":
@@ -649,7 +652,7 @@ class PublicBrowserTarget(native.DesktopTarget):
         page = _Page(geometry, tab_id, native._runtime(edit), native._bounds(edit, geometry), actual,
                      doc_id, doc_bounds, links, visible_text, ranked_results)
         if self._require_foreground() != hwnd or native._geometry(hwnd) != geometry:
-            raise Rejected("Selected Chrome identity or geometry changed during observation.")
+            raise Rejected("Selected browser identity or geometry changed during observation.")
         return page, edit
 
     def _document_state(self, uia, module, root, geometry, actual, query):
@@ -657,7 +660,7 @@ class PublicBrowserTarget(native.DesktopTarget):
         docs = [item for item in native._visible_elements(uia, root, 50030, pid, 32)
                 if not query or (type(item.CurrentName) is str and item.CurrentName.endswith(" - Google Search"))]
         if len(docs) != 1:
-            raise Rejected("No unique visible supported Chrome document found.")
+            raise Rejected("No unique visible supported browser document found.")
         doc = docs[0]
         native._element_safe(doc, pid)
         # A new omnibox value alone is NOT a committed page. Chromium's
@@ -666,7 +669,7 @@ class PublicBrowserTarget(native.DesktopTarget):
         # the current address and never capture page text on uncertainty.
         committed_url = _accessible_value(doc, module, lambda value: type(value) is str and value == actual)
         if committed_url != actual:
-            raise Rejected("Chrome loaded document URL has not independently matched the approved address.")
+            raise Rejected("Browser loaded document URL has not independently matched the approved address.")
         doc_id = native._runtime(doc)
         doc_bounds = native._bounds(doc, geometry)
         links, visible_text = _collect_document(uia, module, doc, geometry, pid, doc_bounds, self._scope.hosts)
@@ -687,10 +690,12 @@ class PublicBrowserTarget(native.DesktopTarget):
                 regions.append(before.doc_bounds)
             self._require_foreground()
             png = native._capture_png(self.identity.hwnd, before.geometry, tuple(regions))
+            if self.identity.browser_engine=="edge":
+                png=native._mask_edge_browser_regions(png,before.geometry,tuple(regions))
             self._live(local_cancelled)
             after, _ = self._browser_state(uia, module, self._current_url, self._current_query)
             if before != after:
-                raise Rejected("Chrome visible semantic document state changed during capture; recapture.")
+                raise Rejected("Browser visible semantic document state changed during capture; recapture.")
             self._live(local_cancelled)
             self._tab_id = after.tab_id
             affordances = [DesktopAffordance("chrome_address", after.edit_bounds, after.url)]
@@ -709,7 +714,7 @@ class PublicBrowserTarget(native.DesktopTarget):
         if cancel is not None and not isinstance(cancel, threading.Event):
             raise Rejected("A local cancellation event is required.")
         if not self._browser_lane.acquire(blocking=False):
-            raise Rejected("Another selected Chrome operation is in progress; no action queued.")
+            raise Rejected("Another selected browser operation is in progress; no action queued.")
         try:
             self._pending = None
             result = self._capture_browser(cancel)
@@ -725,7 +730,7 @@ class PublicBrowserTarget(native.DesktopTarget):
         if not isinstance(cancel,threading.Event):
             raise Rejected("A local cancellation event is required for live observation.")
         if not self._browser_lane.acquire(blocking=False):
-            raise Rejected("Another selected Chrome operation is in progress; no live capture queued.")
+            raise Rejected("Another selected browser operation is in progress; no live capture queued.")
         try:
             self._pending=None
             if cancel.is_set():
@@ -744,7 +749,7 @@ class PublicBrowserTarget(native.DesktopTarget):
     def capture(self):
         """Fresh authorized read-only app capture; does not mint action authority."""
         if not self._browser_lane.acquire(blocking=False):
-            raise Rejected("Another selected Chrome operation is in progress.")
+            raise Rejected("Another selected browser operation is in progress.")
         try:
             self._pending = None
             return self._capture_browser(None).frame
@@ -811,7 +816,7 @@ class PublicBrowserTarget(native.DesktopTarget):
 
     def _navigate(self, url, query, observed, cancel, guard_ok, link,*,return_previous=False,ranked_result=None):
         if not self._browser_lane.acquire(blocking=False):
-            raise Rejected("Another selected Chrome operation is in progress; no action queued.")
+            raise Rejected("Another selected browser operation is in progress; no action queued.")
         try:
             self._authorize(observed, cancel, guard_ok)
             if ranked_result is not None and verified_organic_result(observed,ranked_result.ordinal,self._scope.hosts)!=ranked_result:
@@ -902,8 +907,8 @@ class PublicBrowserTarget(native.DesktopTarget):
                         try:
                             fresh, _ = self._browser_state(uia, module, url, query)
                         except Rejected as exc:
-                            if str(exc) not in {"No unique visible supported Chrome document found.",
-                                               "Chrome loaded document URL has not independently matched the approved address."}:
+                            if str(exc) not in {"No unique visible supported browser document found.",
+                                               "Browser loaded document URL has not independently matched the approved address."}:
                                 raise
                         else:
                             if (fresh.doc_id is not None and fresh.doc_bounds and fresh.geometry == geometry
@@ -949,7 +954,7 @@ def launch_public_browser(scope: PublicBrowserScope, cancel: threading.Event):
     _validate_scope(scope)
     if not isinstance(cancel, threading.Event) or cancel.is_set():
         raise Rejected("An active local control-session cancellation is required.")
-    descriptor = native.launch_fresh_app("chrome", cancel)
+    descriptor = native.launch_fresh_app(scope.browser_engine, cancel)
     if cancel.is_set():
         raise Rejected("Public browser launch stopped; already opened window remains detached.")
     return PublicBrowserTarget(descriptor, scope)

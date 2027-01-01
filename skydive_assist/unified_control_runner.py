@@ -187,7 +187,7 @@ class UnifiedControlRunner:
                     # No target to activate. The source remains exact and
                     # foreground; no app launch is implied by lane selection.
                     if not guard():raise Rejected("Unified lane selection revoked.")
-                    return finish(ControlResult((),"Browser lane selected. No browser window opened or activated; request Open Chrome separately."
+                    return finish(ControlResult((),"Browser lane selected. No browser window opened or activated; request Open "+("Microsoft Edge" if self.browser_runner.scope.browser_engine=="edge" else "Chrome")+" separately."
                         if route is None else "Browser lane selected without an initial window activation."))
                 if self._retained_browser is None:raise Rejected("No retained browser target for lane return.")
                 destination,prior=self._retained_browser

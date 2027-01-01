@@ -247,6 +247,10 @@ class ControlRunner:
         actions = []
         def finish(p, e):
             check()
+            if type(e) is ActionEvidence and e.app=="chrome" and p.kind!="launch":
+                if self.browser is None or self.browser.identity.browser_engine!=self.scope.browser_engine:
+                    raise Rejected("CONTROL: Exact selected browser engine changed.")
+                e=replace(e,browser_engine=self.browser.identity.browser_engine)
             self.scope.finish(p, e)
             actions.append(p.kind)
         def native_foreground(target):
@@ -273,17 +277,20 @@ class ControlRunner:
             p = permit("launch", app)
             target = None
             try:
-                report("acting", "Opening an explicitly granted new " + app + " window.")
+                app_label=("Microsoft Edge" if self.scope.browser_engine=="edge" else "Google Chrome") if app=="chrome" else "Notepad"
+                report("acting", "Opening an explicitly granted new " + app_label + " window.")
                 if app == "chrome":
                     from .public_browser import PublicBrowserScope, launch_public_browser
                     target = launch_public_browser(PublicBrowserScope(tuple(self.scope.approved_hosts),
-                        max_actions=self.scope.max_actions, ttl_seconds=300), native_cancel)
+                        max_actions=self.scope.max_actions, ttl_seconds=300,browser_engine=self.scope.browser_engine), native_cancel)
+                    if target.identity.browser_engine!=self.scope.browser_engine:
+                        raise Rejected("CONTROL: Launched browser does not match the explicitly selected engine.")
                     native_foreground(target)
                     actual = target.observe(native_cancel)
                     if actual.url != "about:blank":
                         raise Rejected("CONTROL: Launched browser is not a verified fresh blank window.")
                     finish(p, ActionEvidence("launch", app, _identity_key(target.identity),
-                                               True, url=actual.url, blank=True))
+                                               True, url=actual.url, blank=True,browser_engine=target.identity.browser_engine))
                     self.browser = target
                 elif app == "notepad":
                     from .desktop_native import DesktopTarget, launch_fresh_app
@@ -308,6 +315,8 @@ class ControlRunner:
         def browser_observation(*, activate=True):
             if self.browser is None:
                 return None
+            if self.browser.identity.browser_engine!=self.scope.browser_engine:
+                raise Rejected("CONTROL: Exact selected browser engine changed.")
             if activate:
                 native_foreground(self.browser)
             else:
@@ -588,20 +597,21 @@ class ControlRunner:
             # provider planning. A switch never launches a missing app.
             app=command.direct_app
             mode=command.direct_app_mode
+            label=("Microsoft Edge" if self.scope.browser_engine=="edge" else "Google Chrome") if app=="chrome" else "Notepad"
             target=self.browser if app=="chrome" else self.notepad if app=="notepad" else None
             if target is None:
                 if mode!="open":
                     raise Rejected("CONTROL: No exact previously authorized app window to switch to.")
                 launch(app)
-                return ControlResult(tuple(actions),"Verified fresh "+app+" window opened.")
+                return ControlResult(tuple(actions),"Verified fresh "+label+" window opened.")
             p=permit("switch",app,target_verified=True)
             try:
-                report("acting","Returning to the exact already authorized "+app+" window.")
+                report("acting","Returning to the exact already authorized "+label+" window.")
                 native_foreground(target)
                 if target._require_foreground()!=target.identity.hwnd:
                     raise Rejected("CONTROL: Exact requested app did not become foreground.")
                 finish(p,ActionEvidence("switch",app,_identity_key(target.identity),True))
-                return ControlResult(tuple(actions),"Exact authorized "+app+" window is foreground and independently verified.")
+                return ControlResult(tuple(actions),"Exact authorized "+label+" window is foreground and independently verified.")
             except Exception:
                 self.scope.fail(p)
                 raise
@@ -687,6 +697,7 @@ class ControlRunner:
                     raise Rejected("CONTROL: Exact research ledger unavailable.")
                 visited=local.get("visited_urls",())
                 context={"compound_research":True,"research_topic":command.compound_topic,
+                         "browser_engine":self.scope.browser_engine,
                          "required_sources":command.compound_source_count,
                          "explicit_compare_and_recommend":command.compound_compare,
                          "subject_criteria":list(command.subject_criteria),
@@ -754,13 +765,13 @@ class ControlRunner:
                     return ControlResult(tuple(actions),"Research stopped without a verified new file. "+
                         ("Model clarification: "+value if kind=="reply" else "No broader completion claimed."))
                 if kind=="launch":
-                    if value!="chrome":raise Rejected("CONTROL: Research cannot launch another app.")
+                    if value!=self.scope.browser_engine:raise Rejected("CONTROL: Research cannot launch another app or browser engine.")
                     launch("chrome")
                     continue
                 if kind=="search":
                     if value!=command.compound_topic:raise Rejected("CONTROL: Research query must equal the exact spoken public topic.")
                     actual=stage_observation()
-                    if actual is None:raise Rejected("CONTROL: No exact isolated Chrome research target.")
+                    if actual is None:raise Rejected("CONTROL: No exact isolated selected browser research target.")
                     p=permit("search","chrome",value=value,target_verified=True)
                     try:
                         report("acting","Searching the exact user-spoken public research topic.")
@@ -925,17 +936,19 @@ class ControlRunner:
             for _ in range(6):
                 check()
                 actual = browser_observation()
-                context = {"approved_apps": list(self.scope.approved_apps),
+                external_app=lambda name:self.scope.browser_engine if name=="chrome" else name
+                context = {"approved_apps": [external_app(name) for name in self.scope.approved_apps],
+                           "browser_engine":self.scope.browser_engine,
                            "approved_public_hosts": list(self.scope.approved_hosts),
-                           "opened_apps": [name for name,target in (("chrome",self.browser),("notepad",self.notepad)) if target is not None],
+                           "opened_apps": [external_app(name) for name,target in (("chrome",self.browser),("notepad",self.notepad)) if target is not None],
                            "new_file_path_granted": bool(self.output_path),
                            "prior_local_page_summary_available": self.scope.summary_text is not None,
                            "remaining_actions": self.scope.remaining_actions,
                            "direct_search_query":command.search_query,
-                           "verified_receipts": [{"kind": x.kind, "app": x.app} for x in self.scope.receipts],
+                           "verified_receipts": [{"kind": x.kind, "app": external_app(x.app)} for x in self.scope.receipts],
                            "verified_steps_this_turn": list(actions)}
                 kinds = ["reply","done","stop"]
-                if any(name not in context["opened_apps"] for name in self.scope.approved_apps):
+                if any(name not in context["opened_apps"] for name in context["approved_apps"]):
                     kinds.append("launch")
                 screen = None
                 screen_parts = ()
@@ -988,9 +1001,9 @@ class ControlRunner:
                     return ControlResult(tuple(actions), ("Verified local steps: "+", ".join(actions)+". " if actions else "")
                                          + "Model reply (not native verification): "+proposal.argument)
                 if proposal.kind == "launch":
-                    if proposal.argument not in self.scope.approved_apps:
-                        raise Rejected("CONTROL: App outside local grant.")
-                    launch(proposal.argument)
+                    if proposal.argument not in context["approved_apps"]:
+                        raise Rejected("CONTROL: App or browser engine outside local grant.")
+                    launch("chrome" if proposal.argument==self.scope.browser_engine else proposal.argument)
                     if proposal.argument=="notepad":
                         return ControlResult(tuple(actions),"Verified new blank Notepad window opened.")
                     continue

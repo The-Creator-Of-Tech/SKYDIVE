@@ -289,8 +289,8 @@ class DesktopController:
         dialog=tk.Toplevel(parent)
         dialog.title("Select a verified application")
         dialog.transient(parent)
-        ttk.Label(dialog,text="Launch a new isolated Chrome profile or select a fresh blank Notepad. "
-                  "Personal Chrome is excluded. No capture or provider transfer occurs from selection alone.",
+        ttk.Label(dialog,text="Launch a new isolated Microsoft Edge or Google Chrome profile, or select a fresh blank Notepad. "
+                  "Personal browser profiles are excluded. No capture or provider transfer occurs from selection alone.",
                   wraplength=410).pack(padx=12,pady=10)
         choices=tk.Listbox(dialog,height=max(2,min(6,len(options))),exportselection=False)
         for option in options:
@@ -303,10 +303,14 @@ class DesktopController:
                 picked.append(options[indices[0]])
                 dialog.destroy()
         ttk.Button(dialog,text="Select exact window",command=choose).pack(pady=8)
+        def launch_edge():
+            picked.append("launch_edge")
+            dialog.destroy()
+        ttk.Button(dialog,text="Launch isolated Microsoft Edge",command=launch_edge).pack(pady=(0,6))
         def launch():
             picked.append("launch_isolated")
             dialog.destroy()
-        ttk.Button(dialog,text="Launch isolated Chrome",command=launch).pack(pady=(0,6))
+        ttk.Button(dialog,text="Launch isolated Google Chrome",command=launch).pack(pady=(0,6))
         def launch_note():
             picked.append("launch_notepad")
             dialog.destroy()
@@ -324,6 +328,8 @@ class DesktopController:
         self.root.wait_window(dialog)
         if not picked or not self._review_valid(review_generation):
             return False
+        if picked[0]=="launch_edge":
+            return self._confirm_launch_edge()
         if picked[0]=="launch_isolated":
             return self._confirm_launch_chrome()
         if picked[0]=="launch_notepad":
@@ -335,11 +341,19 @@ class DesktopController:
         return self._install_target(picked[0])
 
     def _confirm_launch_chrome(self,pending_query=None,*,consent_guard=lambda:True):
+        return self._confirm_launch_browser("chrome",pending_query,consent_guard=consent_guard)
+
+    def _confirm_launch_edge(self,pending_query=None,*,consent_guard=lambda:True):
+        return self._confirm_launch_browser("edge",pending_query,consent_guard=consent_guard)
+
+    def _confirm_launch_browser(self,engine,pending_query=None,*,consent_guard=lambda:True):
+        if engine not in ("chrome","edge"):return False
+        label="Microsoft Edge" if engine=="edge" else "Google Chrome"
         review_generation=self._review_generation()
         if self._busy():
             return False
-        if not messagebox.askyesno("Launch new isolated Chrome?",
-            "Open the installed signed Google Chrome in a new temporary isolated profile with a single blank tab. "
+        if not messagebox.askyesno("Launch new isolated "+label+"?",
+            "Open the installed signed "+label+" in a new temporary isolated profile with a single blank tab. "
             "No personal browser profile or website is shared. This explicitly launched browser stays open until you close it.",
             parent=self._dialog_parent()):
             return False
@@ -348,14 +362,15 @@ class DesktopController:
             return False
         from .desktop_native import launch_fresh_app
         def run(cancel,generation):
-            descriptor=launch_fresh_app("chrome",cancel=cancel)
+            descriptor=launch_fresh_app(engine,cancel=cancel)
+            if descriptor.browser_engine!=engine:raise Rejected("Selected browser engine changed; no target accepted.")
             with self.lock:
                 if generation==self.generation and not cancel.is_set():
                     self.events.put_nowait((generation,"selected",descriptor))
                     if pending_query:
                         self.events.put_nowait((generation,"transcript",pending_query))
                     return True
-        return self._start("launch",run,"acting","Launching verified isolated Chrome. Stop prevents any further action.",
+        return self._start("launch",run,"acting","Launching verified isolated "+label+". Stop prevents any further action.",
                            "Local app launch only",review_generation=review_generation)
 
     def _confirm_launch_notepad(self,pending_text=None,*,consent_guard=lambda:True):
@@ -540,6 +555,10 @@ class DesktopController:
         if launch and expected_app is None:
             return (self._review_local_exact("chrome",launch.group(1)) if launch.group(1)
                     else self._confirm_launch_chrome())
+        edge_launch=re.fullmatch(r"(?:open|launch|start)\s+(?:microsoft\s+)?edge(?:\s+and\s+(?:search(?:\s+for)?|find)\s+(.{1,200}))?[.!]?",objective.strip(),re.I)
+        if edge_launch and expected_app is None:
+            return (self._review_local_exact("edge",edge_launch.group(1)) if edge_launch.group(1)
+                    else self._confirm_launch_edge())
         note_launch=re.fullmatch(r"(?:open|launch|start)\s+(?:microsoft\s+)?notepad(?:\s+and\s+(?:type|write)\s+(.{1,1000}))?[.!]?",objective.strip(),re.I)
         if note_launch and expected_app is None:
             return (self._review_local_exact("notepad",note_launch.group(1)) if note_launch.group(1)
@@ -549,7 +568,8 @@ class DesktopController:
         if self.target is None or self.preview_frame is None:
             self._display("error","Select a fresh app and capture its local preview first.")
             return False
-        if expected_app is not None and self.target.identity.app!=expected_app:
+        if expected_app is not None and (self.target.identity.app!=("chrome" if expected_app=="edge" else expected_app)
+                or expected_app in ("chrome","edge") and self.target.identity.browser_engine!=expected_app):
             self._display("error","Reviewed task target changed. Select the exact approved app again.")
             return False
         if not self.hotkey.available:
@@ -665,7 +685,9 @@ class DesktopController:
     def _choose_local_task_target(self,app):
         """Read-only compatible window metadata; final user consent names exact target."""
         from .desktop_native import list_desktop_windows
-        options=[item for item in list_desktop_windows() if item.application==app]
+        logical="chrome" if app=="edge" else app
+        options=[item for item in list_desktop_windows() if item.application==logical
+                 and (app not in ("chrome","edge") or item.browser_engine==app)]
         current=getattr(self.target,"descriptor",None)
         if current in options:
             return current
@@ -708,9 +730,11 @@ class DesktopController:
         if not self.hotkey.available:
             self._display("error","LOCAL-HOTKEY: Emergency shortcut unavailable. No native input authorized.")
             return False
-        if app not in {"notepad","chrome"} or not isinstance(objective,str) or not objective.strip():
+        if app not in {"notepad","chrome","edge"} or not isinstance(objective,str) or not objective.strip():
             self._display("error","LOCAL-SCOPE: Unsupported exact task.")
             return False
+        engine=app if app in ("chrome","edge") else ""
+        app="chrome" if engine else app
         try:
             from .desktop_broker import _plain
             if app=="notepad" and not _plain(objective,8000,multiline=True):
@@ -721,7 +745,7 @@ class DesktopController:
             self._display("error","LOCAL-SCOPE: "+str(exc))
             return False
         try:
-            descriptor=self._choose_local_task_target(app)
+            descriptor=self._choose_local_task_target(engine or app)
         except Rejected as exc:
             self._display("error","LOCAL-TARGET: "+str(exc))
             return False
@@ -747,7 +771,7 @@ class DesktopController:
             except Rejected as exc:
                 self._display("error","LOCAL-PATH: "+str(exc))
                 return False
-        target_label=("Launch a new verified blank "+app if descriptor=="launch" else "Use exact selected "+descriptor.label)
+        target_label=("Launch a new verified blank "+({"edge":"Microsoft Edge","chrome":"Google Chrome"}.get(engine,app)) if descriptor=="launch" else "Use exact selected "+descriptor.label)
         details=("Type exactly this non-sensitive literal text:\n"+objective if app=="notepad"
                  else "Perform this exact public Google search:\n"+objective)
         if path:
@@ -777,16 +801,16 @@ class DesktopController:
                     return
                 if descriptor=="launch":
                     stage="LAUNCH"
-                    self._emit(generation,"acting","LOCAL-LAUNCH: Opening verified fresh "+app+". No input sent.")
-                    selected=launch_fresh_app(app,cancel=cancel)
+                    self._emit(generation,"acting","LOCAL-LAUNCH: Opening verified fresh "+({"edge":"Microsoft Edge","chrome":"Google Chrome"}.get(engine,app))+". No input sent.")
+                    selected=launch_fresh_app(engine or app,cancel=cancel)
                 else:
                     selected=descriptor
                 if cancel.is_set():
                     return
                 stage="TARGET"
                 target=DesktopTarget(selected)
-                if target.identity.app!=app:
-                    raise Rejected("Selected native app identity differs from user-approved type.")
+                if target.identity.app!=app or (engine and target.identity.browser_engine!=engine):
+                    raise Rejected("Selected native app or browser engine differs from user-approved type.")
                 stage="FOCUS"
                 self._emit(generation,"capturing","LOCAL-FOCUS: Activating selected app. If Windows refuses, click its title bar and release input within 12 seconds.")
                 self._foreground(target,cancel)

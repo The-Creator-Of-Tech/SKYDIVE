@@ -93,7 +93,7 @@ _OPERATIONS = frozenset({"open_app", "switch_app", "search", "open_result",
                         "summarize", "teach", "back", "save_direct", "save_notepad",
                         "research_report", "subject_report", "compare_retained", "save_combined",
                         "scroll", "switch_reviewed"})
-_APPS = frozenset({"chrome", "notepad", "paint", "calculator"})
+_APPS = frozenset({"chrome", "edge", "notepad", "paint", "calculator"})
 _SYSTEM = """Interpret the deliberately addressed English, Hindi or Hinglish user
 objective semantically. You are a proposal-only planner, never an executor.
 Return {status, goal, steps, clarification, draft}. status is ready, clarify,
@@ -139,7 +139,7 @@ no other operations or subject criteria, no browser-lane transitions. Do not
 claim that inactive frames remain unchanged. At most five proposed steps
 when standalone_sequence is offered; otherwise at most four. A reviewed standalone browser sequence can combine exact search,
 open_result, summarize, back and one final named save_direct or save_notepad;
-optionally Open Chrome first. It must establish its own search before ordinal
+optionally open the explicitly offered installed browser first; never substitute Chrome for Edge or Edge for Chrome. It must establish its own search before ordinal
 navigation, and a current sequence-owned summary before saving. Navigation
 invalidates prior summary. No cross-window structural controls, generic mouse
 input, repeated save, unsupported app or arbitrary action. Use a single
@@ -208,7 +208,7 @@ def _caps_ok(caps):
             and type(caps.research_compare) is bool and type(caps.subject_compare) is bool and type(caps.local_filename_choice) is bool and type(caps.sequence_enabled) is bool
             and all(type(x) is str for x in (*caps.operations,*caps.apps,*caps.reviewed_apps))
             and len(set(caps.operations))==len(caps.operations) and set(caps.operations)<=_OPERATIONS
-            and len(set(caps.apps))==len(caps.apps) and set(caps.apps)<=_APPS
+            and len(set(caps.apps))==len(caps.apps) and set(caps.apps)<=_APPS and len(set(caps.apps)&{"chrome","edge"})<=1
             and len(set(caps.reviewed_apps))==len(caps.reviewed_apps) and set(caps.reviewed_apps)<=_APPS)
 
 
@@ -225,8 +225,10 @@ def capabilities_for(scope):
     apps=set();reviewed=set();operations=set()
     if browser is not None:
         apps.update(browser.approved_apps)
+        if "chrome" in apps and browser.browser_engine=="edge":
+            apps.remove("chrome");apps.add("edge")
         if apps:operations.update(("open_app","switch_app"))
-        if "chrome" in apps:
+        if "chrome" in browser.approved_apps:
             operations.update(("search","open_result","back"))
             if browser.allow_provider_frames:operations.update(("summarize","teach"))
             if browser.direct_file_save:operations.add("save_direct")
@@ -813,6 +815,17 @@ def _decode(response,caps,*,previous=None,transcript="",context=(),strict_schema
                 source_counts=_source_counts(transcript)
                 if source_counts and (type(step["count"]) is not int or source_counts!={step["count"]}):raise ValueError
             candidate=SemanticStep(step["kind"],step["argument"],step["count"],step["compare"],criteria,requirements,target,recommendations)
+            if candidate.kind in ("open_app","switch_app") and candidate.argument in ("chrome","edge"):
+                # Model interpretation cannot substitute another engine for
+                # a deliberately named app. A search topic may merely mention
+                # a browser, so bind only explicit open/switch expressions.
+                heard=_norm(transcript)
+                named=set()
+                for engine,words in (("chrome",r"(?:google\s+)?chrome|क्रोम"),("edge",r"(?:microsoft\s+)?edge|एज"),("brave",r"brave(?:\s+browser)?|ब्रेव")):
+                    if (re.search(r"\b(?:open|launch|start|switch to|return to|go back to)\s+(?:the\s+)?(?:"+words+r")(?:\b|\s)",heard)
+                            or re.search(r"(?:\b|\s)(?:"+words+r")\s+(?:kholo|khol do|open karo|switch karo|wapas jao|खोलो|खोल दो)",heard)):
+                        named.add(engine)
+                if named and named!={candidate.argument}:raise ValueError
             # Current schema requires an explicit typed-list field. Older
             # proposal fixtures may omit it; preserve their reviewed legacy
             # compatibility while refusing partial modern typed predicates.

@@ -45,6 +45,13 @@ class DesktopIdentity:
     creation_time: int
     executable: str
     nonce: str
+    # ``app='chrome'`` is the legacy internal public Chromium task lane,
+    # not the actual browser product. Edge must never be silently relabelled.
+    browser_engine: str = ""
+
+    def __post_init__(self):
+        if self.app == "chrome" and self.browser_engine == "":
+            object.__setattr__(self, "browser_engine", "chrome")
 
 
 @dataclass(frozen=True)
@@ -176,6 +183,12 @@ def _identity_valid(identity):
     if not isinstance(identity.executable, str) or not isinstance(identity.nonce, str):
         return False
     path = PureWindowsPath(identity.executable)
+    if identity.app == "chrome":
+        if identity.browser_engine not in ("chrome", "edge") or path.name.casefold() != (
+                "msedge.exe" if identity.browser_engine == "edge" else "chrome.exe"):
+            return False
+    elif identity.browser_engine != "":
+        return False
     return (path.is_absolute() and len(path.drive) == 2 and path.drive[1] == ":"
             and path.suffix.casefold() == ".exe" and ".." not in path.parts
             and bool(identity.nonce.strip()) and len(identity.nonce) <= 128)

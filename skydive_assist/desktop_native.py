@@ -47,6 +47,8 @@ _NATIVE_SLOT = threading.Lock()
 _MAX_OPERATION = 30.0
 _ISOLATED_CHROME = {}  # only direct, explicitly launched synthetic-profile Popen handles
 _TRUSTED_CHROME = {}
+_ISOLATED_EDGE = {}  # separate engine/PID/profile identity; never fallback to a personal instance
+_TRUSTED_EDGE = {}
 
 
 @dataclass(frozen=True)
@@ -58,10 +60,16 @@ class DesktopWindow:
     executable: str
     window_class: str
     package: str = ""
+    browser_engine: str = ""
+
+    def __post_init__(self):
+        if self.application == "chrome" and self.browser_engine == "":
+            object.__setattr__(self, "browser_engine", "chrome")
 
     @property
     def label(self):
-        return f"{'Google Chrome' if self.application == 'chrome' else 'Microsoft Notepad'} (PID {self.pid})"
+        name = ("Microsoft Edge" if self.browser_engine == "edge" else "Google Chrome") if self.application == "chrome" else "Microsoft Notepad"
+        return f"{name} (PID {self.pid})"
 
 
 @dataclass(frozen=True)
@@ -198,14 +206,14 @@ if sys.platform == "win32":
                              W.DWORD, C.c_void_p, W.LPWSTR, W.DWORD)
 
 
-def _verify_google_signature(path):
-    """Windows Authenticode verification plus actual signer name, no prompts."""
+def _verify_browser_signature(path, *, name, allowed_signers, cache):
+    """Windows Authenticode verification plus actual exact signer, no prompts."""
     try:
         info = os.stat(path)
         key = (ntpath.normcase(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
     except OSError:
-        raise Rejected("Chrome executable file identity could not be established.") from None
-    if key in _TRUSTED_CHROME:
+        raise Rejected(name+" executable file identity could not be established.") from None
+    if key in cache:
         return
     action = _GUID(0x00AAC56B, 0xCD44, 0x11D0, (C.c_ubyte * 8)(0x8C, 0xC2, 0, 0xC0, 0x4F, 0xC2, 0x95, 0xEE))
     file = _TrustFile(C.sizeof(_TrustFile), path, None, None)
@@ -216,22 +224,30 @@ def _verify_google_signature(path):
     data.flags = 0x1000  # cache-only URL retrieval, no network trust requests
     try:
         if _WinVerifyTrust(None, C.byref(action), C.byref(data)) != 0 or not data.state:
-            raise Rejected("Chrome's executable signature could not be verified.")
+            raise Rejected(name+" executable signature could not be verified.")
         provider = _TrustProvider(data.state)
         signer = _TrustSigner(provider, 0, False, 0) if provider else None
         if not signer or not signer.contents.count or not signer.contents.chain:
-            raise Rejected("Chrome's executable signer could not be verified.")
+            raise Rejected(name+" executable signer could not be verified.")
         cert = signer.contents.chain[0].cert
-        name = C.create_unicode_buffer(256)
-        length = _CertName(cert, 4, 0, None, name, len(name)) if cert else 0
-        if not 1 < length <= len(name) or name.value not in {"Google LLC", "Google Inc"}:
-            raise Rejected("Chrome executable does not have the expected Google signer.")
-        _TRUSTED_CHROME.clear()  # one bounded cached verified file identity
-        _TRUSTED_CHROME[key] = True
+        signer_name = C.create_unicode_buffer(256)
+        length = _CertName(cert, 4, 0, None, signer_name, len(signer_name)) if cert else 0
+        if not 1 < length <= len(signer_name) or signer_name.value not in allowed_signers:
+            raise Rejected(name+" executable does not have the expected publisher signer.")
+        cache.clear()  # one bounded cached verified file identity per engine
+        cache[key] = True
     finally:
         if data.state:
             data.action = 2  # CLOSE trust provider state
             _WinVerifyTrust(None, C.byref(action), C.byref(data))
+
+
+def _verify_google_signature(path):
+    return _verify_browser_signature(path,name="Chrome",allowed_signers={"Google LLC","Google Inc"},cache=_TRUSTED_CHROME)
+
+
+def _verify_microsoft_signature(path):
+    return _verify_browser_signature(path,name="Edge",allowed_signers={"Microsoft Corporation"},cache=_TRUSTED_EDGE)
 
 
 def _chrome_paths():
@@ -239,6 +255,69 @@ def _chrome_paths():
              os.environ.get("ProgramW6432"), os.environ.get("LOCALAPPDATA"))
     return {ntpath.normcase(ntpath.normpath(ntpath.join(root, "Google", "Chrome", "Application", "chrome.exe")))
             for root in roots if root and ntpath.isabs(root)}
+
+
+def _edge_paths():
+    # Stable installed Edge only. Never WebView2, Beta/Dev, PATH discovery,
+    # registry command strings, downloads or a caller-provided executable.
+    roots=(os.environ.get("ProgramFiles"),os.environ.get("ProgramFiles(x86)"),os.environ.get("ProgramW6432"),os.environ.get("LOCALAPPDATA"))
+    return {ntpath.normcase(ntpath.normpath(ntpath.join(root,"Microsoft","Edge","Application","msedge.exe")))
+            for root in roots if root and ntpath.isabs(root)}
+
+
+def _check_edge_policy():
+    """Edge policy can override --user-data-dir. Do not launch managed Edge.
+
+    Inspect only policy-key counts, not user profile contents or policy values.
+    Both Windows registry views must be accessible/absent. This deliberately
+    refuses configured policy rather than guessing effective isolation.
+    """
+    import winreg
+    for hive in (winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_32KEY,winreg.KEY_WOW64_64KEY):
+            try:
+                with winreg.OpenKey(hive,r"SOFTWARE\Policies\Microsoft\Edge",0,winreg.KEY_READ|view) as key:
+                    subkeys,values,_=winreg.QueryInfoKey(key)
+                    if subkeys or values:
+                        raise Rejected("EDGE-PROFILE-POLICY: Managed Edge policy may override isolation. No browser launched.")
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise Rejected("EDGE-PROFILE-POLICY: Edge policy state could not be verified. No browser launched.") from None
+
+
+def _edge_profile_key(profile):
+    """Identity of the exact newly created local directory; no profile read."""
+    import stat
+    info=os.lstat(profile)
+    if not stat.S_ISDIR(info.st_mode) or getattr(info,"st_file_attributes",0)&0x400:
+        raise Rejected("EDGE-PROFILE: Exact isolated directory is not an ordinary non-reparse directory.")
+    return info.st_dev,info.st_ino
+
+
+def _edge_profile_materialized(profile,key):
+    """Require proof of fresh profile artifacts inside our pinned directory.
+
+    Only inspect metadata of the generated temporary directory; never read
+    preference contents, cookies, records or an existing user profile.
+    """
+    import stat
+    try:
+        if _edge_profile_key(profile)!=key:return False
+        default=os.lstat(os.path.join(profile,"Default"))
+        if not stat.S_ISDIR(default.st_mode) or getattr(default,"st_file_attributes",0)&0x400:return False
+        for relative in ("Local State",os.path.join("Default","Preferences")):
+            info=os.lstat(os.path.join(profile,relative))
+            if not stat.S_ISREG(info.st_mode) or getattr(info,"st_file_attributes",0)&0x400 or info.st_size<=0:return False
+        return _edge_profile_key(profile)==key
+    except (OSError,Rejected):return False
+
+
+def _edge_blank_title(title):
+    # Only exact ordinary blank startup labels; never a restored page title.
+    brand=("Microsoft Edge","Microsoft\u200b Edge")
+    return any(title in {name,"about:blank - "+name,"Untitled - "+name,
+                         "about:blank - Personal - "+name,"about:blank - Profile 1 - "+name} for name in brand)
 
 
 def _process_path(pid):
@@ -318,34 +397,49 @@ def _describe(hwnd, app=None, initial=True):
     cls, pid = checks._class(hwnd), checks._owner_pid(hwnd)
     if not pid or cls not in ({_CHROME_CLASS} | _NOTEPAD_CLASSES):
         raise Rejected("Unknown or unsupported desktop application.")
-    executable = _process_path(pid)
-    package = ""
+    package = "";browser_engine=""
     if cls == _CHROME_CLASS:
-        if ntpath.normcase(ntpath.normpath(executable)) not in _chrome_paths():
-            raise Rejected("Window is not an ordinary installed Google Chrome executable.")
+        # Reject unrelated Chromium windows before inspecting executable or
+        # title metadata. An Edge launch can never inherit a Chrome grant.
+        chrome_owned=_ISOLATED_CHROME.get(pid);edge_owned=_ISOLATED_EDGE.get(pid)
+        if (chrome_owned is None)==(edge_owned is None):
+            raise Rejected("Launch a fresh isolated browser from the assistant before selecting it.")
+        browser_engine="edge" if edge_owned is not None else "chrome"
+        owned=edge_owned if browser_engine=="edge" else chrome_owned
+        if owned[0].poll() is not None:
+            raise Rejected("Exact isolated browser process is no longer running.")
+        executable = _process_path(pid)
+        paths=_edge_paths() if browser_engine=="edge" else _chrome_paths()
+        if ntpath.normcase(ntpath.normpath(executable)) not in paths:
+            raise Rejected("Window does not belong to its selected installed browser engine.")
         # A manually opened about:blank window can expose an existing profile
         # or account toolbar. Only a direct browser we explicitly launched
         # with a new isolated profile is eligible for this provider task.
-        owned = _ISOLATED_CHROME.get(pid)
-        if owned is None or owned[0].poll() is not None:
-            raise Rejected("Launch a fresh isolated Chrome from the assistant before selecting it.")
-        _verify_google_signature(executable)
+        if browser_engine=="edge":
+            _check_edge_policy()
+            if not _edge_profile_materialized(owned[2],owned[3]):
+                raise Rejected("EDGE-PROFILE: Exact fresh isolated Edge profile has not materialized; no page captured.")
+            _verify_microsoft_signature(executable)
+        else:_verify_google_signature(executable)
         kind = "chrome"
     else:
+        executable = _process_path(pid)
         package = _notepad_package(pid, executable)
         kind = "notepad"
     if app is not None and kind != app:
         raise Rejected("Application identity changed.")
     creation, verified = checks._process_metadata(pid, executable)
     if kind == "chrome" and creation < owned[1]:
-        raise Rejected("Chrome did not belong to the fresh isolated launch.")
+        raise Rejected("Browser did not belong to the fresh isolated launch.")
     if initial:
         title = _title(hwnd)
-        if kind == "chrome" and title not in {"about:blank - Google Chrome", "Untitled - Google Chrome", "Google Chrome"}:
+        if kind == "chrome" and browser_engine=="edge" and not _edge_blank_title(title):
+            raise Rejected("Start with a dedicated single-tab about:blank Edge window.")
+        if kind == "chrome" and browser_engine=="chrome" and title not in {"about:blank - Google Chrome", "Untitled - Google Chrome", "Google Chrome"}:
             raise Rejected("Start with a dedicated single-tab about:blank Chrome window.")
         if kind == "notepad" and title not in {"Untitled - Notepad", "Notepad"}:
             raise Rejected("Start with a new untitled blank Notepad window.")
-    return DesktopWindow(kind, hwnd, pid, creation, verified, cls, package)
+    return DesktopWindow(kind, hwnd, pid, creation, verified, cls, package,browser_engine)
 
 
 def list_desktop_windows():
@@ -384,6 +478,21 @@ def _owned_chrome_candidates(pid):
     if len(candidates) > 1:
         reasons.add("Multiple eligible Chrome windows belong to the fresh process.")
     return tuple(candidates), tuple(sorted(reasons))
+
+
+def _owned_edge_candidates(pid):
+    """Exact isolated direct Edge PID and one ordinary root only."""
+    roots=[hwnd for hwnd,owner_pid in checks._visible_roots() if owner_pid==pid]
+    if len(roots)!=1:
+        return (), ("Fresh Edge process does not own exactly one visible root window.",)
+    hwnd=roots[0]
+    if checks._class(hwnd)!=_CHROME_CLASS:
+        return (), ("Fresh Edge root has an unsupported window class.",)
+    try:
+        candidate=_describe(hwnd,app="chrome")
+        if candidate.browser_engine!="edge":raise Rejected("Fresh Edge browser engine identity changed.")
+        return (candidate,),()
+    except Rejected as exc:return (),(str(exc),)
 
 
 def native_operation_pending():
@@ -515,7 +624,7 @@ def _launch_notepad(cancel, require_launch):
 
 
 def launch_fresh_app(app, cancel=None):
-    """Explicit UI action only; known fresh Chrome or verified blank Notepad.
+    """Explicit UI action only; known fresh Chrome/Edge or verified blank Notepad.
 
     No model-selected executable/flags or prior document content are accepted.
     Notepad may restore tabs; unsupported/ambiguous launches require manual
@@ -528,11 +637,12 @@ def launch_fresh_app(app, cancel=None):
 
     require_launch()
     native.ensure_windows()
-    if app not in {"chrome", "notepad"}:
-        raise Rejected("Only explicit isolated Chrome or fresh blank Notepad launch is supported.")
+    if app not in {"chrome", "edge", "notepad"}:
+        raise Rejected("Only explicit isolated Chrome/Edge or fresh blank Notepad launch is supported.")
     _default_desktop()
     if app == "notepad":
         return _launch_notepad(cancel, require_launch)
+    engine=app;brand="Edge" if engine=="edge" else "Chrome"
     # Direct Popen inherits the caller's token. We never lower privileges
     # or manipulate security boundaries to force native eligibility.
     # Reject an ineligible elevated caller before starting an isolated
@@ -541,17 +651,26 @@ def launch_fresh_app(app, cancel=None):
     try:
         checks._check_token(checks._GetCurrentProcess())
     except Rejected:
-        raise Rejected("CHROME-LAUNCH-TOKEN: Start the assistant as the ordinary Windows user. "
-                       "Direct isolated Chrome launch cannot inherit an elevated or unsupported token.") from None
+        raise Rejected(brand.upper()+"-LAUNCH-TOKEN: Start the assistant as the ordinary Windows user. "
+                       "Direct isolated "+brand+" launch cannot inherit an elevated or unsupported token.") from None
     require_launch()
-    candidates = [candidate for candidate in sorted(_chrome_paths()) if os.path.isfile(candidate)]
+    if engine=="edge":_check_edge_policy()
+    candidates = [candidate for candidate in sorted(_edge_paths() if engine=="edge" else _chrome_paths()) if os.path.isfile(candidate)]
     if not candidates:
-        raise Rejected("An ordinary installed Google Chrome executable was not found.")
+        raise Rejected("An ordinary installed "+("Microsoft Edge" if engine=="edge" else "Google Chrome")+" executable was not found.")
     executable = candidates[0]
-    _verify_google_signature(executable)
+    (_verify_microsoft_signature if engine=="edge" else _verify_google_signature)(executable)
     require_launch()
-    profile = tempfile.mkdtemp(prefix="aero-isolated-chrome-")
+    profile = tempfile.mkdtemp(prefix="aero-isolated-"+engine+"-")
     profile = str(Path(profile).resolve(strict=True))
+    profile_key=None
+    if engine=="edge":
+        if not re.fullmatch(r"[A-Za-z]:",ntpath.splitdrive(profile)[0]) or not ntpath.isabs(profile):
+            raise Rejected("EDGE-PROFILE: Temporary profile is not on an ordinary local Windows drive.")
+        profile_key=_edge_profile_key(profile)
+        try:
+            if any(Path(profile).iterdir()):raise Rejected("EDGE-PROFILE: New isolated profile directory is not empty.")
+        except OSError:raise Rejected("EDGE-PROFILE: New isolated profile directory could not be verified.") from None
     started = time.time_ns() // 100 + 116444736000000000  # Windows FILETIME ticks
     # No account synchronization or extension from the user's real profile.
     # Deliberately retain this temporary directory if a handoff is uncertain;
@@ -562,6 +681,7 @@ def launch_fresh_app(app, cancel=None):
                                       "PROGRAMFILES(X86)", "PROGRAMW6432", "PROGRAMDATA",
                                       "ALLUSERSPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME", "USERDOMAIN"}}
     require_launch()
+    if engine=="edge":_check_edge_policy()
     try:
         proc = subprocess.Popen([executable, "--user-data-dir="+profile, "--no-first-run",
                                  "--no-default-browser-check", "--disable-sync", "--disable-extensions",
@@ -569,16 +689,17 @@ def launch_fresh_app(app, cancel=None):
                                 shell=False, cwd=ntpath.dirname(executable), env=environment,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
-        raise Rejected("Could not start the isolated Chrome browser.") from None
-    _ISOLATED_CHROME[proc.pid] = (proc, started, profile)
+        raise Rejected("Could not start the isolated "+brand+" browser.") from None
+    isolated=_ISOLATED_EDGE if engine=="edge" else _ISOLATED_CHROME
+    isolated[proc.pid]=(proc,started,profile,profile_key) if engine=="edge" else (proc,started,profile)
     deadline = time.monotonic() + 12
     diagnostics = ()
     while time.monotonic() < deadline:
         require_launch()
         if proc.poll() is not None:
-            _ISOLATED_CHROME.pop(proc.pid, None)
-            raise Rejected("Chrome used a launcher handoff; a fresh isolated instance could not be proven.")
-        candidates, diagnostics = _owned_chrome_candidates(proc.pid)
+            isolated.pop(proc.pid, None)
+            raise Rejected(brand+" used a launcher handoff; a fresh isolated instance could not be proven.")
+        candidates, diagnostics = (_owned_edge_candidates if engine=="edge" else _owned_chrome_candidates)(proc.pid)
         if len(candidates) == 1:
             require_launch()
             return candidates[0]
@@ -592,7 +713,7 @@ def launch_fresh_app(app, cancel=None):
     except Rejected as exc:
         diagnostics = tuple(sorted(set(diagnostics + (str(exc),))))
     detail = " ".join(diagnostics[:5]) or "No unique eligible root window was found."
-    raise Rejected("Isolated Chrome did not expose a verified blank window. "
+    raise Rejected("Isolated "+brand+" did not expose a verified blank window. "
                    + detail + " Inspect or close it manually.")
 
 
@@ -950,6 +1071,30 @@ def _capture_png(hwnd, geometry, required_ink_regions):
         native.ReleaseDC(hwnd, hdc)
 
 
+def _mask_edge_browser_regions(png,geometry,regions):
+    """Preserve only the verified omnibox and approved public document pixels.
+
+    Browser chrome can include account avatars or other identity information,
+    even when a fresh isolated profile has been launched. Keep frame geometry
+    unchanged for native affordance coordinates, but never retain those pixels.
+    """
+    from PIL import Image
+    try:
+        _,_,width,height=geometry
+        with Image.open(io.BytesIO(png)) as original:
+            if original.size!=(width,height) or original.format!="PNG":raise ValueError
+            if not regions:raise ValueError
+            masked=Image.new("RGB",(width,height),(0,0,0))
+            for rect in regions:
+                if (len(rect)!=4 or any(type(v) is not int for v in rect)
+                        or not (0<=rect[0]<rect[2]<=width and 0<=rect[1]<rect[3]<=height)):raise ValueError
+                masked.paste(original.crop(rect).convert("RGB"),rect[:2])
+            output=io.BytesIO();masked.save(output,"PNG")
+            if len(output.getvalue())>4_000_000:raise ValueError
+            return output.getvalue()
+    except Exception:raise Rejected("EDGE-CAPTURE: Public browser region redaction failed; no frame delivered.") from None
+
+
 def _modifiers_released():
     if any(_KeyState(key) & 0x8000 for key in (0x01, 0x02, 0x04, 0x10, 0x11, 0x12, 0x5B, 0x5C)):
         raise Rejected("Release mouse buttons and modifier keys before the scoped action.")
@@ -982,7 +1127,7 @@ class DesktopTarget:
             raise Rejected("Choose a current supported blank Chrome or Notepad window.")
         self.descriptor = descriptor
         self.identity = DesktopIdentity(descriptor.application, descriptor.hwnd, descriptor.pid,
-                                        descriptor.creation_time, descriptor.executable, secrets.token_hex(16))
+                                        descriptor.creation_time, descriptor.executable, secrets.token_hex(16),descriptor.browser_engine)
         self._closed = False
         self._last_frame = None
         self._tab_id = None
@@ -1023,6 +1168,9 @@ class DesktopTarget:
                 if len(tabs) != 1:
                     raise Rejected("Use exactly one fresh Notepad tab; restored or hidden other tabs are excluded.")
                 _element_safe(tabs[0], self.identity.pid)
+        elif self.identity.browser_engine=="edge":
+            # The Edge launch must not expose another (including hidden) tab.
+            tabs=_elements(uia,root,30003,50019,16)
         else:
             tabs = _visible_elements(uia, root, 50019, self.identity.pid, 16)
         if len(tabs) != 1:
@@ -1034,9 +1182,35 @@ class DesktopTarget:
             raise Rejected("The selected application tab identity changed.")
         return tab, identity
 
+    def _browser_address_fields(self,uia,root):
+        fields=[item for item in _visible_elements(uia,root,50004,self.identity.pid)
+                if item.CurrentName=="Address and search bar"]
+        if self.identity.browser_engine!="edge":return fields
+        # Do not let a web document mimic the Edge address bar. The actual
+        # selected omnibox must be under a visible native toolbar, outside
+        # every document, in the exact selected root's known parent chain.
+        result=[]
+        for item in fields:
+            try:
+                walker=uia.RawViewWalker;current=item;seen=set();toolbar=False
+                root_id=_runtime(root)
+                for _ in range(32):
+                    current=walker.GetParentElement(current)
+                    if not current or current.CurrentProcessId!=self.identity.pid:break
+                    ident=_runtime(current)
+                    if ident in seen:break
+                    seen.add(ident)
+                    kind=current.CurrentControlType
+                    if kind==50030:break
+                    if kind==50021 and not current.CurrentIsOffscreen and current.CurrentIsEnabled:toolbar=True
+                    if ident==root_id:
+                        if toolbar:result.append(item)
+                        break
+            except Exception:continue
+        return result
+
     def _chrome_state(self, uia, module, root, geometry, tab_id, *, allow_navigation=False):
-        fields = [item for item in _visible_elements(uia, root, 50004, self.identity.pid)
-                  if item.CurrentName == "Address and search bar"]
+        fields = self._browser_address_fields(uia,root)
         if len(fields) != 1:
             raise Rejected("Chrome address and search bar is unavailable or ambiguous.")
         edit = fields[0]
@@ -1059,6 +1233,10 @@ class DesktopTarget:
             if len(docs) != 1:
                 settled = False
             else:
+                if self.identity.browser_engine=="edge":
+                    from .public_browser import _accessible_value
+                    if _accessible_value(docs[0],module,lambda value:type(value) is str and value==url)!=url:
+                        raise Rejected("Edge loaded document URL did not match the approved address; no frame delivered.")
                 document = _bounds(docs[0], geometry)
         return _Observation(geometry, tab_id, _runtime(edit), _bounds(edit, geometry),
                             url=url, settled=settled, document_bounds=document), edit
@@ -1115,6 +1293,8 @@ class DesktopTarget:
             self._require_foreground()
             with _native_stage("DESKTOP-CAPTURE", "Selected application PNG capture failed."):
                 png = _capture_png(self.identity.hwnd, before.geometry, tuple(ink))
+                if self.identity.browser_engine=="edge":
+                    png=_mask_edge_browser_regions(png,before.geometry,tuple(ink))
             after, _, _ = self._observe(uia, module)
             if before != after:
                 raise Rejected("Selected application state changed during capture.")

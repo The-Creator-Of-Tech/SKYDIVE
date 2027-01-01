@@ -53,6 +53,7 @@ class ControlSessionChoices:
     allow_compound_comparison: bool = False
     allow_semantic_intent: bool = False
     allow_subject_comparison: bool = False
+    browser_engine: str = "chrome"
 
     @property
     def max_tasks(self):
@@ -126,7 +127,8 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                   selected_structural_export_aliases=(),
                   unified_live_browser_frames=False, unified_live_selected_frames=False,
                   allow_retained_comparison=False, allow_compound_research=False,
-                  allow_compound_comparison=False, allow_semantic_intent=False, allow_subject_comparison=False):
+                  allow_compound_comparison=False, allow_semantic_intent=False, allow_subject_comparison=False,
+                  browser_engine="chrome"):
     """Pure input validation, also used by the visible modal.
 
     Syntactic checks here are UX feedback, never proof of path authenticity,
@@ -135,6 +137,8 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
     if any(type(flag) is not bool for flag in (voice, frames, chrome, notepad, selected_structural, allow_local_receipt_speech, allow_hands_free, allow_live_scoped_frames, allow_followup_reply, direct_file_save, selected_structural_pair, selected_structural_set, selected_structural_direct_save, unified_control,
                 unified_selected_frames, unified_browser_frames, unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison, allow_compound_research, allow_compound_comparison, allow_semantic_intent, allow_subject_comparison)):
         raise Rejected("Invalid authorization choices.")
+    if type(browser_engine) is not str or browser_engine not in ("chrome","edge"):
+        raise Rejected("Choose exactly one supported installed browser engine.")
     if unified_control:
         if not (chrome and selected_structural and frames and unified_selected_frames and unified_browser_frames
                 and _eligible_label(selected_structural_label)):
@@ -159,7 +163,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
     if allow_compound_research and (not direct_file_save or not chrome or not frames
             or notepad or selected_structural_direct_save or output_folder is None
             or output_path is not None):
-        raise Rejected("Compound research requires explicit approved public Chrome direct-file output scope.")
+        raise Rejected("Compound research requires explicit approved public browser direct-file output scope.")
     if selected_structural_direct_save:
         if (not selected_structural or not frames or (chrome and not unified_control) or notepad
                 or direct_file_save or allow_live_scoped_frames or allow_followup_reply):
@@ -195,7 +199,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
     if (selected_structural_pair or selected_structural_set) and allow_live_scoped_frames:
         raise Rejected("Multi-window structural scope permits only task-specific current-app frames, not continuous sharing.")
     if allow_followup_reply and not (allow_hands_free and frames and chrome):
-        raise Rejected("A read-only follow-up reply requires hands-free and explicitly approved public Chrome frame sharing.")
+        raise Rejected("A read-only follow-up reply requires hands-free and explicitly approved public browser frame sharing.")
     if allow_live_scoped_frames and not (allow_hands_free and frames and (chrome or selected_structural)):
         raise Rejected("Live scoped frames require hands-free and explicit approved selected-app frame sharing.")
     if allow_live_scoped_frames and _bounded_int(ttl, 1, 300) > 120:
@@ -210,7 +214,7 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
     if selected_structural and not _eligible_label(selected_structural_label):
         raise Rejected("No eligible locally reviewed selected target is available.")
     if selected_structural and (chrome or notepad) and not unified_control:
-        raise Rejected("Choose either the exact structural target or Chrome/Notepad, not both.")
+        raise Rejected("Choose either the exact structural target or browser/Notepad, not both.")
     if not chrome and not notepad and not selected_structural:
         raise Rejected("Select at least one supported ordinary application.")
     if (chrome or selected_structural) and not frames:
@@ -218,18 +222,18 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
     selected = tuple(app for app, flag in (("chrome", chrome), ("notepad", notepad)) if flag)
     domains = _domains(hosts) if chrome else ()
     if chrome and "www.google.com" not in domains:
-        raise Rejected("Chrome public search requires the exact www.google.com host in the scope.")
+        raise Rejected("Public browser search requires the exact www.google.com host in the scope.")
     if selected_structural_direct_save:
         pass  # The exclusive local folder scope was verified above.
     elif direct_file_save:
         if not (chrome and frames) or notepad or (selected_structural and not unified_control):
-            raise Rejected("Direct file summary scope requires approved public Chrome only, without Notepad.")
+            raise Rejected("Direct file summary scope requires the approved public browser only, without Notepad.")
         if output_path is not None or output_folder is None or not folder_check(output_folder):
             raise Rejected("Direct file summary scope requires one exact existing dedicated output folder.")
     elif notepad:
         if output_folder is not None:
             if not (chrome and frames):
-                raise Rejected("A dedicated output folder requires approved public Chrome and Notepad scope.")
+                raise Rejected("A dedicated output folder requires approved public browser and Notepad scope.")
             if output_path is not None:
                 raise Rejected("Select either one exact new .txt path or one dedicated output folder, not both.")
             if not folder_check(output_folder):
@@ -255,7 +259,8 @@ def build_choices(*, output_path, ttl, commands, actions, voice, frames,
                                  selected_structural_set, selected_structural_direct_save, unified_control,
                                  unified_selected_frames, unified_browser_frames, selected_structural_export_aliases,
                                  unified_live_browser_frames, unified_live_selected_frames, allow_retained_comparison,
-                                 allow_compound_research, allow_compound_comparison, allow_semantic_intent, allow_subject_comparison)
+                                 allow_compound_research, allow_compound_comparison, allow_semantic_intent, allow_subject_comparison,
+                                 browser_engine if chrome else "chrome")
 
 
 def _eligible_label(label):
@@ -376,16 +381,20 @@ def review_control_session(parent, *, initial_directory=None,
     unified_choice=None
     if _eligible_label(selected_structural_label):
         unified_choice=ttk.Checkbutton(body,variable=unified,
-            text="Optional unified session with both reviewed selected-app and isolated Chrome lanes")
+            text="Optional unified session with both reviewed selected-app and isolated browser lanes")
         unified_choice.pack(anchor="w")
-        label("Off by default. Entering or leaving unified mode clears previous application and output choices. Explicitly authorize both lanes below and each lane's separate frame-sharing consent. Address the assistant and say Open Chrome or Search for a topic to use the approved browser lane, or Switch to browser lane / Switch to selected lane to explicitly change lanes. For a uniquely matching already reviewed Paint, Calculator or Notepad window, you may say Switch to [app], Return to [app] or Show [app]. This never launches an unreviewed app; duplicate or ambiguous names, including competing Notepad scopes, are refused. Target selection is checked locally; no model-chosen targets. One active lane, one shared time/command/action budget, one optional file-output grant only. No wake-free reply, unreviewed apps, or automatic transfer of private content. Continuous frames require a separate eligible-active-lane opt-in below.")
+        label("Off by default. Entering or leaving unified mode clears previous application and output choices. Explicitly authorize both lanes below and each lane's separate frame-sharing consent. Say Open browser, the exact selected engine's name or Search for a topic to use the approved browser lane, or Switch to browser lane / Switch to selected lane. A uniquely matching reviewed Paint, Calculator or Notepad window may be selected by its name. No model-chosen target, duplicate or ambiguous names, unreviewed app launch, wake-free reply or private content transfer. One active lane and shared budget, one output grant; continuous frames require separate consent.")
     chrome = tk.BooleanVar(master=dialog, value=True)
     notepad = tk.BooleanVar(master=dialog, value=True)
     frames = tk.BooleanVar(master=dialog, value=False)
     chrome_choice = ttk.Checkbutton(body,
-        text="Isolated ordinary Chrome — public search and approved HTTPS result navigation",
+        text="Isolated ordinary browser — public search and approved HTTPS result navigation",
         variable=chrome)
     chrome_choice.pack(anchor="w")
+    browser_engine=tk.StringVar(master=dialog,value="edge")
+    ttk.Radiobutton(body,variable=browser_engine,value="edge",text="Microsoft Edge (installed, new isolated profile)").pack(anchor="w")
+    ttk.Radiobutton(body,variable=browser_engine,value="chrome",text="Google Chrome (installed, new isolated profile)").pack(anchor="w")
+    label("Choose one browser only. This does not install a browser, open your personal profile or silently fall back to another engine. Incompatible or managed Edge launches stop before page capture.")
     notepad_choice = ttk.Checkbutton(body,
         text="Fresh blank Notepad — draft and save only one new .txt in my approved output scope",
         variable=notepad)
@@ -406,7 +415,7 @@ def review_control_session(parent, *, initial_directory=None,
         ttk.Checkbutton(body, text="Allow structural control of the exact locally reviewed target below",
                         variable=structural, command=structural_changed).pack(anchor="w")
         label("Reviewed target: " + selected_structural_label)
-        label("Only safe structural operations (scroll, expand, collapse, focus, wait) on this exact current reviewed app are included. No typing, editing, other mutation, app switch, or unknown target is authorized here. The current target must still pass local structural safety checks. By default this scope is separate from Chrome/Notepad. Only explicit unified mode permits switching between separately approved lanes.")
+        label("Only safe structural operations (scroll, expand, collapse, focus, wait) on this exact current reviewed app are included. No typing, editing, other mutation, app switch, or unknown target is authorized here. The current target must still pass local structural safety checks. By default this scope is separate from the browser/Notepad. Only explicit unified mode permits switching between separately approved lanes.")
     if pinned_structural_labels == () and _eligible_pair_labels(selected_structural_label,pinned_structural_label):
         pair_choice=ttk.Checkbutton(body,variable=structural_pair,
             text="Also authorize the exact previously pinned reviewed window")
@@ -435,7 +444,7 @@ def review_control_session(parent, *, initial_directory=None,
         structural.trace_add("write",set_eligible)
         set_eligible()
     label("No login/account interaction, passwords, payments, sending, publishing, downloads, form submission, deletion or overwrite authorized here.")
-    label("Exact public hosts allowed for Chrome (comma separated; no wildcard)")
+    label("Exact public hosts allowed for the selected browser (comma separated; no wildcard)")
     hosts = tk.StringVar(master=dialog, value="www.google.com")
     host_field = ttk.Entry(body, textvariable=hosts)
     host_field.pack(fill="x", pady=(0, 4))
@@ -449,12 +458,12 @@ def review_control_session(parent, *, initial_directory=None,
     direct_choice.pack(anchor="w")
     compound_research=tk.BooleanVar(master=dialog,value=False)
     compound_comparison=tk.BooleanVar(master=dialog,value=False)
-    label("Off by default. Direct mode requires approved public Chrome frame consent and an explicitly chosen dedicated local folder, with Notepad excluded. Say Save summary directly as learning notes.txt. Creates one new named text file directly from the verified retained summary; no editor fallback, model-chosen filename, overwrite or other file access.")
+    label("Off by default. Direct mode requires approved public browser frame consent and an explicitly chosen dedicated local folder, with Notepad excluded. Say Save summary directly as learning notes.txt. Creates one new named text file directly from the verified retained summary; no editor fallback, model-chosen filename, overwrite or other file access.")
     compound_choice=ttk.Checkbutton(body,variable=compound_research,
         text="Allow bounded compound public research and one direct summary file")
     compound_choice.pack(anchor="w")
     compound_choice.state(["disabled"])
-    label("Off by default; requires approved isolated public Chrome frames, direct output and an exact local dedicated folder. Say Research networking basics using three sources and save summary directly as learning notes.txt; short form uses two sources, or explicitly request two or three distinct eligible approved public organic results. Only your exact topic and safe new .txt filename are accepted. Native result grouping and approved hosts are checked independently; no ads, unrelated navigation, arbitrary URL/action, model-chosen filename, login, form, external send, overwrite or other file. Model-generated source summaries are not independent factual verification; the output combines them locally in deterministic order, one file only. No automatic selected-app content transfer or additional provider disclosure beyond the approved current public frames and goal.")
+    label("Off by default; requires approved isolated public browser frames, direct output and an exact local dedicated folder. Say Research networking basics using three sources and save summary directly as learning notes.txt; short form uses two sources, or explicitly request two or three distinct eligible approved public organic results. Only your exact topic and safe new .txt filename are accepted. Native result grouping and approved hosts are checked independently; no ads, unrelated navigation, arbitrary URL/action, model-chosen filename, login, form, external send, overwrite or other file. Model-generated source summaries are not independent factual verification; the output combines them locally in deterministic order, one file only. No automatic selected-app content transfer or additional provider disclosure beyond the approved current public frames and goal.")
     compound_comparison_choice=ttk.Checkbutton(body,variable=compound_comparison,
         text="Allow explicit compound research comparison and one-source recommendation")
     compound_comparison_choice.pack(anchor="w")
@@ -513,7 +522,7 @@ def review_control_session(parent, *, initial_directory=None,
     folder_mode_choice=ttk.Radiobutton(body,text="Choose a dedicated existing output folder; I will say the filename explicitly",
                     variable=output_mode,value="folder")
     folder_mode_choice.pack(anchor="w")
-    label("Folder mode requires approved public Chrome frame consent and Notepad and permits one new ordinary .txt only. Explicitly name a simple new file in a deliberate command, e.g. Save summary as learning notes.txt. No path separators, model-chosen filename, overwrite or other file access. The folder identity, name, absence and saved bytes must be checked independently.")
+    label("Folder mode requires approved public browser frame consent and Notepad and permits one new ordinary .txt only. Explicitly name a simple new file in a deliberate command, e.g. Save summary as learning notes.txt. No path separators, model-chosen filename, overwrite or other file access. The folder identity, name, absence and saved bytes must be checked independently.")
     result_path = tk.StringVar(master=dialog, value="")
     result_folder = tk.StringVar(master=dialog,value="")
     path_label = ttk.Label(body, textvariable=result_path, wraplength=560)
@@ -679,7 +688,7 @@ def review_control_session(parent, *, initial_directory=None,
         text="Unified: allow fresh reviewed selected-app frame/text sharing to Gemini")
     unified_selected_choice.pack(anchor="w")
     unified_browser_choice=ttk.Checkbutton(body,variable=unified_browser,
-        text="Unified: allow fresh isolated public Chrome frame/text sharing to Gemini")
+        text="Unified: allow fresh isolated public browser frame/text sharing to Gemini")
     unified_browser_choice.pack(anchor="w")
     def update_unified_frames(*_):
         if unified.get():
@@ -698,7 +707,7 @@ def review_control_session(parent, *, initial_directory=None,
     for variable in (unified,unified_selected,unified_browser,structural,chrome):
         variable.trace_add("write",update_unified_frames)
     update_unified_frames()
-    label("Only the current approved public Chrome or exact reviewed structural target can be observed and shared; this may expose its visible content. No whole desktop, saved files, unrelated windows or private login screens are authorized.")
+    label("Only the current approved public browser or exact reviewed structural target can be observed and shared; this may expose its visible content. No whole desktop, saved files, unrelated windows or private login screens are authorized.")
 
     label("Optional hands-free command mode", headline=True)
     hands_free = tk.BooleanVar(master=dialog, value=False)
@@ -742,12 +751,12 @@ def review_control_session(parent, *, initial_directory=None,
         if not eligible:
             followup_reply.set(False)
     followup_choice=ttk.Checkbutton(body,variable=followup_reply,
-        text="Allow one brief read-only follow-up after a verified addressed Chrome task")
+        text="Allow one brief read-only follow-up after a verified addressed browser task")
     followup_choice.pack(anchor="w")
     for var in (hands_free,frames,chrome,structural,unified):
         var.trace_add("write",change_followup)
     change_followup()
-    label("Off by default. After a verified public Chrome task addressed to Aero or Cloudy and a quiet period, a visibly indicated reply slot lasts at most 10 seconds. Wait for at least half a second of silence after the countdown appears, then speak; continuing speech from before the visible slot cannot count. The first possible fresh speech candidate consumes the slot. Only a high-confidence exact supported English question can be sent for independent Gemini transcription confirmation: what do you see, what is visible, explain this screen/page, or describe this screen/page. This slot permits only a read-only explanation of the current approved Chrome page; never search, click, type, save or other mutation. Ordinary actions still require the wake prefix. Nearby speakers may trigger a false match; this is not speaker authentication. Use in private. Pause mic or Stop revokes the slot.")
+    label("Off by default. After a verified public browser task addressed to Aero or Cloudy and a quiet period, a visibly indicated reply slot lasts at most 10 seconds. Wait for at least half a second of silence after the countdown appears, then speak; continuing speech from before the visible slot cannot count. The first possible fresh speech candidate consumes the slot. Only a high-confidence exact supported English question can be sent for independent Gemini transcription confirmation: what do you see, what is visible, explain this screen/page, or describe this screen/page. This slot permits only a read-only explanation of the current approved browser page; never search, click, type, save or other mutation. Ordinary actions still require the wake prefix. Nearby speakers may trigger a false match; this is not speaker authentication. Use in private. Pause mic or Stop revokes the slot.")
 
     label("Optional live scoped frame sharing", headline=True)
     live_frames = tk.BooleanVar(master=dialog, value=False)
@@ -773,11 +782,11 @@ def review_control_session(parent, *, initial_directory=None,
     for var in (hands_free, frames, chrome, structural, structural_pair, structural_set, structural_direct,unified):
         var.trace_add("write",change_live_frames)
     change_live_frames()
-    label("Off by default; requires hands-free and separate approved app-frame consent, at most 120 seconds. Fresh pixels from the exact current foreground approved isolated public Chrome or reviewed known app may be delivered to Gemini Live. Visible pixels may include sensitive information; do not expose private content. No whole desktop, unrelated windows, background captures or new action authority. Pause mic, Stop, lost scope or expiry ends sharing.")
+    label("Off by default; requires hands-free and separate approved app-frame consent, at most 120 seconds. Fresh pixels from the exact current foreground approved isolated public browser or reviewed known app may be delivered to Gemini Live. Visible pixels may include sensitive information; do not expose private content. No whole desktop, unrelated windows, background captures or new action authority. Pause mic, Stop, lost scope or expiry ends sharing.")
 
     label("Optional unified active-lane live frames", headline=True)
     unified_live_browser_choice=ttk.Checkbutton(body,variable=unified_live_browser,
-        text="Unified: stream fresh isolated public Chrome frames while browser lane is active",
+        text="Unified: stream fresh isolated public browser frames while browser lane is active",
         command=adjust_live_limit)
     unified_live_browser_choice.pack(anchor="w")
     unified_live_selected_choice=ttk.Checkbutton(body,variable=unified_live_selected,
@@ -806,7 +815,7 @@ def review_control_session(parent, *, initial_directory=None,
     semantic_intent=tk.BooleanVar(master=dialog,value=False)
     ttk.Checkbutton(body,variable=semantic_intent,
         text="Allow natural-language semantic proposals (one local review per proposed task)").pack(anchor="w")
-    label("Off by default. For non-exact deliberately spoken tasks, send only the current transcript, at most six previous deliberate user utterances in this session, and generic offered capability names to Gemini. A validated but unapproved public pending objective (topic, constraints, criteria and missing fields) may stay in memory for clarifying follow-ups in this same session. No screens, filenames from the local filesystem, native IDs, credentials or content are added. The model proposes; review the exact resulting operation once before any native action. A supported standalone Chrome sequence (2–5 exact steps) may search, open a verified organic result, summarize, return, and save one verified new file using already selected direct or Notepad output. All steps appear in one review, with independent verification. Unsupported multi-application or structural sequences cannot execute. For a deliberately requested save with no filename, if direct output is already authorized, we may propose one locally chosen new .txt leaf in the approved folder for your exact review; no provider-chosen local filename or additional grant. Existing exact routine commands still use the existing guarded path. Stop or a new voice turn invalidates a pending proposal.")
+    label("Off by default. For non-exact deliberately spoken tasks, send only the current transcript, at most six previous deliberate user utterances in this session, and generic offered capability names to Gemini. A validated but unapproved public pending objective (topic, constraints, criteria and missing fields) may stay in memory for clarifying follow-ups in this same session. No screens, filenames from the local filesystem, native IDs, credentials or content are added. The model proposes; review the exact resulting operation once before any native action. A supported standalone browser sequence (2–5 exact steps) may search, open a verified organic result, summarize, return, and save one verified new file using already selected direct or Notepad output. All steps appear in one review, with independent verification. Unsupported multi-application or structural sequences cannot execute. For a deliberately requested save with no filename, if direct output is already authorized, we may propose one locally chosen new .txt leaf in the approved folder for your exact review; no provider-chosen local filename or additional grant. Existing exact routine commands still use the existing guarded path. Stop or a new voice turn invalidates a pending proposal.")
 
     label("Optional local spoken status", headline=True)
     local_speech = tk.BooleanVar(master=dialog, value=False)
@@ -832,6 +841,14 @@ def review_control_session(parent, *, initial_directory=None,
         status.set("All prior scope choices cleared. Explicitly choose the desired local grants and separate provider consent.")
     if unified_choice is not None:
         unified_choice.configure(command=toggle_unified)
+
+    def engine_changed(*_):
+        # A previous provider-frame grant cannot silently transfer to a
+        # different browser engine. Other controls also trace these flags.
+        frames.set(False);unified_browser.set(False);unified_live_browser.set(False)
+        followup_reply.set(False);live_frames.set(False)
+        status.set("Browser engine changed. Review the selected browser and renew its frame consent.")
+    browser_engine.trace_add("write",engine_changed)
 
     selected = [None]
 
@@ -878,6 +895,7 @@ def review_control_session(parent, *, initial_directory=None,
                                   ttl=values[0].get(), commands=values[1].get(),
                                   actions=values[2].get(), voice=voice.get(),
                                   frames=frames.get(), chrome=chrome.get(),
+                                  browser_engine=browser_engine.get(),
                                   notepad=notepad.get(), hosts=hosts.get(),
                                   selected_structural=structural.get(),
                                   selected_structural_label=selected_structural_label,

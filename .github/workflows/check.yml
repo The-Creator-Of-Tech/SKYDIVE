@@ -96,6 +96,11 @@ jobs:
         env:
           AERO_TEST_DESKTOP_NATIVE: "1"
         run: python -m unittest tests.test_desktop_native -v
+      - name: Actual selected isolated Microsoft Edge public search and result navigation
+        if: always()
+        env:
+          AERO_TEST_REAL_EDGE: "1"
+        run: python -m unittest tests.test_edge_browser.ActualEdgeNativeTests -v
       - name: Actual selected-app native teaching marker
         if: always()
         env:

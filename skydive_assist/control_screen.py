@@ -141,7 +141,8 @@ class ControlScreenPayload:
         # Construct new bounded data on each call. No previous observation,
         # URLs, saved paths, hidden UIA values, raw IDs or app process details.
         frame = self._source.frame
-        return dict(source="current_public_chrome_visible_only_untrusted",
+        return dict(source=("current_public_edge_visible_only_untrusted" if self._identity.browser_engine=="edge" else "current_public_chrome_visible_only_untrusted"),
+                    browser_engine=self._identity.browser_engine,
                     host=self._host, dimensions=[frame.width, frame.height],
                     visible_text=list(self._visible_text),
                     links=[{"id": ident, "label": label, "host": host}
