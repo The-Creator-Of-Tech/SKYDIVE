@@ -54,6 +54,26 @@ class FloatingStateTests(unittest.TestCase):
         self.assertEqual(f._history_lines("not entries"), ())
         self.assertLessEqual(len(f._history_lines(["x"*4000])[0]), f.MAX_HISTORY_LINE)
 
+    def test_privacy_critical_flags_precede_long_provider_caption(self):
+        class Label:
+            def configure(self, **kw):
+                self.kw = kw
+
+        bar = f.FloatingBar.__new__(f.FloatingBar)
+        bar._state = f._BarState(lambda: 100.0)
+        bar._state.privacy = "Long provider caption " * 8
+        bar._state.live_scoped_frames = True
+        bar._state.followup_reply_deadline = 109.0
+        bar.privacy_label = Label()
+        bar._render_privacy()
+        self.assertTrue(bar.privacy_label.kw["text"].startswith("Frames • Reply 9s • "))
+        self.assertEqual(bar.privacy_label.kw["fg"], f.AMBER)
+        bar._state.live_scoped_frames = False
+        bar._state.followup_reply_deadline = None
+        bar._render_privacy()
+        self.assertEqual(bar.privacy_label.kw["text"], bar._state.privacy)
+        self.assertEqual(bar.privacy_label.kw["fg"], f.MUTED)
+
     def test_exact_review_rejects_truncation_and_control_characters(self):
         exact = "Replace note with:\nExample\tcontent"
         self.assertEqual(f._proposal_text(exact), exact)
@@ -460,6 +480,32 @@ class NativeFloatingTests(unittest.TestCase):
         self.bar.set_live_scoped_frames(False)
         self.root.update()
         self.assertFalse(self.bar.visible)
+
+    def test_native_compact_privacy_stays_separate_from_long_activity(self):
+        # Real mapped widgets and current state, no provider or desktop input.
+        self.bar.set_control_session(True)
+        self.bar.set_hands_free(True, False)
+        self.bar.set_privacy("App-only consented provider" * 8)
+        self.bar.set_status("Task status " * 30, "acting")
+        self.bar.set_live_scoped_frames(True)
+        self.root.update()
+        self.assertTrue(self.bar.set_followup_reply_open(
+            True, self.bar._state.clock()+9.0))
+        self.root.update()
+        privacy=self.bar.privacy_label
+        stop=self.bar._buttons["stop"]
+        control=self.bar.control_button
+        for widget in (privacy,stop,control):
+            self.assertTrue(widget.winfo_viewable())
+            self.assertGreater(widget.winfo_width(), 1)
+            self.assertGreater(widget.winfo_height(), 1)
+        self.assertGreater(privacy.winfo_rooty(), control.winfo_rooty())
+        self.assertTrue(privacy.cget("text").startswith("Frames • Reply"))
+        self.assertEqual(str(stop.cget("state")), "normal")
+        self.assertEqual(str(control.cget("state")), "normal")
+        self.assertEqual(self.events, [])
+        self.bar.set_live_scoped_frames(False)
+        self.bar.set_control_session(False)
 
     def test_native_result_guide_is_one_explicit_action_without_click_authority(self):
         def record(name):

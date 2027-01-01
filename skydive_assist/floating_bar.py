@@ -12,18 +12,18 @@ import sys
 import time
 import tkinter as tk
 
-SHELL = "#102131"
-FIELD = "#1b3044"
-EDGE = "#325269"
-TEXT = "#eaf4f5"
-MUTED = "#a6becc"
-TEAL = "#49d7bc"
-AMBER = "#f0c579"
-RED = "#ff8e92"
-BLUE = "#76bcff"
+SHELL = "#151821"
+FIELD = "#252A36"
+EDGE = "#42495B"
+TEXT = "#F4F5FA"
+MUTED = "#B6BECE"
+TEAL = "#A6E6CF"
+AMBER = "#F6CB84"
+RED = "#FF9A9E"
+BLUE = "#B3CAFF"
 KEY = "#ff00ff"
-COMPACT_HEIGHT = 124
-EXPANDED_HEIGHT = 380
+COMPACT_HEIGHT = 154
+EXPANDED_HEIGHT = 424
 MAX_HISTORY = 16
 MAX_HISTORY_LINE = 400
 MAX_PROPOSAL = 20_000
@@ -314,15 +314,15 @@ class FloatingBar:
         self._tick()
 
     def _button(self, parent, caption, key=None, command=None, accent=False, **kw):
-        normal = "#25495b" if accent else FIELD
+        normal = "#385A52" if accent else FIELD
         fg = TEXT
         btn = tk.Button(parent, text=caption, command=command or
                         (lambda: self._invoke(key)), bg=normal, fg=fg,
-                        activebackground="#35586b", activeforeground=TEXT,
-                        disabledforeground="#74838e", relief="flat", bd=0,
-                        font=("Segoe UI", 9, "bold"), padx=8, pady=3,
-                        cursor="hand2", highlightthickness=0, **kw)
-        btn.bind("<Enter>", lambda _: btn.configure(bg="#35586b")
+                        activebackground="#424B60", activeforeground=TEXT,
+                        disabledforeground="#858D9F", relief="flat", bd=0,
+                        font=("Segoe UI", 9, "bold"), padx=9, pady=4,
+                        cursor="hand2", highlightthickness=1, highlightbackground=normal, highlightcolor=BLUE, **kw)
+        btn.bind("<Enter>", lambda _: btn.configure(bg="#424B60")
                  if str(btn.cget("state")) != "disabled" else None)
         btn.bind("<Leave>", lambda _: btn.configure(bg=normal))
         if key is not None:
@@ -332,11 +332,11 @@ class FloatingBar:
         return btn
 
     def _build_compact(self):
-        header = tk.Frame(self.content, bg=SHELL, height=28)
+        header = tk.Frame(self.content, bg=SHELL, height=31)
         header.pack(fill="x")
         header.pack_propagate(False)
-        brand = tk.Label(header, text="AERO  /", bg=SHELL, fg=TEAL,
-                         font=("Segoe UI", 12, "bold"), cursor="fleur")
+        brand = tk.Label(header, text="Aero", bg=SHELL, fg=TEXT,
+                         font=("Segoe UI", 13, "bold"), cursor="fleur")
         brand.pack(side="left", padx=(2, 7))
         self.indicator = tk.Canvas(header, bg=SHELL, width=34, height=23,
                                    bd=0, highlightthickness=0)
@@ -363,7 +363,7 @@ class FloatingBar:
             widget.bind("<B1-Motion>", self._drag_move)
             widget.bind("<ButtonRelease-1>", self._drag_end)
 
-        row = tk.Frame(self.content, bg=SHELL, height=37)
+        row = tk.Frame(self.content, bg=SHELL, height=39)
         row.pack(fill="x", pady=(5,4))
         row.pack_propagate(False)
         self.input_var = tk.StringVar(master=self.window)
@@ -382,9 +382,9 @@ class FloatingBar:
         self.entry.bind("<Button-1>", lambda _: self.entry.focus_force())
 
         stop_button = self._button(row, "Stop", key="stop")
-        stop_button.configure(bg="#633740", activebackground="#834951", fg="#ffe0e0")
-        stop_button.bind("<Leave>", lambda _: stop_button.configure(bg="#633740"))
-        stop_button.bind("<Enter>", lambda _: stop_button.configure(bg="#834951"))
+        stop_button.configure(bg="#733841", activebackground="#954852", fg="#FFE5E6")
+        stop_button.bind("<Leave>", lambda _: stop_button.configure(bg="#733841"))
+        stop_button.bind("<Enter>", lambda _: stop_button.configure(bg="#954852"))
         stop_button.pack(side="right", fill="y", padx=(3,0))
         self._button(row, "Live", key="live").pack(side="right", fill="y", padx=(3,0))
         if self._callbacks["hands_free_pause"] is not None:
@@ -408,7 +408,7 @@ class FloatingBar:
                                           command=self._submit, accent=True)
         self.submit_button.pack(side="right", fill="y", padx=(3,0))
 
-        footer = tk.Frame(self.content, bg=SHELL, height=25)
+        footer = tk.Frame(self.content, bg=SHELL, height=27)
         footer.pack(fill="x")
         footer.pack_propagate(False)
         self._button(footer, "Target", key="select").pack(side="left", padx=(0,4))
@@ -417,11 +417,14 @@ class FloatingBar:
         if self._callbacks["control"] is not None:
             self.control_button = self._button(footer, "Control off", key="control")
             self.control_button.pack(side="left", padx=(4,0))
-        self.privacy_label = tk.Label(footer, bg=SHELL, fg=AMBER,
-                                      anchor="e", width=34, font=("Segoe UI",8,"bold"))
-        # Reserve privacy space before the flexible status label so even a
-        # long provider status cannot push the media indicator out of view.
-        self.privacy_label.pack(side="right")
+        # Privacy has its own fixed row. Activity and optional controls cannot
+        # crowd out the actual frame/reply indicator at compact widths.
+        privacy_row = tk.Frame(self.content, bg=SHELL, height=23)
+        privacy_row.pack(fill="x", pady=(2, 0))
+        privacy_row.pack_propagate(False)
+        self.privacy_label = tk.Label(privacy_row, bg=FIELD, fg=AMBER,
+                                      anchor="w", font=("Segoe UI",9,"bold"), padx=8)
+        self.privacy_label.pack(side="left", fill="both", expand=True)
         self.status_label = tk.Label(footer, bg=SHELL, fg=MUTED,
                                      width=1, anchor="w", font=("Segoe UI",9))
         if self._callbacks["local_mute"] is not None:
@@ -446,15 +449,15 @@ class FloatingBar:
         self.heard_button=self._button(nav,"Review heard task",key="heard")
         self.heard_button.pack(side="right")
         self.heard_button.configure(state="disabled")
-        self.current_live_label=tk.Label(self.panel,text="Current Live: stopped",bg=FIELD,fg=AMBER,anchor="w",justify="left",wraplength=600,font=("Segoe UI",9,"bold"))
+        self.current_live_label=tk.Label(self.panel,text="Current Live: stopped",bg=FIELD,fg=AMBER,anchor="w",justify="left",wraplength=max(260, self.width - 54),font=("Segoe UI",9,"bold"))
         self.current_live_label.pack(fill="x",pady=(0,2),ipadx=5,ipady=2)
-        self.current_task_label=tk.Label(self.panel,text="Current task: none",bg=FIELD,fg=TEXT,anchor="w",justify="left",wraplength=600,font=("Segoe UI",9))
+        self.current_task_label=tk.Label(self.panel,text="Current task: none",bg=FIELD,fg=TEXT,anchor="w",justify="left",wraplength=max(260, self.width - 54),font=("Segoe UI",9))
         self.current_task_label.pack(fill="x",pady=(0,4),ipadx=5,ipady=2)
         self.control_status_label=tk.Label(self.panel,text="",bg=FIELD,fg=AMBER,anchor="w",
-                                            justify="left",wraplength=600,font=("Segoe UI",9,"bold"))
+                                            justify="left",wraplength=max(260, self.width - 54),font=("Segoe UI",9,"bold"))
         if self._callbacks["control"] is not None:
             self.control_status_label.pack(fill="x",pady=(0,4),ipadx=5,ipady=2)
-        self.heard_label=tk.Label(self.panel,text="",bg=SHELL,fg=AMBER,anchor="w",wraplength=600,font=("Segoe UI",9))
+        self.heard_label=tk.Label(self.panel,text="",bg=SHELL,fg=AMBER,anchor="w",wraplength=max(260, self.width - 54),font=("Segoe UI",9))
         self.heard_label.pack(fill="x",pady=(0,4))
         self.history_pane = tk.Frame(self.panel, bg=FIELD)
         self.review_pane = tk.Frame(self.panel, bg=SHELL)
@@ -1153,9 +1156,9 @@ class FloatingBar:
 
     def _render_privacy(self):
         seconds=self._state.reply_seconds()
-        suffix=(" • Frames" if self._state.live_scoped_frames else "") + (
-            f" • Reply {seconds}s" if seconds else "")
-        self.privacy_label.configure(text=self._state.privacy+suffix,
+        prefix=("Frames • " if self._state.live_scoped_frames else "") + (
+            f"Reply {seconds}s • " if seconds else "")
+        self.privacy_label.configure(text=prefix+self._state.privacy,
             fg=AMBER if seconds or self._state.live_scoped_frames
                 or self._state.media_phase in VOICE_PHASES or self._state.phase in VOICE_PHASES
                 or self._state.phase in {"connecting","capturing","stopping"} else MUTED)
