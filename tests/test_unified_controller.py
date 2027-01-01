@@ -9,6 +9,19 @@ from tests.test_control_structural import NativeBoundary
 from skydive_assist.concurrent_controller import ConcurrentDesktopController
 
 class UnifiedControllerConsentTests(unittest.TestCase):
+    def test_primary_start_missing_key_exposes_diagnostic_before_consent_or_media(self):
+        c=object.__new__(ConcurrentDesktopController)
+        c.control_session=None;c.control_runner=None;c.closing=False;c.agent_panel=None
+        c.hotkey=SimpleNamespace(available=True);c._busy=lambda:False;c._media_busy=lambda:False
+        c._show_error=Mock();c.live=Mock();c.stop=Mock()
+        with patch("skydive_assist.concurrent_controller.get_session_key",return_value=""),patch(
+            "skydive_assist.control_session_ui.review_standard_control_session") as review,patch(
+            "skydive_assist.control_session_ui.review_control_session") as advanced:
+            self.assertFalse(c.start_session())
+        review.assert_not_called();advanced.assert_not_called();c.live.assert_not_called();c.stop.assert_not_called()
+        self.assertIsNone(c.control_session);self.assertIsNone(c.control_runner)
+        self.assertIn("LIVE-KEY",c._show_error.call_args.args[0]);self.assertIn("No microphone or network",c._show_error.call_args.args[0])
+
     def test_primary_start_uses_one_standard_review_then_existing_native_lane(self):
         from skydive_assist.control_session_ui import standard_control_choices
         for accept in (False,True):

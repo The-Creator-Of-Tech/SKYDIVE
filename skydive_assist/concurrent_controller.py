@@ -397,7 +397,8 @@ class ConcurrentDesktopController(DesktopController):
             self._display("paused","CONTROL: End other work first and ensure emergency stop is available.")
             return False
         if not get_session_key().strip():
-            self._display("error","CONTROL: Configure your own Gemini key first.")
+            self.live_current="LIVE-KEY: no configured key"
+            self._show_error("LIVE-KEY: No Gemini API key configured. Open Settings, enter your own key, then Start. No microphone or network was opened.")
             return False
         from .control_session_ui import review_control_session,review_standard_control_session
         from .document_workflow import _selected_path,_parent_snapshot

@@ -176,8 +176,11 @@ class ProviderSetup:
         try:
             forget_key()
             self._refresh()
-        except Rejected as exc:
-            self.status.set(str(exc))
+        except Rejected:
+            # Forget clears runtime credentials even if Windows cannot
+            # confirm deleting the saved entry. Preserve both the actual
+            # offline state and the separately recorded truthful warning.
+            self._refresh()
         self.change()
 
     def offline(self):

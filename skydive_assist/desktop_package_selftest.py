@@ -197,17 +197,35 @@ def run_selftest(directory_value):
             raise Rejected("Actual provider settings wizard did not open.")
         controller.setup.offline_button.invoke()
         root.update()
-        if os.environ.get("GEMINI_API_KEY"):
+        from .provider_credentials import get_session_key
+        if get_session_key():
             raise Rejected("Unexpected provider key.")
         report["checks"].append("actual settings wizard accepts offline close without provider call")
-        # User reported Live rejected a missing target. Audio-only now checks
-        # its own key prerequisite first and exposes the full diagnostic.
+        # The primary Start now opens the explicitly scoped Talk & Act
+        # workflow; missing provider configuration must still expose the
+        # same readable diagnostic before any consent/media/task begins.
         controller.bar._buttons["live"].invoke()
         root.update()
         if ("LIVE-KEY" not in controller.status.get() or controller.target is not None
-                or controller._busy() or not controller.bar._expanded):
+                or controller._busy() or not controller.bar._expanded or controller._media_busy()
+                or controller.control_session is not None or controller.command_turn is not None):
+            raise Rejected("Primary Start missing-key route or expanded diagnosis was not verified.")
+        report["checks"].append("actual Start button without a key reaches explicit key diagnostic; no microphone/provider/control opened")
+        # Preserve the independent standalone voice-chat missing-key route
+        # through its real visible control, not a call to a mocked method.
+        controller.show_panel()
+        root.update()
+        if not controller.panel_voice_chat_button.winfo_viewable():
+            raise Rejected("Standalone Voice chat control was not visible.")
+        controller.panel_voice_chat_button.invoke()
+        root.update()
+        if ("LIVE-KEY" not in controller.status.get() or controller.target is not None
+                or controller._busy() or not controller.bar._expanded or controller._media_busy()
+                or controller.control_session is not None or controller.command_turn is not None):
             raise Rejected("Standalone Live missing-key route or expanded diagnosis was not verified.")
-        report["checks"].append("actual Live button without a target reaches explicit key diagnostic; no microphone/provider opened")
+        report["checks"].append("actual standalone Voice chat button also refuses missing key before media")
+        controller.show_bar()
+        root.update()
         try:
             data=own_bar_png(controller)
             with (directory/"floating-live-diagnostic.png").open("xb") as stream:

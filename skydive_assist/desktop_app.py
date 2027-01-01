@@ -145,7 +145,9 @@ class DesktopController:
         controls=ttk.Frame(pane)
         controls.pack(fill="x",pady=(0,8))
         for text,fn in (("Target",self.select_app),("View",self.capture),("Start",self.start_session),("Voice chat",self.live),("Mic",self.dictate)):
-            ttk.Button(controls,text=text,command=fn).pack(side="left",padx=4)
+            button=ttk.Button(controls,text=text,command=fn)
+            button.pack(side="left",padx=4)
+            if text=="Voice chat":self.panel_voice_chat_button=button
         entry_row=ttk.Frame(pane)
         entry_row.pack(fill="x",pady=(0,8))
         self.panel_entry=ttk.Entry(entry_row,textvariable=self.bar.input_var)

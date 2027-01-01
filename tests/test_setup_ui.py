@@ -41,6 +41,10 @@ class ProviderDiagnosticLifecycleTests(unittest.TestCase):
     def setUp(self):
         runtime=patch.multiple(provider_credentials,_key=None,_status="")
         runtime.start();self.addCleanup(runtime.stop)
+        # The wizard lifecycle fixtures must never read/delete a person's
+        # real app-specific Windows credential when run on their computer.
+        vault=patch.object(provider_credentials,"_vault",return_value=Mock())
+        self.vault=vault.start();self.addCleanup(vault.stop)
         key_env=patch.dict(os.environ,{"GEMINI_API_KEY":"offline-original-key"})
         key_env.start()
         self.addCleanup(key_env.stop)
@@ -84,6 +88,21 @@ class ProviderDiagnosticLifecycleTests(unittest.TestCase):
         self.callbacks.pop(0)()
         self.assertNotIn("GEMINI_API_KEY",os.environ)
         self.assertIn("No key configured",self.dialog.status.get())
+        self.assertEqual(self.dialog.access_status.get(),"")
+        self.assertTrue(self.check.call_args.kwargs["cancel"].is_set())
+        self.dialog.offline_button.configure.assert_called_with(text="Continue offline")
+
+    def test_failed_windows_forget_displays_offline_and_unconfirmed_vault_warning(self):
+        self.dialog.check_access();self.workers.pop(0)()
+        self.vault.side_effect=Rejected("fixture vault unavailable")
+        with patch.object(provider_credentials.sys,"platform","win32"):
+            self.dialog.forget()
+        self.callbacks.pop(0)()
+        self.assertEqual(provider_credentials.get_session_key(),"")
+        self.assertNotIn("GEMINI_API_KEY",os.environ)
+        self.assertIn("No key configured",self.dialog.status.get())
+        self.assertIn("could not confirm deletion",self.dialog.status.get())
+        self.assertIn("may remain saved",self.dialog.status.get())
         self.assertEqual(self.dialog.access_status.get(),"")
         self.assertTrue(self.check.call_args.kwargs["cancel"].is_set())
         self.dialog.offline_button.configure.assert_called_with(text="Continue offline")
