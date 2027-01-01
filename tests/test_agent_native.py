@@ -81,6 +81,35 @@ class NativeBoundary(unittest.TestCase):
         tab.GetCurrentPattern.return_value.QueryInterface.return_value.CurrentIsSelected=False
         self.assertEqual(adapter._capabilities(tab,Mock(),"tab-item",True,structural_only=True)[0],("select","focus"))
 
+
+    def test_reviewed_unknown_named_options_use_only_semantic_state_patterns(self):
+        identity=SemanticWindow(1,2,3,r"C:\Program Files\App\app.exe","X")
+        def construct(obj,descriptor):obj.identity=descriptor;obj._closed=False
+        with patch.object(adapter.sem.SemanticWindowTarget,"__init__",autospec=True,side_effect=construct),patch.object(
+                adapter,"_navigation_app",return_value=False):
+            chosen=adapter.AgentNativeTarget(identity,reviewed_navigation=True,reviewed_stateful=True)
+            self.assertTrue(chosen.requires_action_review)
+            self.assertTrue(chosen.reviewed_stateful)
+            with self.assertRaises(Rejected):
+                adapter.AgentNativeTarget(identity,reviewed_stateful=True)
+        element=Mock()
+        element.GetCurrentPropertyValue.return_value=True
+        pattern=element.GetCurrentPattern.return_value.QueryInterface.return_value
+        pattern.CurrentToggleState=0
+        pattern.CurrentIsSelected=False
+        caps=adapter._capabilities(element,Mock(),"checkbox",True,structural_only=True,reviewed_stateful=True,label="Show grid")[0]
+        self.assertEqual(caps,("toggle",))
+        caps=adapter._capabilities(element,Mock(),"radio-button",True,structural_only=True,reviewed_stateful=True,label="Compact view")[0]
+        self.assertEqual(caps,("select",))
+        for role,label in (("checkbox",""),("checkbox","Delete original files"),("checkbox","Enable remote sync"),
+                           ("checkbox","Save password"),("radio-button","Payment"),
+                           ("list-item","Local file"),("button","Show grid"),("checkbox","भुगतान")):
+            with self.subTest(role=role,label=label):
+                element.GetCurrentPattern.reset_mock()
+                self.assertEqual(adapter._capabilities(element,Mock(),role,True,structural_only=True,
+                    reviewed_stateful=True,label=label)[0],())
+                element.GetCurrentPattern.assert_not_called()
+
     def test_packaged_calculator_requires_all_os_identity_fields(self):
         root=r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_version"
         item=SemanticWindow(1,2,3,root+r"\CalculatorApp.exe","X")
@@ -447,7 +476,14 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
             self.assertEqual(adapter.native._runtime(uia.GetFocusedElement()),runtime)
             self.assertEqual(real_focus(),child)
             stage[0]="TOGGLE"
-            adapter._perform(NextAction("toggle",CID,expected="toggled"),control,patterns,guard)
+            # Exercise the new unfamiliar-app reviewed capability path on
+            # the actual test-owned checkbox; no raw click or app identity bypass.
+            ucaps,_,_,_,_,_,ustate,upatterns=adapter._capabilities(
+                elem,module,"checkbox",True,structural_only=True,reviewed_stateful=True,label=elem.CurrentName)
+            self.assertEqual(ucaps,("toggle",))
+            self.assertIs(ustate,False)
+            reviewed_control=AgentControl(CID,"checkbox",elem.CurrentName,bounds,ucaps,toggled=ustate)
+            adapter._perform(NextAction("toggle",CID,expected="toggled"),reviewed_control,upatterns,guard)
             guard()
             self.assertEqual(patterns["toggle"].CurrentToggleState,1)
             self.assertEqual(win.send(child,0x00F0),1)  # independent actual Win32 checkbox state
@@ -645,7 +681,7 @@ class OwnedNativeScrollTests(unittest.TestCase):
         receipts=[]
         with patch.dict("os.environ",{"GEMINI_API_KEY":"synthetic-fixture-only"}):
             self.assertFalse(run_agent(broker,review,Mock(),planner=lambda *a,**kw:plan_step(
-                *a,transport=transport,**kw),structured_plan=True,summary_sink=receipts.append))
+                *a,transport=transport,**kw),structured_plan=True,summary_sink=receipts.append,plan_review=lambda *a:True))
         self.assertEqual(len(transport_calls),2);self.assertEqual(len(target.positions),2)
         self.assertEqual(receipts[0].verified_steps,2)
         self.assertFalse(receipts[0].independently_verified_goal)

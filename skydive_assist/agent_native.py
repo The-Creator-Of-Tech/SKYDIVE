@@ -131,11 +131,37 @@ def _percent(pattern, axis):
     return float(value)
 
 
-def _capabilities(element, module, role, allow, *, structural_only=False):
+def _reviewed_stateful_label(role, label):
+    """Conservative unknown-app option eligibility; not an effect guarantee.
+
+    An explicit local screenshot and per-action confirmation remain mandatory.
+    Unknown/unlabeled data rows, generic buttons, account/security/payment and
+    externally visible or destructive-looking options stay outside this lane.
+    """
+    if role not in {"checkbox","radio-button"} or type(label) is not str or not 1 <= len(label) <= 128 or not label.isprintable():
+        return False
+    import re
+    words = set(re.findall(r"[a-z0-9]+", label.casefold()))
+    if not words or not any(word.isalpha() for word in words):
+        return False
+    denied = {"password","credential","account","login","signin","otp","token","secret","key",
+              "payment","pay","purchase","buy","bank","card","wallet","transfer","checkout",
+              "delete","remove","erase","format","wipe","reset","restore","recover","destroy",
+              "send","submit","publish","share","sync","upload","download","cloud","remote",
+              "install","uninstall","update","execute","run","command","admin","administrator",
+              "permission","permissions","security","privacy","protection","encrypt","decrypt",
+              "connect","network","firewall","restart","shutdown","sign","authenticate","confirm",
+              "enable","disable","backup","export","import","license","agree","accept","consent"}
+    # Other scripts are not yet covered by these conservative label exclusions.
+    return label.isascii() and not (words & denied)
+
+
+def _capabilities(element, module, role, allow, *, structural_only=False, reviewed_stateful=False, label=""):
     if not allow:
         return (), None, None, None, None, None, None, {}
     caps, patterns = [], {}
     expanded = selected = vertical = horizontal = focused = toggled = None
+    reviewed_option = structural_only and reviewed_stateful is True and _reviewed_stateful_label(role,label)
     if role in {"tree-item", "group"}:
         pattern = _pattern(element, module, 30028, 10005, "IUIAutomationExpandCollapsePattern")
         if pattern is not None:
@@ -144,7 +170,7 @@ def _capabilities(element, module, role, allow, *, structural_only=False):
                 expanded = bool(state)
                 caps.extend(("expand", "collapse"))
                 patterns.update(expand=pattern, collapse=pattern)
-    if role == "tab-item" or (not structural_only and role in {"list-item", "radio-button"}):
+    if role == "tab-item" or (not structural_only and role in {"list-item", "radio-button"}) or (reviewed_option and role == "radio-button"):
         pattern = _pattern(element, module, 30036, 10010, "IUIAutomationSelectionItemPattern")
         if pattern is not None:
             selected = sem._uia_bool(pattern.CurrentIsSelected)
@@ -168,7 +194,7 @@ def _capabilities(element, module, role, allow, *, structural_only=False):
             focused = sem._uia_bool(element.CurrentHasKeyboardFocus)
             caps.append("focus")
             patterns["focus"] = element
-    if role == "checkbox" and not structural_only:
+    if role == "checkbox" and (not structural_only or reviewed_option):
         pattern = _pattern(element, module, 30041, 10015, "IUIAutomationTogglePattern")
         if pattern is not None:
             state = pattern.CurrentToggleState
@@ -401,23 +427,30 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
     reviewed stateful/center-only pointer operations. Unknown compatible
     canonical ordinary apps are read-only by default. Explicit local
     reviewed_navigation opt-in exposes only structural operations with
-    mandatory individual broker action review; never generic pointer or
-    mutating checkbox/list/radio authority.
+    mandatory individual broker action review. A separate effectful-control
+    opt-in can expose only named, non-sensitive checkbox and radio UIA states;
+    no generic pointer click, arbitrary button invoke, list data or typing.
     """
-    def __init__(self, descriptor, *, reviewed_navigation=False):
-        if type(reviewed_navigation) is not bool:
+    def __init__(self, descriptor, *, reviewed_navigation=False, reviewed_stateful=False):
+        if (type(reviewed_navigation) is not bool or type(reviewed_stateful) is not bool
+                or reviewed_stateful and not reviewed_navigation):
             raise Rejected("Unknown app navigation opt-in must be an explicit local choice.")
         super().__init__(descriptor)
         # Pin the authority class. A transient package metadata change
         # can revoke known capabilities, never expand an unknown grant.
         self._known_navigation = _navigation_app(self.identity)
         self._requires_action_review = reviewed_navigation and not self._known_navigation
+        self._reviewed_stateful = reviewed_stateful and self._requires_action_review
 
     @property
     def requires_action_review(self):
         # Controller/broker pin this read-only capability at session start.
         # No model-selected app can change it.
         return self._requires_action_review
+
+    @property
+    def reviewed_stateful(self):
+        return self._reviewed_stateful
 
     def _agent_observe(self, uia, module, cancelled, execute=None):
         hwnd = self._foreground()
@@ -457,7 +490,8 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
                 bounds = native._bounds(element, geometry)
                 name = _navigation_label(element,kind,self.identity,walker,known)
                 uid = "ui-" + sha256(repr(runtime).encode("ascii")).hexdigest()[:24]
-                caps, expanded, selected, vertical, horizontal, focused, toggled, patterns = _capabilities(element, module, role, allow, structural_only=structural_only)
+                caps, expanded, selected, vertical, horizontal, focused, toggled, patterns = _capabilities(element, module, role, allow, structural_only=structural_only,
+                                                                                  reviewed_stateful=self.reviewed_stateful, label=name)
                 pointer = None
                 # Expose a center-only move for observed ordinary controls.
                 # Actual occlusion/exact UIA hit is rechecked immediately

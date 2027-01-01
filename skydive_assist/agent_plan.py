@@ -55,6 +55,59 @@ def decode_stages(value):
     return tuple(result)
 
 
+def has_negative_constraint(objective):
+    """Independent conservative veto, not a natural-language task parser.
+
+    A model may miss negation or exclusions. When recognizable prohibitions are
+    present, do not infer *any* mutating plan from that ambiguous mixed goal.
+    The user can request a narrower affirmative task; preserve all explicit
+    exclusions rather than silently ignore them.
+    """
+    import re
+    import unicodedata
+    if type(objective) is not str:
+        return True
+    value = unicodedata.normalize("NFKC",objective).casefold().replace("’", "'").replace("‘", "'")
+    if re.search(r"\b(?:do\s+not|don\s*['’]?\s*t|never|avoid|without|not|no|except|exclude|unchanged|untouched|leave\s+(?:it|them|everything)\s+alone|cannot|can['’]?t|mustn['’]?t|shouldn['’]?t|mat|nahi|nahin|naheen|nahī[nñ]?)\b",value):
+        return True
+    return any(token in value for token in ("मत","नहीं","नही","बिना","छोड़ दो","जैसा है","जैसी है","अपरिवर्तित"))
+
+
+def requires_plan_review(objective, stages, *, review_all=False):
+    """Independent gate for optional one-time routine-plan review exemption.
+
+    This does not create actions; model still proposes each step. Only a
+    single exact routine operation whose affirmative verb, direction and
+    visible label are directly stated can skip plan review. Multi-step,
+    cross-app, inferred or consequential plans need one local confirmation.
+    """
+    import re
+    if review_all or len(stages)!=1 or type(objective) is not str:
+        return True
+    s=stages[0]
+    words={"scroll":("scroll","स्क्रॉल"),"expand":("expand","विस्तार"),
+           "collapse":("collapse","सिकोड़ो"),"focus":("focus","फोकस"),
+           "select":("select","choose","चुनो"),"wait":("wait","इंतजार")}
+    value=" ".join(objective.casefold().split())
+    if s.kind not in words or s.kind=="select" and s.role!="tab-item":
+        return True
+    if not any(re.search(r"(?<!\w)"+re.escape(word)+r"(?!\w)",value) for word in words[s.kind]):
+        return True
+    if s.kind=="scroll" and not re.search(r"(?<!\w)"+re.escape(s.direction)+r"(?!\w)",value):
+        return True
+    if s.label:
+        label=" ".join(s.label.casefold().split())
+        if not re.search(r"(?<!\w)"+re.escape(label)+r"(?!\w)",value):
+            return True
+    elif s.kind not in {"scroll","wait"}:
+        return True
+    # A recognized routine verb alone is insufficient when the user added
+    # another operation, conditional instructions, or a different objective.
+    if any(token in value for token in (" then "," and "," or "," if "," unless "," after "," before ",";","?"," फिर "," और ")):
+        return True
+    return False
+
+
 class PlanLedger:
     def __init__(self, grants, max_actions):
         self.grants = {app: frozenset(ops) & PLAN_OPS for app,ops in grants.items()}

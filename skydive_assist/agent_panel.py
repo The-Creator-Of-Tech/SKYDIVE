@@ -50,7 +50,7 @@ class AgentPanel(SemanticPanel):
         ttk.Label(buttons,text="Seconds").pack(side="left",padx=(8,2))
         ttk.Combobox(buttons,textvariable=self.ttl_var,values=("120","300","600","1800"),state="readonly",width=5).pack(side="left")
         self.review_effects=tk.BooleanVar(master=self.window,value=False)
-        ttk.Checkbutton(task_row,text="Offer separately reviewed toggle / pointer movement / exact stateful left-click",variable=self.review_effects).pack(anchor="w",padx=5,pady=2)
+        ttk.Checkbutton(task_row,text="Offer separately reviewed state changes / pointer movement where supported",variable=self.review_effects).pack(anchor="w",padx=5,pady=2)
         self.draft_mode=tk.BooleanVar(master=self.window,value=False)
         ttk.Checkbutton(task_row,text="Allow unverified working notes and local draft preview across approved apps",variable=self.draft_mode).pack(anchor="w",padx=5,pady=2)
         self.draft_button=ttk.Button(task_row,text="Copy local draft into exact editor-text box (review first)",command=self.use_draft,state="disabled")
@@ -60,7 +60,7 @@ class AgentPanel(SemanticPanel):
         self.workspace_button=ttk.Button(self.choices.master.master,text="Create new local folder / text file (review exact output)",command=self.open_workspace)
         self.workspace_button.pack(anchor="w",pady=(0,4),before=self.choices.master)
         self.review_unknown=tk.BooleanVar(master=self.window,value=False)
-        ttk.Checkbutton(task_row,text="Permit structural actions in unfamiliar ordinary app (every action reviewed)",variable=self.review_unknown).pack(anchor="w",padx=5,pady=2)
+        ttk.Checkbutton(task_row,text="Permit individually reviewed controls in unfamiliar ordinary app",variable=self.review_unknown).pack(anchor="w",padx=5,pady=2)
         self._set_goals(None)
         self.status.set("Capture and inspect an ordinary local app. Optionally pin it, then review another app before starting one task.")
 
@@ -215,11 +215,13 @@ class AgentPanel(SemanticPanel):
         descriptor=self.options[selected[0]]
         literal=descriptor in self.literal_choices
         reviewed_navigation=bool(getattr(self,"review_unknown",None) and self.review_unknown.get()) and not literal
+        reviewed_stateful=bool(reviewed_navigation and getattr(self,"review_effects",None) and self.review_effects.get())
         if not messagebox.askyesno("Preview exact app locally?",
             "Capture the selected foreground ordinary app "+descriptor.label+
             " locally, including visible control roles and available verified semantic navigation patterns. "
             "No provider transfer or action. Close private or sensitive content first. "
-            +( "Unfamiliar-app structural patterns may be offered only with a separate exact action-time local review; effects are not guaranteed harmless." if reviewed_navigation else "Unfamiliar apps remain read-only unless you explicitly allow individually reviewed structural actions."),parent=self.window):
+            +( "Unfamiliar ordinary app controls require separate exact action-time review." if reviewed_navigation else "Unfamiliar apps remain read-only unless you explicitly allow individually reviewed controls.")
+            +( " Bounded named checkbox/radio state changes may be offered; they can change app settings and must be approved individually. Generic buttons, sensitive effects, text entry and arbitrary clicks remain unavailable." if reviewed_stateful else ""),parent=self.window):
             return False
         if self.closed or not c._review_valid(generation):
             return False
@@ -228,7 +230,7 @@ class AgentPanel(SemanticPanel):
             from .agent_native import AgentNativeTarget,LiteralEditTarget
             target=None
             try:
-                target=LiteralEditTarget(descriptor) if literal else AgentNativeTarget(descriptor,reviewed_navigation=reviewed_navigation)
+                target=LiteralEditTarget(descriptor) if literal else AgentNativeTarget(descriptor,reviewed_navigation=reviewed_navigation,reviewed_stateful=reviewed_stateful)
                 c._foreground(target,cancel)
                 if not self._valid_generation(cancel,gen):
                     return
@@ -288,6 +290,10 @@ class AgentPanel(SemanticPanel):
                 or len({(t.identity.hwnd,t.identity.pid,t.identity.creation_time) for t,_ in app_pairs})!=len(app_pairs)):
             self.status.set("AGENT-REVIEW: Pinned app preview expired or duplicate. Clear and capture again.")
             return False
+        if any(getattr(t,"reviewed_stateful",False) is True for t,_ in app_pairs) and not (
+                getattr(self,"review_effects",None) and self.review_effects.get()):
+            self.status.set("AGENT-REVIEW: State-change grant changed. Clear pinned apps and capture again.")
+            return False
         if edit_mode:
             literal_text=self.literal_input.get("1.0","end-1c")
             editors=[x for x in reviewed.controls if "edit" in x.capabilities]
@@ -309,6 +315,8 @@ class AgentPanel(SemanticPanel):
             if edit_mode else "Scoped routine semantic scroll, expand, collapse, focus, tab selection and bounded wait. "
             "List/radio selection and any enabled toggle, pointer movement or observed-stateful left-click require separate exact local approval. "
             "Unknown effects, arbitrary clicks/typing, file edits, online/account or sensitive actions excluded. ")
+        if any(getattr(t,"reviewed_stateful",False) is True for t,_ in app_pairs):
+            action_description+=" In unfamiliar ordinary apps, the exact reviewed named checkbox/radio controls may change state only with a fresh separate confirmation; no generic click, button invoke or text entry. "
         if len(app_pairs)>1:
             action_description+=" The planner may switch only between these exact pinned/current windows using normal verified Windows activation. "
         action_description+=f" Total shared budget: {budget} steps, {ttl} seconds."
@@ -387,6 +395,34 @@ class AgentPanel(SemanticPanel):
                     return False
                 c._foreground(item,cancel)
                 return foreground(item) and time.monotonic()<authorized+ttl
+            def approve_plan(scope,stages,observation):
+                # One exact local consent for an inferred/changed plan. Input
+                # remains paused; the runner reobserves the unchanged app
+                # after this callback and before any native dispatch.
+                item=next((g.target for g in grants if g.scope.identity==scope.identity),None)
+                if item is None or not active() or not foreground(item):
+                    return False
+                disarm()
+                from .agent_session import MAX_APPROVAL_AGE
+                deadline=min(observation.captured_at+MAX_APPROVAL_AGE,authorized+ttl)
+                ticket={"objective":scope.objective,"stages":stages,"observation":observation,
+                        "names":{g.id:g.scope.identity.label for g in grants},
+                        "done":threading.Event(),"approved":False,"deadline":deadline,
+                        "voice_revision":getattr(c,"voice_revision",None)}
+                if not self._publish(gen,"plan-review",ticket):
+                    return False
+                while not ticket["done"].wait(.05):
+                    if not self._valid_generation(cancel,gen) or time.monotonic()>=deadline:
+                        ticket["done"].set()
+                        return False
+                if (not ticket["approved"] or not self._valid_generation(cancel,gen)
+                        or time.monotonic()>=deadline or getattr(c,"voice_revision",None)!=ticket["voice_revision"]):
+                    return False
+                arm()
+                if not active() or time.monotonic()>=authorized+ttl:
+                    return False
+                c._foreground(item,cancel)
+                return foreground(item) and time.monotonic()<authorized+ttl
             try:
                 authorized=time.monotonic()
                 grants=[]
@@ -420,7 +456,7 @@ class AgentPanel(SemanticPanel):
                             self._publish(gen,"progress",(msg,obs))
                             c._emit(gen,phase,msg,None)
                 summaries=[]
-                result=run_agent(broker,reviewed,emit,guard_ok=active,summary_sink=summaries.append,structured_plan=ordered_plan)
+                result=run_agent(broker,reviewed,emit,guard_ok=active,summary_sink=summaries.append,structured_plan=ordered_plan,plan_review=approve_plan if ordered_plan else None)
                 # A locally produced typed summary from the exact worker, not
                 # a shared cross-generation field or a model response.
                 if len(summaries)!=1:
@@ -477,8 +513,13 @@ class AgentPanel(SemanticPanel):
         dialog.title("Approve one exact observed control action")
         dialog.geometry("900x640")
         dialog.transient(self.window)
+        change=""
+        if request.action.kind=="toggle" and type(request.control.toggled) is bool:
+            change="\nExact requested state: "+("checked → unchecked" if request.control.toggled else "unchecked → checked")
+        elif request.action.kind=="select" and request.control.role=="radio-button":
+            change="\nExact requested state: unselected → selected"
         ttk.Label(dialog,text="App: "+request.identity.label+"\nControl: "+request.control.role+" "+request.control.name+
-                  "\nOperation: "+request.action.kind+" • observed result: "+request.action.expected+
+                  "\nOperation: "+request.action.kind+" • observed result: "+request.action.expected+change+
                   "\nThis action may change app state. Review the exact fresh local image below. No input while reviewing. "
                   "Stop or new voice input cancels; approval expires shortly and requires unchanged native state.",
                   wraplength=820).pack(anchor="w",padx=8,pady=8)
@@ -529,6 +570,59 @@ class AgentPanel(SemanticPanel):
             return
         countdown()
 
+    def _show_plan_review(self,gen,ticket):
+        """One compact confirmation of inferred ordered operations."""
+        c=self.controller
+        def valid():
+            return (not self.closed and self._valid_generation(c.cancel,gen)
+                    and not ticket["done"].is_set() and time.monotonic()<ticket["deadline"]
+                    and getattr(c,"voice_revision",None)==ticket["voice_revision"])
+        if not valid():
+            ticket["done"].set()
+            return
+        self._render(ticket["observation"])
+        dialog=tk.Toplevel(self.window)
+        self.preview_dialogs.append(dialog)
+        dialog.title("Review proposed desktop operations")
+        dialog.geometry("700x530")
+        dialog.transient(self.window)
+        ttk.Label(dialog,text="Your goal: "+ticket["objective"],wraplength=660).pack(anchor="w",padx=10,pady=8)
+        ttk.Label(dialog,text="Approve this ordered plan only if it matches your request. Each action is still checked against fresh app controls; consequential actions require their existing confirmation.",
+                  wraplength=660).pack(anchor="w",padx=10,pady=4)
+        rows=tk.Listbox(dialog,height=14)
+        rows.pack(fill="both",expand=True,padx=10,pady=4)
+        for i,stage in enumerate(ticket["stages"],1):
+            app=ticket["names"].get(stage.app_id,"Selected app")
+            rows.insert("end",f"{i}. {app}: {stage.kind} {stage.direction} {stage.role} {stage.label}".strip())
+        buttons=ttk.Frame(dialog);buttons.pack(fill="x",padx=10,pady=8)
+        remaining=tk.StringVar(master=dialog,value="")
+        ttk.Label(buttons,textvariable=remaining).pack(side="left")
+        def finish(approved):
+            if not ticket["done"].is_set():
+                ticket["approved"]=approved is True and valid()
+                ticket["done"].set()
+            try:
+                if dialog in self.preview_dialogs:
+                    self.preview_dialogs.remove(dialog)
+                dialog.destroy()
+            except tk.TclError:
+                pass
+        def countdown():
+            if not valid():
+                finish(False)
+                return
+            remaining.set(f"Review expires in {max(0,int(ticket['deadline']-time.monotonic()))}s")
+            dialog.after(100,countdown)
+        ttk.Button(buttons,text="Decline / stop",command=lambda:finish(False)).pack(side="right",padx=4)
+        ttk.Button(buttons,text="Approve plan",command=lambda:finish(True)).pack(side="right",padx=4)
+        dialog.protocol("WM_DELETE_WINDOW",lambda:finish(False))
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            finish(False)
+            return
+        countdown()
+
     def poll(self):
         while True:
             try:
@@ -538,7 +632,7 @@ class AgentPanel(SemanticPanel):
             if self.closed or gen!=self.controller.generation or self.controller.cancel.is_set():
                 if kind=="frame":
                     value[0].close()
-                elif kind=="action-review":
+                elif kind in {"action-review","plan-review"}:
                     value["done"].set()
                 continue
             if kind=="frame":
@@ -561,6 +655,8 @@ class AgentPanel(SemanticPanel):
                 self.draft_button.configure(state="normal")
             elif kind=="action-review":
                 self._show_action_review(gen,value)
+            elif kind=="plan-review":
+                self._show_plan_review(gen,value)
             elif kind=="error":
                 self.status.set(value)
                 self._text(self.answer,value)

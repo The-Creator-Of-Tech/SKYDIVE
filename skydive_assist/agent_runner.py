@@ -12,7 +12,7 @@ class AgentRunResult:
     receipt: ConversationReceipt
 
 
-def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summary_sink=None,verified_receipt_sink=None,structured_plan=False):
+def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summary_sink=None,verified_receipt_sink=None,structured_plan=False,plan_review=None):
     """The caller owns an active native lane and explicit session consent.
 
     No deterministic task script or model-provided success flag. If an
@@ -37,7 +37,13 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
     if type(structured_plan) is not bool:
         raise Rejected("AGENT: Invalid local plan mode.")
     if structured_plan:
-        from .agent_plan import PlanLedger
+        from .agent_plan import PlanLedger,has_negative_constraint,requires_plan_review
+        if has_negative_constraint(broker.scope.objective):
+            broker.close()
+            raise Rejected("AGENT-INTENT: Explicit negative or unchanged constraint; no inferred native action authorized.")
+        if plan_review is not None and not callable(plan_review):
+            broker.close()
+            raise Rejected("AGENT-PLAN: Invalid local plan review callback.")
         if broker.scope.literal_text is not None or (multi and broker.allow_draft):
             raise Rejected("AGENT: Ordered navigation plan cannot grant literal editing or draft authority.")
         ledger=PlanLedger(broker.plan_grants if multi else {"selected":broker.scope.allowed_ops},
@@ -82,10 +88,23 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
                 emit("capturing","Observation expired while planning; reobserving, no operation sent.",current)
                 continue
             if ledger is not None:
+                prior=ledger.pending
                 proposal=ledger.admit(proposal,broker.scope,current,broker.active_grant if multi else "selected",
                                       broker.remaining_actions if multi else broker.scope.max_actions-spent)
                 if proposal.kind not in ("done","guide"):
                     emit("thinking",f"Scoped plan: {ledger.verified} verified, {len(ledger.pending)} pending.",current)
+                    if prior != ledger.pending and requires_plan_review(broker.scope.objective,ledger.pending,review_all=broker.scope.review_all_actions):
+                        require()
+                        if plan_review is None or plan_review(broker.scope,ledger.pending,current) is not True:
+                            raise Rejected("AGENT-PLAN: Ordered plan not locally approved; no planned operation sent.")
+                        require()
+                        # Human review may take longer than native observation
+                        # age. Reobserve the exact same approved app/control and
+                        # pixels; never dispatch against pre-review state.
+                        fresh=broker.observe()
+                        if not same_observation(current,fresh) or current.png!=fresh.png:
+                            raise Rejected("AGENT-PLAN: App changed during local plan review; no operation sent.")
+                        current=fresh
             if type(proposal) is not NextAction:
                 raise Rejected("AGENT: Planner returned invalid action type.")
             emit("acting","Reobserving and independently checking proposed operation.",None)

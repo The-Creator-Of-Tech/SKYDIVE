@@ -22,7 +22,7 @@ def answer(stages,kind,cid="",direction="",text=""):
              amount=1,expected=expected,text=text)))}]}}]}
 
 class OrderedAgentPlanTests(unittest.TestCase):
-    def run_script(self,broker,review,replies,emit=None):
+    def run_script(self,broker,review,replies,emit=None,plan_review=lambda *a:True):
         prompts=[]
         replies=iter(replies)
         def transport(url,payload,key):
@@ -30,7 +30,7 @@ class OrderedAgentPlanTests(unittest.TestCase):
             return next(replies)
         with patch.dict("os.environ",{"GEMINI_API_KEY":"synthetic-only"}):
             result=run_agent(broker,review,emit or Mock(),planner=lambda *a,**kw:plan_step(
-                *a,transport=transport,**kw),structured_plan=True)
+                *a,transport=transport,**kw),structured_plan=True,plan_review=plan_review)
         return result,prompts
 
     def test_multi_app_plan_reobserves_and_verifies_without_manual_goal(self):
@@ -107,6 +107,82 @@ class OrderedAgentPlanTests(unittest.TestCase):
         result,_=self.run_script(broker,target.observe(),[answer([stage("selected","expand","tree-item")],"expand",fixture.EID)])
         self.assertTrue(result)
         self.assertTrue(broker.completed)
+
+
+    def test_ordered_unknown_option_needs_exact_local_review_before_toggle(self):
+        from skydive_assist.agent_session import AgentControl
+        cid="ui-"+"9"*24
+        for approved in (False,True):
+            with self.subTest(approved=approved):
+                target=fixture.TestNative(time.monotonic)
+                target.requires_action_review=True
+                target.controls=(AgentControl(cid,"checkbox","Show ruler",(0,0,80,30),("toggle",),toggled=False),)
+                scope=AgentSession(target.identity,"Enable the ruler in this ordinary app",1,time.monotonic(),
+                    allowed_ops=("toggle",),review_all_actions=True)
+                consent=Mock(return_value=approved)
+                broker=PolicyBroker(scope,target,guard_ok=lambda:True,approval=consent)
+                replies=[answer([stage("selected","toggle","checkbox","Show ruler")],"toggle",cid)]
+                if approved:
+                    result,_=self.run_script(broker,target.observe(),replies)
+                    self.assertFalse(result)
+                    self.assertTrue(target.controls[0].toggled)
+                    self.assertEqual([a.kind for a in target.executed],["toggle"])
+                else:
+                    with self.assertRaises(Rejected):
+                        self.run_script(broker,target.observe(),replies)
+                    self.assertFalse(target.controls[0].toggled)
+                    self.assertFalse(target.executed)
+                consent.assert_called_once()
+                self.assertEqual(consent.call_args.args[0].control.name,"Show ruler")
+                self.assertFalse(consent.call_args.args[0].control.toggled)
+
+
+    def test_explicit_negative_or_exclusion_stops_before_model_and_native(self):
+        for objective in ("Do not expand the section. Leave it unchanged.","Don't expand this tab.",
+                          "Never change the section.","Expand another, not this one.",
+                          "Without changing anything, inspect it.","Leave it untouched.",
+                          "Expand mat karo", "is section ko expand nahi karna", "इसे मत खोलो", "इसे नहीं बदलना"):
+            with self.subTest(objective=objective):
+                target=fixture.TestNative(time.monotonic)
+                scope=AgentSession(target.identity,objective,1,time.monotonic())
+                broker=PolicyBroker(scope,target,guard_ok=lambda:True)
+                planner=Mock()
+                with self.assertRaisesRegex(Rejected,"Explicit negative or unchanged"):
+                    run_agent(broker,target.observe(),Mock(),planner=planner,structured_plan=True,plan_review=lambda *a:True)
+                planner.assert_not_called()
+                self.assertEqual(target.executed,[])
+
+    def test_inferred_plan_requires_review_decline_or_missing_callback_sends_no_action(self):
+        for callback in (None,Mock(return_value=False)):
+            with self.subTest(callback=callback):
+                target=fixture.TestNative(time.monotonic)
+                broker=PolicyBroker(AgentSession(target.identity,"Make this easier to navigate",1,time.monotonic()),
+                                    target,guard_ok=lambda:True)
+                replies=[answer([stage("selected","expand","tree-item")],"expand",fixture.EID)]
+                with self.assertRaisesRegex(Rejected,"not locally approved"):
+                    self.run_script(broker,target.observe(),replies,plan_review=callback)
+                self.assertFalse(target.executed)
+                if callback is not None:
+                    callback.assert_called_once()
+
+    def test_direct_routine_scroll_needs_no_extra_plan_review(self):
+        target=fixture.TestNative(time.monotonic)
+        broker=PolicyBroker(AgentSession(target.identity,"Scroll down",1,time.monotonic()),target,guard_ok=lambda:True)
+        result,_=self.run_script(broker,target.observe(),[answer([stage("selected","scroll","document",direction="down")],
+                                  "scroll",fixture.SID,"down")],plan_review=None)
+        self.assertFalse(result)
+        self.assertEqual([a.kind for a in target.executed],["scroll"])
+
+    def test_changed_app_during_plan_review_stops_before_dispatch(self):
+        target=fixture.TestNative(time.monotonic)
+        broker=PolicyBroker(AgentSession(target.identity,"Make navigation easier",1,time.monotonic()),target,guard_ok=lambda:True)
+        def review(*args):
+            target.controls=tuple(replace(c,expanded=True) if c.id==fixture.EID else c for c in target.controls)
+            return True
+        with self.assertRaisesRegex(Rejected,"App changed during local plan review"):
+            self.run_script(broker,target.observe(),[answer([stage("selected","expand","tree-item")],"expand",fixture.EID)],
+                            plan_review=review)
+        self.assertFalse(target.executed)
 
     def test_invalid_plan_shape_and_operation_are_rejected(self):
         for item in [{"app_id":"selected","kind":"shell","role":"","label":"","direction":""},
