@@ -137,6 +137,17 @@ if sys.platform == "win32":
     _UserObjectInfo = native.bind(native.u, "GetUserObjectInformationW", W.BOOL, W.HANDLE, C.c_int,
                                   C.c_void_p, W.DWORD, C.POINTER(W.DWORD))
 
+    class _GUIThreadInfo(C.Structure):
+        _fields_ = [("cbSize", W.DWORD), ("flags", W.DWORD),
+                    ("hwndActive", native.HWND), ("hwndFocus", native.HWND),
+                    ("hwndCapture", native.HWND), ("hwndMenuOwner", native.HWND),
+                    ("hwndMoveSize", native.HWND), ("hwndCaret", native.HWND),
+                    ("rcCaret", W.RECT)]
+
+    _GetGUIThreadInfo = native.bind(native.u, "GetGUIThreadInfo", W.BOOL, W.DWORD,
+                                    C.POINTER(_GUIThreadInfo))
+    _GetDlgCtrlID = native.bind(native.u, "GetDlgCtrlID", C.c_int, native.HWND)
+
     class _Mouse(C.Structure):
         _fields_ = [("dx", W.LONG), ("dy", W.LONG), ("data", W.DWORD), ("flags", W.DWORD),
                     ("time", W.DWORD), ("extra", C.c_size_t)]
@@ -746,6 +757,54 @@ def _verified_editor_handle(element, pid, root_hwnd):
     return None
 
 
+def _save_filename_handle(field, pid, modal):
+    """Only the verified native common-dialog filename Edit (control 1001)."""
+    _element_safe(field, pid)
+    handle = field.CurrentNativeWindowHandle
+    if (field.CurrentAutomationId != "1001" or not handle or not native.IsWindow(handle)
+            or checks._owner_pid(handle) != pid or _Ancestor(handle, 2) != modal
+            or (checks._class(handle) or "").casefold() != "edit"
+            or _GetDlgCtrlID(handle) != 1001 or not native.IsWindowVisible(handle)
+            or not checks._IsEnabled(handle)):
+        raise Rejected("NP-SAVE-FILE: Native filename Edit identity is unavailable.")
+    return handle
+
+
+def _save_filename_text(handle):
+    """Independent, bounded Win32 control readback; never trust a UIA echo."""
+    length = native.send(handle, 0x000E)  # WM_GETTEXTLENGTH
+    if not 0 <= length <= 512:
+        raise Rejected("NP-SAVE-FILE: Native filename length is unavailable or unsupported.")
+    buf = C.create_unicode_buffer(length + 1)
+    copied = native.send(handle, 0x000D, length + 1, C.cast(buf, C.c_void_p).value)
+    value = buf.value
+    if copied != length or len(value.encode("utf-16-le")) // 2 != length:
+        raise Rejected("NP-SAVE-FILE: Native filename readback was incomplete.")
+    return value
+
+
+def _save_filename_selection(handle):
+    # EM_GETSEL returns start/end in UTF-16 units packed in the low 32 bits.
+    # No pointer into the foreign process and no mutation.
+    value = native.send(handle, 0x00B0)
+    if not 0 <= value < 0xFFFFFFFF:
+        raise Rejected("NP-SAVE-FILE: Native filename selection is unavailable.")
+    return value & 0xffff, (value >> 16) & 0xffff
+
+
+def _save_native_focus(modal, pid):
+    info = _GUIThreadInfo()
+    info.cbSize = C.sizeof(info)
+    if not _GetGUIThreadInfo(0, C.byref(info)) or info.hwndActive != modal:
+        raise Rejected("NP-SAVE-FILE: Native Save As foreground focus is unavailable.")
+    focus = info.hwndFocus
+    if (not focus or focus == modal or not native.IsWindow(focus) or checks._owner_pid(focus) != pid
+            or _Ancestor(focus, 2) != modal or not native.IsWindowVisible(focus)
+            or not checks._IsEnabled(focus) or _Foreground() != modal):
+        raise Rejected("NP-SAVE-FILE: Focus is not an enabled control of the selected Save As modal.")
+    return focus
+
+
 def _editor_readback(element, module, pid, root_hwnd):
     """Read only the unique selected document, not arbitrary UIA controls.
 
@@ -1339,6 +1398,99 @@ class DesktopTarget:
             raise Rejected("NP-SAVE-DIALOG: Notepad modal identity changed during verification.")
         return modal, root
 
+    def _save_controls(self, uia, modal, field_id=None, button_id=None):
+        current_modal, root = self._save_dialog(uia, self.identity.hwnd)
+        if current_modal != modal:
+            raise Rejected("NP-SAVE-FILE: Native Save As dialog identity changed.")
+        fields = [item for item in _visible_elements(uia, root, 50004, self.identity.pid)
+                  if item.CurrentName in {"File name", "File name:"}]
+        buttons = [item for item in _visible_elements(uia, root, 50000, self.identity.pid)
+                   if item.CurrentName == "Save"]
+        if len(fields) != 1 or len(buttons) != 1:
+            raise Rejected("NP-SAVE-FIELDS: Native Save As filename or Save button is unavailable or ambiguous.")
+        field, button = fields[0], buttons[0]
+        _element_safe(button, self.identity.pid)
+        if (button.CurrentAutomationId != "1"
+                or field_id is not None and _runtime(field) != field_id
+                or button_id is not None and _runtime(button) != button_id):
+            raise Rejected("NP-SAVE-FILE: Native Save As controls changed.")
+        return field, button, _save_filename_handle(field, self.identity.pid, modal)
+
+    def _commit_save_filename(self, uia, modal, field_id, button_id, handle, approved, cancelled):
+        if not approved or len(approved.encode("utf-16-le")) // 2 > 512 or not approved.isprintable():
+            raise Rejected("NP-SAVE-FILE: Approved filename is outside the supported local path bound.")
+
+        def state():
+            self._require_running(cancelled)
+            field, _, current = self._save_controls(uia, modal, field_id, button_id)
+            if current != handle or _save_native_focus(modal, self.identity.pid) != handle:
+                raise Rejected("NP-SAVE-FILE: Exact native filename edit lost keyboard focus.")
+            self._focused(uia, field, modal, self.identity.pid)
+            _modifiers_released()
+            return _save_filename_text(handle), _save_filename_selection(handle)
+
+        initial, _ = state()
+        initial_length = len(initial.encode("utf-16-le")) // 2
+        def select_guard():
+            if state()[0] != initial:
+                raise Rejected("NP-SAVE-FILE: Filename changed before selection.")
+        self._send([_keyboard(0x11), _keyboard(0x41), _keyboard(0x41, flags=2), _keyboard(0x11, flags=2)],
+                   cancelled, select_guard)
+        expected = (initial, (0, initial_length))
+        deadline = time.monotonic() + .8
+        while time.monotonic() < deadline:
+            if state() == expected:
+                break
+            time.sleep(.03)
+        else:
+            raise Rejected("NP-SAVE-FILE: Full native filename selection was not verified.")
+
+        prefix = ""
+        for offset in range(0, len(approved), 16):
+            chunk = approved[offset:offset+16]
+            events = []
+            encoded = chunk.encode("utf-16-le")
+            for index in range(0, len(encoded), 2):
+                scan = int.from_bytes(encoded[index:index+2], "little")
+                events.extend((_keyboard(scan=scan, flags=4), _keyboard(scan=scan, flags=6)))
+            def type_guard():
+                if state() != expected:
+                    raise Rejected("NP-SAVE-FILE: Filename or selection changed; no further input sent.")
+            self._send(events, cancelled, type_guard)
+            prefix += chunk
+            units = len(prefix.encode("utf-16-le")) // 2
+            expected = (prefix, (units, units))
+            deadline = time.monotonic() + .8
+            while time.monotonic() < deadline:
+                if state() == expected:
+                    break
+                time.sleep(.03)
+            else:
+                raise Rejected("NP-SAVE-FILE: Physical filename entry was not independently verified.")
+
+        # Move focus out of the edit with one physical Tab so the common
+        # dialog commits the typed edit. Never submit with Enter or retry Save.
+        self._send([_keyboard(0x09), _keyboard(0x09, flags=2)], cancelled, type_guard)
+        deadline = time.monotonic() + .8
+        while time.monotonic() < deadline:
+            self._require_running(cancelled)
+            _, _, current = self._save_controls(uia, modal, field_id, button_id)
+            if current != handle or _save_filename_text(handle) != approved:
+                raise Rejected("NP-SAVE-FILE: Native filename changed when leaving the edit.")
+            focus = _save_native_focus(modal, self.identity.pid)
+            if focus != handle:
+                return focus
+            time.sleep(.03)
+        raise Rejected("NP-SAVE-FILE: Native filename focus commit was not verified.")
+
+    def _require_committed_filename(self, uia, modal, field_id, button_id, handle, focus, approved):
+        field, button, current = self._save_controls(uia, modal, field_id, button_id)
+        if (current != handle or focus == handle or _save_native_focus(modal, self.identity.pid) != focus
+                or _save_filename_text(handle) != approved):
+            raise Rejected("NP-SAVE-FILE: Actual committed filename/scope did not match the approved path.")
+        _modifiers_released()
+        return field, button
+
     def _save_as(self, uia, module, observation, edit, path_text, cancelled):
         if not self._expected_text or observation.text != self._expected_text or self._saved_path:
             raise Rejected("Save As requires the actual approved unsaved Notepad draft.")
@@ -1358,39 +1510,21 @@ class DesktopTarget:
             time.sleep(0.05)
         else:
             raise Rejected("Notepad did not open its verified native Save As dialog.")
-        fields = [item for item in _visible_elements(uia, dialog, 50004, self.identity.pid)
-                  if item.CurrentName in {"File name", "File name:"}]
-        buttons = [item for item in _visible_elements(uia, dialog, 50000, self.identity.pid)
-                   if item.CurrentName == "Save"]
-        if len(fields) != 1 or len(buttons) != 1:
-            raise Rejected("NP-SAVE-FIELDS: Native Save As filename or Save button is unavailable or ambiguous.")
-        filename, button = fields[0], buttons[0]
-        _element_safe(filename, self.identity.pid)
-        _element_safe(button, self.identity.pid)
+        filename, button, handle = self._save_controls(uia, modal)
         field_id, button_id = _runtime(filename), _runtime(button)
+        committed_focus = self._commit_save_filename(uia, modal, field_id, button_id, handle, str(path), cancelled)
         self._require_running(cancelled)
-        if self._save_dialog(uia, self.identity.hwnd)[0] != modal:
-            raise Rejected("Native Save As dialog identity changed.")
-        _value(filename, module).SetValue(str(path))
-        if _value(filename, module).CurrentValue != str(path):
-            raise Rejected("Save As filename did not equal the exact approved local path.")
-        # Repeat absence and parent checks immediately before one actual Save.
+        _, button = self._require_committed_filename(uia, modal, field_id, button_id, handle, committed_focus, str(path))
+        pattern = button.GetCurrentPattern(10000).QueryInterface(module.IUIAutomationInvokePattern)
+        # Repeat absence, parent, committed native filename and focus checks
+        # immediately before the single real Save button invocation.
         if _new_path(str(path))[1] != parents:
             raise Rejected("Selected output parent changed before native save.")
-        current_modal, current_dialog = self._save_dialog(uia, self.identity.hwnd)
-        current_fields = [item for item in _visible_elements(uia, current_dialog, 50004, self.identity.pid)
-                          if item.CurrentName in {"File name", "File name:"}]
-        current_buttons = [item for item in _visible_elements(uia, current_dialog, 50000, self.identity.pid)
-                           if item.CurrentName == "Save"]
-        if (current_modal != modal or len(current_fields) != 1 or len(current_buttons) != 1
-                or _runtime(current_fields[0]) != field_id or _runtime(current_buttons[0]) != button_id
-                or _value(current_fields[0], module).CurrentValue != str(path)):
-            raise Rejected("Save As controls changed before confirmation.")
-        _element_safe(current_buttons[0], self.identity.pid)
-        pattern = current_buttons[0].GetCurrentPattern(10000).QueryInterface(module.IUIAutomationInvokePattern)
         self._require_running(cancelled)
-        if _Foreground() != modal or _new_path(str(path))[1] != parents:
-            raise Rejected("Native Save As scope or output changed; no Save button invocation.")
+        self._require_committed_filename(uia, modal, field_id, button_id, handle, committed_focus, str(path))
+        if (_Foreground() != modal or _save_native_focus(modal, self.identity.pid) != committed_focus
+                or _save_filename_text(handle) != str(path) or _new_path(str(path))[1] != parents):
+            raise Rejected("NP-SAVE-FILE: Native Save As scope, actual filename or output changed; no Save invocation.")
         self._require_running(cancelled)
         pattern.Invoke()  # exact real Save button; never approve an overwrite dialog
         deadline = time.monotonic() + 8
@@ -1408,7 +1542,11 @@ class DesktopTarget:
         else:
             raise Rejected("Native Save As completion was not verified; inspect Notepad and the file.")
         fresh, _, tab = self._observe(uia, module)
-        if fresh.text != self._expected_text or tab.CurrentName not in {path.name, path.stem}:
+        # Modern Notepad appends its clean-state accessibility suffix.
+        # This label is never sufficient: independent exact file readback below
+        # must also prove the approved output before reporting success.
+        saved_names = {path.name, path.stem, path.name + ". Unmodified.", path.stem + ". Unmodified."}
+        if fresh.text != self._expected_text or tab.CurrentName not in saved_names:
             raise Rejected("Notepad did not confirm the expected saved document and text.")
         digest = _verify_actual_save(path, self._expected_text, parents)
         self._saved_path, self._saved_sha256, self._saved_parents = str(path), digest, parents

@@ -362,6 +362,107 @@ class DesktopNativeBoundaryTests(unittest.TestCase):
             elements.assert_not_called()
             value.assert_not_called()
 
+
+    def test_save_as_rejects_stale_uia_echo_before_save_invocation(self):
+        target = object.__new__(DesktopTarget)
+        target.identity = SimpleNamespace(hwnd=11, pid=22)
+        target._expected_text, target._saved_path = "approved", ""
+        approved = Path("approved.txt")
+        field, button, value, invoke = Mock(), Mock(), Mock(), Mock()
+        value.CurrentValue = str(approved)  # stale UIA success, native text is different
+        button.GetCurrentPattern.return_value.QueryInterface.return_value = invoke
+        target._focus_editor = Mock()
+        target._send = Mock()
+        target._require_running = Mock()
+        target._save_dialog = Mock(return_value=(33,Mock()))
+        target._save_controls = Mock(return_value=(field,button,44))
+        target._commit_save_filename = Mock(return_value=55)
+        with patch.object(adapter, "_new_path", return_value=(approved, ())), patch.object(
+                adapter, "_keyboard", return_value=Mock()), patch.object(adapter, "_runtime", return_value=(1,2)), patch.object(
+                adapter, "_save_native_focus", return_value=55), patch.object(
+                adapter, "_save_filename_text", return_value="unapproved-default.txt"), patch.object(
+                adapter, "_value", return_value=value) as uia_value:
+            with self.assertRaisesRegex(Rejected, "Actual committed filename"):
+                target._save_as(Mock(), Mock(), SimpleNamespace(text="approved"), Mock(), str(approved), lambda: False)
+            invoke.Invoke.assert_not_called()
+            button.GetCurrentPattern.assert_not_called()
+            uia_value.assert_not_called()
+            target._send.assert_called_once()  # only open modal
+
+    def test_save_filename_physical_selection_entry_and_focus_commit(self):
+        target = object.__new__(DesktopTarget)
+        target.identity = SimpleNamespace(pid=22)
+        target._require_running = Mock()
+        target._focused = Mock()
+        target._save_controls = Mock(return_value=(Mock(),Mock(),44))
+        state = {"text":"default.txt", "selection":(11,11), "focus":44, "sent":[]}
+        approved = "C:\\fixture\\approved.txt"
+        def keyboard(vk=0, scan=0, flags=0):
+            return (vk,scan,flags)
+        def send(events, cancelled, guard):
+            guard()
+            state["sent"].append(events)
+            if events[0][0] == 0x11:
+                state["selection"] = (0,len(state["text"]))
+            elif events[0][0] == 0x09:
+                state["focus"] = 55
+            else:
+                typed = "".join(chr(scan) for vk,scan,flags in events if flags == 4)
+                start,end = state["selection"]
+                state["text"] = state["text"][:start] + typed + state["text"][end:]
+                units = start + len(typed)
+                state["selection"] = (units,units)
+        target._send = Mock(side_effect=send)
+        with patch.object(adapter, "_keyboard", side_effect=keyboard), patch.object(
+                adapter, "_save_native_focus", side_effect=lambda *_: state["focus"]), patch.object(
+                adapter, "_save_filename_selection", side_effect=lambda *_: state["selection"]), patch.object(
+                adapter, "_save_filename_text", side_effect=lambda *_: state["text"]), patch.object(adapter, "_modifiers_released"):
+            self.assertEqual(target._commit_save_filename(Mock(),33,(1,),(2,),44,approved,lambda:False),55)
+            self.assertEqual(state["text"], approved)
+            self.assertEqual(state["sent"][-1],[(0x09,0,0),(0x09,0,2)])
+            self.assertEqual(target._require_committed_filename(Mock(),33,(1,),(2,),44,55,approved),
+                             target._save_controls.return_value[:2])
+            state["text"] = "default.txt"
+            with self.assertRaisesRegex(Rejected, "Actual committed filename"):
+                target._require_committed_filename(Mock(),33,(1,),(2,),44,55,approved)
+
+    def test_native_filename_identity_rejects_unrelated_or_unbound_edit(self):
+        from contextlib import ExitStack
+        field = SimpleNamespace(CurrentProcessId=22, CurrentIsOffscreen=False, CurrentIsEnabled=True,
+                                CurrentIsPassword=False, CurrentNativeWindowHandle=44, CurrentAutomationId="1001")
+        with ExitStack() as stack:
+            def stub(obj,name,**kwargs):
+                return stack.enter_context(patch.object(obj,name,create=True,**kwargs))
+            stub(adapter.native,"IsWindow",return_value=True)
+            stub(adapter.native,"IsWindowVisible",return_value=True)
+            owner = stub(adapter.checks,"_owner_pid",return_value=22)
+            stub(adapter,"_Ancestor",return_value=33)
+            stub(adapter.checks,"_class",return_value="Edit")
+            control = stub(adapter,"_GetDlgCtrlID",return_value=1001)
+            stub(adapter.checks,"_IsEnabled",return_value=True)
+            self.assertEqual(adapter._save_filename_handle(field,22,33),44)
+            owner.return_value = 99
+            with self.assertRaisesRegex(Rejected,"Native filename Edit identity"):
+                adapter._save_filename_handle(field,22,33)
+            owner.return_value = 22
+            control.return_value = 1002
+            with self.assertRaisesRegex(Rejected,"Native filename Edit identity"):
+                adapter._save_filename_handle(field,22,33)
+
+
+    def test_save_filename_nonfocused_native_control_never_gets_input(self):
+        target = object.__new__(DesktopTarget)
+        target.identity = SimpleNamespace(pid=22)
+        target._require_running = Mock()
+        target._save_controls = Mock(return_value=(Mock(),Mock(),44))
+        target._send = Mock()
+        with patch.object(adapter,"_save_native_focus",return_value=55), patch.object(
+                adapter,"_save_filename_text") as readback:
+            with self.assertRaisesRegex(Rejected,"lost keyboard focus"):
+                target._commit_save_filename(Mock(),33,(1,),(2,),44,"approved.txt",lambda:False)
+            target._send.assert_not_called()
+            readback.assert_not_called()
+
     def test_native_editor_readback_fallback_requires_verified_handle(self):
         edit=Mock()
         with patch.object(adapter, "_verified_editor_handle", return_value=123), patch.object(
