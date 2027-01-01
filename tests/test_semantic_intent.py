@@ -49,6 +49,13 @@ class SemanticIntentTests(unittest.TestCase):
             with self.assertRaises(Rejected):
                 self.provider("Save the summary as New.txt",data("needs_filename",draft(topic="summary",constraints=(),criteria=(),output=True,missing=("filename",)),(step(kind),)),caps=caps)
 
+    def test_filename_sentence_period_not_path_or_extension_suffix(self):
+        from skydive_assist.semantic_intent import _leaf_matches
+        self.assertTrue(_leaf_matches("tools.txt","Find two tools, no recommendation please, save tools.txt.",()))
+        self.assertTrue(_leaf_matches("tools.txt","Save it as tools.txt!",()))
+        for suffix in (".exe",".bak","..","/else","\\else",":stream","-other","_other"):
+            with self.subTest(suffix=suffix):self.assertFalse(_leaf_matches("tools.txt","Save it as tools.txt"+suffix,()))
+
     def test_subject_plan_maps_to_actual_scoped_native_admission(self):
         scope=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com","example.org"),allow_provider_frames=True,
             direct_file_save=True,output_folder=r"C:\Users\Fixture\Research",workspace_identity="fixture",allow_compound_research=True,

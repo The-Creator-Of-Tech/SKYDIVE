@@ -320,7 +320,7 @@ def _leaf_matches(leaf,text,context):
     candidate=_norm(leaf)
     # Preserve the whole leaf rather than a substring of a longer corrected
     # name. Explicit app/path qualifiers are checked separately before review.
-    match=re.search(r"(?<![\w./\\:-])"+re.escape(candidate)+r"(?![\w./\\:-])",spoken)
+    match=re.search(r"(?<![\w./\\:-])"+re.escape(candidate)+r"(?:(?![\w./\\:-])|(?=\.$))",spoken)
     if match is None:return False
     prefix=spoken[:match.start()].rstrip(" \t\"'")
     # Strong explicit introducers own the entire remaining leaf phrase.
