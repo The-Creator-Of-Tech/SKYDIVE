@@ -220,7 +220,14 @@ def _verified_native_handle(element, *, allow_virtual=False):
     mismatches and all malformed values. Never manufacture an HWND or use
     this as a substitute for process/root/ancestor/foreground checks.
     """
-    value = element.CurrentNativeWindowHandle
+    # Fixed stage identifiers help local QA differentiate failures. No
+    # provider exception text, property values, window handles or names
+    # reach the diagnostic. Acceptance criteria and read order are unchanged.
+    prefix = "Selected UI Automation window metadata was unavailable."
+    try:
+        value = element.CurrentNativeWindowHandle
+    except Exception:
+        raise Rejected(f"{prefix} (UIA-HANDLE-READ)") from None
     if type(value) is int and value >= 0:
         return value
     if value is None and allow_virtual is True:
@@ -230,13 +237,18 @@ def _verified_native_handle(element, *, allow_virtual=False):
             # an explicit integer zero. Reserved NotSupported, another
             # value, None, bool or any failure is not valid evidence.
             corroboration = element.GetCurrentPropertyValueEx(_NATIVE_WINDOW_HANDLE_PROPERTY_ID, True)
+        except Exception:
+            raise Rejected(f"{prefix} (UIA-HANDLE-CORROBORATE)") from None
+        try:
             current = element.CurrentNativeWindowHandle
         except Exception:
-            raise Rejected("Selected UI Automation window metadata was unavailable.") from None
-        if type(corroboration) is int and corroboration == 0 and (
-                current is None or type(current) is int and current == 0):
+            raise Rejected(f"{prefix} (UIA-HANDLE-RECHECK)") from None
+        if type(corroboration) is not int or corroboration != 0:
+            raise Rejected(f"{prefix} (UIA-HANDLE-UNVERIFIED)")
+        if current is None or type(current) is int and current == 0:
             return 0
-    raise Rejected("Selected UI Automation window metadata was unavailable.")
+        raise Rejected(f"{prefix} (UIA-HANDLE-CHANGED)")
+    raise Rejected(f"{prefix} (UIA-HANDLE-INVALID)")
 
 
 def _walk_semantics(uia, root, identity, geometry, guard):
