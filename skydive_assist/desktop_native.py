@@ -155,6 +155,7 @@ if sys.platform == "win32":
     _GetGUIThreadInfo = native.bind(native.u, "GetGUIThreadInfo", W.BOOL, W.DWORD,
                                     C.POINTER(_GUIThreadInfo))
     _GetDlgCtrlID = native.bind(native.u, "GetDlgCtrlID", C.c_int, native.HWND)
+    _GetWindowLong = native.bind(native.u, "GetWindowLongW", W.LONG, native.HWND, C.c_int)
 
     class _Mouse(C.Structure):
         _fields_ = [("dx", W.LONG), ("dy", W.LONG), ("data", W.DWORD), ("flags", W.DWORD),
@@ -1026,7 +1027,7 @@ def _root(uia, hwnd, pid):
     return root
 
 
-def _capture_png(hwnd, geometry, required_ink_regions):
+def _capture_png(hwnd, geometry, required_ink_regions, *, chromium_full_content=False):
     """App-only PrintWindow; never BitBlt an arbitrary desktop rectangle."""
     from PIL import Image
     _, _, width, height = geometry
@@ -1040,7 +1041,13 @@ def _capture_png(hwnd, geometry, required_ink_regions):
         if not mem or not bitmap:
             raise Rejected("Unable to allocate selected application image.")
         old = native.SelectObject(mem, bitmap)
-        if not old or not native.PrintWindow(hwnd, mem, 1):
+        # Chromium DirectComposition windows may render blank with
+        # PW_CLIENTONLY alone. Its own Windows snapshot implementation uses
+        # PW_CLIENTONLY | PW_RENDERFULLCONTENT on current Windows. Only the
+        # independently verified isolated Chromium adapters opt in; the
+        # client geometry, ink tests and surrounding identity checks remain.
+        flags = 3 if chromium_full_content is True else 1
+        if not old or not native.PrintWindow(hwnd, mem, flags):
             raise Rejected("App-only PrintWindow capture is unsupported for this application.")
         native.SelectObject(mem, old)
         old = None
@@ -1292,7 +1299,8 @@ class DesktopTarget:
                 ink.append(before.edit_bounds)
             self._require_foreground()
             with _native_stage("DESKTOP-CAPTURE", "Selected application PNG capture failed."):
-                png = _capture_png(self.identity.hwnd, before.geometry, tuple(ink))
+                png = _capture_png(self.identity.hwnd, before.geometry, tuple(ink),
+                                   chromium_full_content=self.identity.browser_engine in ("chrome", "edge"))
                 if self.identity.browser_engine=="edge":
                     png=_mask_edge_browser_regions(png,before.geometry,tuple(ink))
             after, _, _ = self._observe(uia, module)
@@ -1528,7 +1536,7 @@ class DesktopTarget:
         return window != hwnd and (checks._GetWindow(window, 4) == hwnd
                                    or _Ancestor(window, 3) == hwnd)
 
-    def _save_dialog(self, uia, hwnd, *, pending=False):
+    def _save_dialog(self, uia, hwnd, *, pending=False, filename_input=False):
         _default_desktop()
         pid = self.identity.pid
         if (hwnd != self.identity.hwnd or not native.IsWindow(hwnd)
@@ -1556,9 +1564,37 @@ class DesktopTarget:
             # reports it. Wait without any UIA reads or input, never for an
             # unrelated foreground application.
             return None
+        # Direct modal ownership is also evidence of an unexpected nested
+        # window even if Windows reports a different GA_ROOTOWNER. Never let
+        # that transition remove a descendant from the strict popup check.
+        modal_candidates = [pair for pair in dialogs if expected(pair[0])]
+        if len(modal_candidates) == 1:
+            candidate = modal_candidates[0][0]
+            dialogs.extend(pair for pair in roots if pair not in dialogs and pair[0] != candidate
+                           and checks._GetWindow(pair[0], 4) == candidate)
         if len(dialogs) != 1:
-            raise Rejected("Native Save As dialog is missing or there is an unexpected popup.")
-        modal, owner_pid = dialogs[0]
+            # Actual Windows common-dialog filename autocomplete can create
+            # one nonforeground owned top-level auxiliary window on Ctrl+A.
+            # Accept only the observed exact shape during filename input;
+            # never interact with the dropdown or admit it at Save invocation.
+            candidates = modal_candidates if filename_input is True and not pending else []
+            if len(dialogs) != 2 or len(candidates) != 1:
+                raise Rejected("Native Save As dialog is missing or there is an unexpected popup.")
+            modal, owner_pid = candidates[0]
+            popup, popup_pid = next(pair for pair in dialogs if pair[0] != modal)
+            if (owner_pid != pid or popup_pid != pid or foreground != modal
+                    or not native.IsWindow(popup) or not native.IsWindowVisible(popup)
+                    or native.IsIconic(popup) or checks._IsHung(popup)
+                    or checks._owner_pid(popup) != pid or checks._GetWindow(popup, 4) != modal
+                    or _Ancestor(popup, 2) != popup or _Ancestor(popup, 3) != hwnd
+                    or checks._class(popup) != "Auto-Suggest Dropdown"
+                    or _GetWindowLong(popup, -20) != 0x8C):
+                raise Rejected("Native Save As dialog has an unexpected popup; no filename input.")
+            focus = _save_native_focus(modal, pid)
+            if (checks._class(focus) or "").casefold() != "edit" or _GetDlgCtrlID(focus) != 1001:
+                raise Rejected("NP-SAVE-FILE: Filename autocomplete appeared outside the verified filename Edit.")
+        else:
+            modal, owner_pid = dialogs[0]
         if owner_pid != pid or not expected(modal):
             raise Rejected("NP-SAVE-DIALOG: Unexpected or unverified Notepad Save As modal; no save action.")
         if pending and foreground == hwnd:
@@ -1578,8 +1614,8 @@ class DesktopTarget:
             raise Rejected("NP-SAVE-DIALOG: Notepad modal identity changed during verification.")
         return modal, root
 
-    def _save_controls(self, uia, modal, field_id=None, button_id=None):
-        current_modal, root = self._save_dialog(uia, self.identity.hwnd)
+    def _save_controls(self, uia, modal, field_id=None, button_id=None, *, filename_input=False):
+        current_modal, root = self._save_dialog(uia, self.identity.hwnd, filename_input=filename_input)
         if current_modal != modal:
             raise Rejected("NP-SAVE-FILE: Native Save As dialog identity changed.")
         fields = [item for item in _visible_elements(uia, root, 50004, self.identity.pid)
@@ -1602,7 +1638,7 @@ class DesktopTarget:
 
         def state():
             self._require_running(cancelled)
-            field, _, current = self._save_controls(uia, modal, field_id, button_id)
+            field, _, current = self._save_controls(uia, modal, field_id, button_id, filename_input=True)
             if current != handle or _save_native_focus(modal, self.identity.pid) != handle:
                 raise Rejected("NP-SAVE-FILE: Exact native filename edit lost keyboard focus.")
             self._focused(uia, field, modal, self.identity.pid)

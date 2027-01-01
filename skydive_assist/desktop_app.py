@@ -404,7 +404,8 @@ class DesktopController:
             target=DesktopTarget(descriptor)
             self._detach()
             self.target=target
-            self._display("idle","Selected "+target.identity.app+". Click Capture, then focus the selected app.",
+            label = {"edge":"Microsoft Edge", "chrome":"Google Chrome"}.get(target.identity.browser_engine, target.identity.app)
+            self._display("idle","Selected "+label+". Click Capture, then focus the selected app.",
                           "No screen / mic shared")
             return True
         except Exception as exc:

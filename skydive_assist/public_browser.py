@@ -689,7 +689,8 @@ class PublicBrowserTarget(native.DesktopTarget):
             if before.doc_bounds:
                 regions.append(before.doc_bounds)
             self._require_foreground()
-            png = native._capture_png(self.identity.hwnd, before.geometry, tuple(regions))
+            png = native._capture_png(self.identity.hwnd, before.geometry, tuple(regions),
+                                      chromium_full_content=self.identity.browser_engine in ("chrome", "edge"))
             if self.identity.browser_engine=="edge":
                 png=native._mask_edge_browser_regions(png,before.geometry,tuple(regions))
             self._live(local_cancelled)

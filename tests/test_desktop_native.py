@@ -22,6 +22,38 @@ from skydive_assist.win32 import set_dpi_awareness
 
 
 class DesktopNativeBoundaryTests(unittest.TestCase):
+    def test_verified_chromium_client_capture_uses_full_content_without_desktop_fallback(self):
+        import ctypes as C
+        from contextlib import ExitStack
+        class FakeBIH(C.Structure):
+            _fields_=[(f"f{i}", C.c_int) for i in range(11)]
+        # 2x2 BGRX fixture; only two pixels differ. This is not native capture.
+        raw=bytes((0,0,0,0,255,255,255,0,0,0,0,0,255,255,255,0))
+        with ExitStack() as stack:
+            def stub(name, **kw):return stack.enter_context(patch.object(adapter.native,name,create=True,**kw))
+            for name in ("GetDC","CreateCompatibleDC","CreateCompatibleBitmap","SelectObject"):
+                stub(name,return_value=1)
+            print_window=stub("PrintWindow",return_value=True)
+            stack.enter_context(patch.object(adapter.native,"BIH",FakeBIH,create=True))
+            def dib(_hdc,_bmp,_start,_height,buffer,*_):
+                C.memmove(buffer,raw,len(raw));return 2
+            read=stub("GetDIBits",side_effect=dib)
+            for name in ("DeleteObject","DeleteDC","ReleaseDC"):
+                stub(name,return_value=True)
+            with patch.object(adapter.native,"BitBlt",create=True) as desktop:
+                self.assertTrue(adapter._capture_png(11,(0,0,2,2),((0,0,2,2),),chromium_full_content=True).startswith(b"\x89PNG"))
+                print_window.assert_called_once_with(11,1,3)
+                print_window.reset_mock()
+                adapter._capture_png(11,(0,0,2,2),())
+                print_window.assert_called_once_with(11,1,1)
+                read.side_effect=lambda *_:2
+                with self.assertRaisesRegex(Rejected,"blank"):
+                    adapter._capture_png(11,(0,0,2,2),(),chromium_full_content=True)
+                print_window.return_value=False
+                with self.assertRaisesRegex(Rejected,"unsupported"):
+                    adapter._capture_png(11,(0,0,2,2),(),chromium_full_content=True)
+                desktop.assert_not_called()
+
     def test_ctypes_binding_wrappers_do_not_overwrite_existing_prototypes(self):
         import ctypes as C
         from ctypes import wintypes as W
@@ -343,6 +375,57 @@ class DesktopNativeBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(Rejected, "process identity changed"):
                 target._save_dialog(Mock(), 11)
             root.assert_not_called()
+
+    def test_observed_filename_autocomplete_allowed_only_while_exact_edit_focused(self):
+        from contextlib import ExitStack
+        target=object.__new__(DesktopTarget)
+        target.descriptor=DesktopWindow("notepad",11,22,100,r"C:\Notepad.exe","Notepad","pkg")
+        target.identity=SimpleNamespace(hwnd=11,pid=22)
+        with ExitStack() as stack:
+            def stub(obj,name,**kw):return stack.enter_context(patch.object(obj,name,create=True,**kw))
+            stub(adapter,"_default_desktop")
+            stub(adapter.native,"IsWindow",return_value=True)
+            stub(adapter.native,"IsWindowVisible",return_value=True)
+            stub(adapter.native,"IsIconic",return_value=False)
+            stub(adapter.checks,"_IsHung",return_value=False)
+            pid=stub(adapter.checks,"_owner_pid",return_value=22)
+            owner=stub(adapter.checks,"_GetWindow",side_effect=lambda w,f:{33:11,44:33}.get(w,0))
+            ancestor=stub(adapter,"_Ancestor",side_effect=lambda w,f:11 if f==3 and w in (33,44) else w)
+            cls=stub(adapter.checks,"_class",side_effect=lambda w:{11:"Notepad",33:"#32770",44:"Auto-Suggest Dropdown",55:"Edit"}.get(w))
+            stub(adapter.checks,"_IsEnabled",side_effect=lambda w:w!=11)
+            stub(adapter,"_title",return_value="Save as")
+            roots=stub(adapter.checks,"_visible_roots",return_value=[(11,22),(33,22),(44,22)])
+            fg=stub(adapter,"_Foreground",return_value=33)
+            stub(adapter.checks,"_process_metadata",return_value=(100,target.descriptor.executable))
+            stub(adapter,"_notepad_package",return_value="pkg")
+            dialog=Mock();stub(adapter,"_root",return_value=dialog)
+            style=stub(adapter,"_GetWindowLong",return_value=0x8C)
+            focus=stub(adapter,"_save_native_focus",return_value=55)
+            edit_id=stub(adapter,"_GetDlgCtrlID",return_value=1001)
+            self.assertEqual(target._save_dialog(Mock(),11,filename_input=True),(33,dialog))
+            focus.assert_called_once_with(33,22)
+            # Ordinary verification is intentionally strict, including the
+            # path immediately before Save Invoke and the post-Tab readback.
+            with self.assertRaisesRegex(Rejected,"unexpected popup"):
+                target._save_dialog(Mock(),11)
+            with self.assertRaises(Rejected):target._save_dialog(Mock(),11,pending=True,filename_input=True)
+            for scenario in ("foreign pid","wrong owner","wrong rootowner","wrong class","wrong style","foreground popup","wrong focus","extra popup"):
+                with self.subTest(scenario=scenario):
+                    pid.return_value=22
+                    owner.side_effect=lambda w,f:{33:11,44:33}.get(w,0)
+                    ancestor.side_effect=lambda w,f:11 if f==3 and w in (33,44) else w
+                    cls.side_effect=lambda w:{11:"Notepad",33:"#32770",44:"Auto-Suggest Dropdown",55:"Edit"}.get(w)
+                    roots.return_value=[(11,22),(33,22),(44,22)]
+                    style.return_value=0x8C;fg.return_value=33;edit_id.return_value=1001
+                    if scenario=="foreign pid":roots.return_value=[(11,22),(33,22),(44,99)]
+                    elif scenario=="wrong owner":owner.side_effect=lambda w,f:11 if w==33 else 0
+                    elif scenario=="wrong rootowner":ancestor.side_effect=lambda w,f:w
+                    elif scenario=="wrong class":cls.side_effect=lambda w:{11:"Notepad",33:"#32770",44:"Other",55:"Edit"}.get(w)
+                    elif scenario=="wrong style":style.return_value=0x80
+                    elif scenario=="foreground popup":fg.return_value=44
+                    elif scenario=="wrong focus":edit_id.return_value=1002
+                    elif scenario=="extra popup":roots.return_value.append((66,22));ancestor.side_effect=lambda w,f:11 if f==3 and w in (33,44,66) else w
+                    with self.assertRaises(Rejected):target._save_dialog(Mock(),11,filename_input=True)
 
     def test_save_wait_cancellation_stops_before_any_dialog_input(self):
         target = Mock()
