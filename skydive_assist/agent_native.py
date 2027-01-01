@@ -162,7 +162,10 @@ def _capabilities(element, module, role, allow, *, structural_only=False, review
     caps, patterns = [], {}
     expanded = selected = vertical = horizontal = focused = toggled = None
     reviewed_option = structural_only and reviewed_stateful is True and _reviewed_stateful_label(role,label)
-    if role in {"tree-item", "group"}:
+    # ExpandCollapse is a stateful, independently readable pattern,
+    # unlike generic Invoke. Menus/combos can reveal controls but never
+    # authorize choosing an item; the broker separately reviews each.
+    if role in {"tree-item", "group", "combobox", "menu-item"}:
         pattern = _pattern(element, module, 30028, 10005, "IUIAutomationExpandCollapsePattern")
         if pattern is not None:
             state = pattern.CurrentExpandCollapseState
@@ -540,6 +543,14 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
             if action.control_id not in resolved:
                 raise Rejected("Native navigation control disappeared.")
             control, element, runtime, patterns = resolved[action.control_id]
+            if not known:
+                # No model-provided control can promote an unfamiliar app
+                # beyond its pinned local reviewed capability.
+                if (action.kind == "toggle" or (action.kind == "select" and control.role != "tab-item")):
+                    if not (self.reviewed_stateful and _reviewed_stateful_label(control.role, control.name)
+                            and (action.kind == "toggle" and control.role == "checkbox"
+                                 or action.kind == "select" and control.role == "radio-button")):
+                        raise Rejected("Unfamiliar app option lacks a local stateful grant.")
             def final_guard():
                 guard()
                 if self._foreground() != hwnd or native._geometry(hwnd) != geometry:
@@ -585,7 +596,9 @@ class AgentNativeTarget(sem.SemanticWindowTarget):
                 not 0 <= time.monotonic() - observed.captured_at <= MAX_AGE or
                 cancel.is_set() or self._closed or
                 (not (self._known_navigation and _navigation_app(self.identity)) and not (
-                    self.requires_action_review and action.kind in {"scroll","expand","collapse","focus","select"}))):
+                    self.requires_action_review and (
+                        action.kind in {"scroll","expand","collapse","focus","select"} or
+                        (self.reviewed_stateful and action.kind == "toggle"))))):
             raise Rejected("Native navigation authorization expired or unsupported.")
         self._last = None
         native._run_uia(lambda uia, module, cancelled: self._agent_observe(

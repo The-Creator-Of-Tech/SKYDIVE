@@ -36,7 +36,7 @@ OPS = frozenset({"scroll", "expand", "collapse", "select", "edit", "focus", "tog
 EMPTY_HASH = sha256(b"").hexdigest()
 EXPECTED = {"scroll": "scroll_changed", "expand": "expanded", "collapse": "collapsed", "select": "selected", "edit": "literal_verified", "focus": "focused", "toggle": "toggled", "move": "pointer_here", "wait": "state_changed", "click": "clicked_verified"}
 SCROLL_ROLES = frozenset({"pane", "document", "list", "tree", "group", "table", "scrollbar"})
-EXPAND_ROLES = frozenset({"tree-item", "group"})
+EXPAND_ROLES = frozenset({"tree-item", "group", "combobox", "menu-item"})
 SELECT_ROLES = frozenset({"tab-item", "list-item", "radio-button"})
 FOCUS_ROLES = frozenset({"pane", "document", "list", "tree", "group", "table",
                          "scrollbar", "tree-item", "tab-item", "tab", "editor",
@@ -269,6 +269,8 @@ def validate_observation(obs, scope_or_identity, now=None, *, max_age=MAX_AGE):
                 or any(type(v) is not str or v not in OPS for v in c.capabilities)
                 or len(set(c.capabilities)) != len(c.capabilities)
                 or (c.expanded is not None and type(c.expanded) is not bool)
+                or ({"expand", "collapse"} & set(c.capabilities) and
+                    (c.role not in EXPAND_ROLES or type(c.expanded) is not bool))
                 or (c.selected is not None and type(c.selected) is not bool)
                 or (c.focused is not None and type(c.focused) is not bool)
                 or (c.toggled is not None and (type(c.toggled) is not bool or c.role not in TOGGLE_ROLES))
@@ -397,6 +399,8 @@ def needs_action_review(action, observation, scope=None):
     return ((type(scope) is AgentSession and scope.review_all_actions is True
              and action.kind in OPS and action.kind != "wait") or
             action.kind in {"toggle", "move", "click"} or
+            (action.kind in {"expand", "collapse"} and
+                (c is None or c.role in {"combobox", "menu-item"})) or
             (action.kind == "select" and (c is None or c.role != "tab-item")))
 
 

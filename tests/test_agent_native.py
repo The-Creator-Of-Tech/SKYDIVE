@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, PropertyMock, patch
 
 from skydive_assist import agent_native as adapter
-from skydive_assist.agent_session import AgentControl, NextAction
+from skydive_assist.agent_session import AgentControl, NextAction, Observation
 from skydive_assist.semantic_window import SemanticWindow
 from skydive_assist.session import Rejected
 
@@ -109,6 +109,51 @@ class NativeBoundary(unittest.TestCase):
                 self.assertEqual(adapter._capabilities(element,Mock(),role,True,structural_only=True,
                     reviewed_stateful=True,label=label)[0],())
                 element.GetCurrentPattern.assert_not_called()
+
+    def test_explicit_unknown_stateful_toggle_reaches_native_dispatch(self):
+        identity=SemanticWindow(1,2,3,r"C:\Program Files\App\app.exe","X")
+        frame=Observation(identity,"a"*32,time.monotonic(),"b"*64,b"",100,100,(
+            AgentControl(CID,"checkbox","Show grid",(0,0,20,20),("toggle",),toggled=False),))
+        action=NextAction("toggle",CID,expected="toggled")
+        def construct(obj,descriptor):obj.identity=descriptor;obj._closed=False
+        with patch.object(adapter.sem.SemanticWindowTarget,"__init__",autospec=True,side_effect=construct),patch.object(
+                adapter,"_navigation_app",return_value=False):
+            for settings in ({},{"reviewed_navigation":True}):
+                target=adapter.AgentNativeTarget(identity,**settings)
+                target._last=frame
+                with patch.object(adapter.native,"_run_uia") as worker, self.assertRaises(Rejected):
+                    target.execute(action,frame,threading.Event())
+                worker.assert_not_called()
+            target=adapter.AgentNativeTarget(identity,reviewed_navigation=True,reviewed_stateful=True)
+            target._last=frame
+            with patch.object(adapter.native,"_run_uia") as worker,patch.object(target,"_foreground",return_value=1):
+                target.execute(action,frame,threading.Event())
+                worker.assert_called_once()
+            self.assertIsNone(target._last)
+            target._last=frame
+            cancel=threading.Event();cancel.set()
+            with patch.object(adapter.native,"_run_uia") as worker,self.assertRaises(Rejected):
+                target.execute(action,frame,cancel)
+            worker.assert_not_called()
+
+    def test_menu_combo_expandcollapse_not_invoke_or_selection(self):
+        for role in ("combobox","menu-item"):
+            e=Mock(CurrentIsKeyboardFocusable=False)
+            e.GetCurrentPropertyValue.return_value=True
+            p=e.GetCurrentPattern.return_value.QueryInterface.return_value
+            p.CurrentExpandCollapseState=0
+            caps,expanded,*_,patterns=adapter._capabilities(e,Mock(),role,True,structural_only=True)
+            self.assertEqual(caps,("expand","collapse"))
+            self.assertIs(expanded,False)
+            c=AgentControl(CID,role,"",(1,1,100,100),caps,expanded=False)
+            adapter._perform(NextAction("expand",CID,expected="expanded"),c,patterns,lambda:None)
+            p.Expand.assert_called_once()
+            p.Invoke.assert_not_called()
+            p.CurrentExpandCollapseState=1
+            with self.assertRaises(Rejected):
+                adapter._perform(NextAction("expand",CID,expected="expanded"),c,patterns,lambda:None)
+            p.CurrentExpandCollapseState=3
+            self.assertEqual(adapter._capabilities(e,Mock(),role,True,structural_only=True)[0],())
 
     def test_packaged_calculator_requires_all_os_identity_fields(self):
         root=r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_version"
@@ -364,7 +409,7 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
                 registered=True
                 setup_stage="CREATE-ROOT"
                 window=popup._CreateWindow(0,name,"Aero owned native primitive",0x10CF0000,
-                                            80,80,420,200,None,None,instance,None)
+                                            80,80,420,360,None,None,instance,None)
                 if not window:
                     raise RuntimeError("CREATE-ROOT")
                 setup_stage="CREATE-CONTROLS"
@@ -372,8 +417,16 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
                                                24,30,200,34,window,win.HANDLE(42),instance,None)
                 other=popup._CreateWindow(0,"BUTTON","Synthetic focus origin",0x50010000,
                                             24,88,200,34,window,win.HANDLE(43),instance,None)
-                if not checkbox or not other:
+                combo=popup._CreateWindow(0,"COMBOBOX","",0x50210003,
+                                            24,140,200,135,window,win.HANDLE(44),instance,None)
+                if not checkbox or not other or not combo:
                     raise RuntimeError("CREATE-CONTROLS")
+                for option in ("Synthetic One","Synthetic Two"):
+                    value=C.create_unicode_buffer(option)
+                    if win.send(combo,0x0143,0,C.cast(value,C.c_void_p).value)<0:
+                        raise RuntimeError("COMBO-ADD-ITEM")
+                win.send(combo,0x014E,0) # CB_SETCURSEL
+
                 # Legitimate TEST-owned GUI setup only. No product foreground
                 # spoof or external application manipulation.
                 setup_stage="FOCUS"
@@ -383,7 +436,7 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
                 foreground(window)
                 setfocus(other)
                 popup._UpdateWindow(window)
-                results.update(window=window,checkbox=checkbox,other=other)
+                results.update(window=window,checkbox=checkbox,other=other,combo=combo)
                 ready.set()
                 setup_stage="PUMP"
                 msg=popup._MSG()
@@ -410,7 +463,7 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
         self.addCleanup(close)
         self.assertTrue(ready.wait(3.0),"Owned native window setup timed out")
         self.assertNotIn("error",results,results.get("error"))
-        hwnd,child,other=(results[k] for k in ("window","checkbox","other"))
+        hwnd,child,other,combo=(results[k] for k in ("window","checkbox","other","combo"))
         self.assertTrue(win.IsWindow(hwnd) and win.IsWindow(child))
         self.assertEqual(win.owner(hwnd),os.getpid())
         self.assertEqual(win.owner(child),os.getpid())
@@ -516,6 +569,38 @@ class OwnedNativePatternPrimitiveTests(unittest.TestCase):
             stage[0]="CLICK-HIT"
             self.assertTrue(adapter._pointer_here(uia,module,elem,hwnd,os.getpid(),bounds,geometry,
                                                  adapter._cursor_position()))
+            # Independent true Win32 CB_GETDROPPEDSTATE readback of the
+            # actual UIA ExpandCollapsePattern on a separate owned control.
+            # No generic Invoke, input injection or selecting combo contents.
+            stage[0]="COMBO-NATIVE"
+            combo_elem=uia.ElementFromHandle(combo)
+            combo_runtime=adapter.native._runtime(combo_elem)
+            def combo_guard():
+                if (cancelled() or stop.is_set() or not win.IsWindow(combo)
+                        or win.owner(combo)!=os.getpid() or win.GetAncestor(combo,2)!=hwnd
+                        or win.GetForegroundWindow()!=hwnd
+                        or combo_elem.CurrentNativeWindowHandle!=combo
+                        or combo_elem.CurrentProcessId!=os.getpid()
+                        or adapter.native._runtime(combo_elem)!=combo_runtime
+                        or adapter.sem._uia_bool(combo_elem.CurrentIsPassword)
+                        or not adapter.sem._uia_bool(combo_elem.CurrentIsEnabled)):
+                    raise Rejected("Owned combo exact native scope changed.")
+            combo_guard()
+            self.assertEqual(combo_elem.CurrentControlType,50003)
+            self.assertEqual(win.send(combo,0x0157),0) # CB_GETDROPPEDSTATE
+            ccaps,cexp,*_,cpatterns=adapter._capabilities(combo_elem,module,"combobox",True,structural_only=True)
+            self.assertEqual(ccaps,("expand","collapse"))
+            self.assertIs(cexp,False)
+            combo_control=AgentControl(CID,"combobox","",adapter.native._bounds(combo_elem,geometry),ccaps,expanded=False)
+            adapter._perform(NextAction("expand",CID,expected="expanded"),combo_control,cpatterns,combo_guard)
+            self.assertEqual(win.send(combo,0x0157),1)
+            stage[0]="COMBO-COLLAPSE"
+            ccaps,cexp,*_,cpatterns=adapter._capabilities(combo_elem,module,"combobox",True,structural_only=True)
+            self.assertIs(cexp,True)
+            combo_control=AgentControl(CID,"combobox","",adapter.native._bounds(combo_elem,geometry),ccaps,expanded=True)
+            adapter._perform(NextAction("collapse",CID,expected="collapsed"),combo_control,cpatterns,combo_guard)
+            self.assertEqual(win.send(combo,0x0157),0)
+            self.assertEqual(win.send(combo,0x0147),0) # selection was not changed
             return True
         try:
             self.assertIs(adapter.native._run_uia(work),True)

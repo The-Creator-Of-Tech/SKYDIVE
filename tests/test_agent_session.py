@@ -99,6 +99,26 @@ class AgentSessionTests(unittest.TestCase):
         self.assertEqual(len(t.executed),3)
         with self.assertRaises(Rejected): b.observe()
 
+    def test_combo_and_menu_expansion_mandatory_review_and_actual_effect(self):
+        for role in ("combobox","menu-item"):
+            for callback in (None,lambda _:False,lambda _:True):
+                clock=Clock(); target=TestNative(clock)
+                target.controls=(replace(target.controls[2],role=role),)
+                scope=AgentSession(IDENTITY,"Open exact menu",1,clock(),allowed_ops=("expand","collapse"))
+                broker=PolicyBroker(scope,target,guard_ok=lambda:True,clock=clock,approval=callback)
+                action=NextAction("expand",EID,expected="expanded")
+                current=broker.observe()
+                self.assertEqual(permitted_actions(scope,current),{EID:("expand",)})
+                if callback is not None and callback(None):
+                    r=broker.step(action,current)
+                    self.assertTrue(r.verified)
+                    self.assertEqual(target.executed,[action])
+                    self.assertEqual(permitted_actions(scope,r.observation),{EID:("collapse",)})
+                else:
+                    with self.assertRaises(Rejected):
+                        broker.step(action,current)
+                    self.assertEqual(target.executed,[])
+
     def test_explicit_goal_independent_native_postcondition(self):
         cancel=threading.Event()
         b,t,_=setup(goal=GoalCheck(EID,"expanded",True),cancel=cancel)

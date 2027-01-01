@@ -330,7 +330,7 @@ class AgentPanel(SemanticPanel):
             "\nThe separate exact literal box is not sent; the goal and initial reviewed image are sent, so do not include private text in the goal. The planner may only propose the verified editor operation. "
             "No Save As, existing document edit, other control, or second write."
             if edit_mode else "Scoped routine semantic scroll, expand, collapse, focus, tab selection and bounded wait. "
-            "List/radio selection and any enabled toggle, pointer movement or observed-stateful left-click require separate exact local approval. "
+            "List/radio selection, menu/combobox expansion or collapse, and any enabled toggle, pointer movement or observed-stateful left-click require separate exact local approval. "
             "Unknown effects, arbitrary clicks/typing, file edits, online/account or sensitive actions excluded. ")
         if any(getattr(t,"reviewed_stateful",False) is True for t,_ in app_pairs):
             action_description+=" In unfamiliar ordinary apps, the exact reviewed named checkbox/radio controls may change state only with a fresh separate confirmation; no generic click, button invoke or text entry. "
