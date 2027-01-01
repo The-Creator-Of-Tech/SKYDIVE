@@ -32,6 +32,9 @@ MAX_CONTROL_RESULT = 12000
 MAX_CONTROL_CHOICES = 12
 MAX_FOLLOWUP_REPLY_SECONDS = 10.0
 METER_FRESH_SECONDS = 0.6
+METER_WIDTH = 58
+METER_HEIGHT = 23
+METER_BARS = 9
 DETAILS_TRANSITION_STEPS = 6
 DETAILS_TRANSITION_INTERVAL_MS = 18
 PHASES = {
@@ -148,6 +151,18 @@ def _meter_half_height(level):
     return 0.5 + 8.5 * math.sqrt(level)
 
 
+def _wave_columns(levels, concurrent=False):
+    """Center the actually sampled RMS envelope, leaving task glyph space.
+
+    No interpolation, clocks, random values or padded sample history.
+    """
+    visible = tuple(levels[-METER_BARS:])
+    center = 20.0 if concurrent else METER_WIDTH / 2
+    start = center - 2 * (len(visible) - 1)
+    return tuple((start + 4 * i, _meter_half_height(level))
+                 for i, level in enumerate(visible))
+
+
 def _transition_heights(start, target):
     """Short ease-out resize sequence, including the exact requested height."""
     if start == target:
@@ -166,6 +181,7 @@ class _BarState:
         self.status = "Select a target to start."
         self.privacy = "App-only · consent required"
         self._levels = deque(maxlen=14)
+        self._last_sample = None
         self.media_phase = None
         self.control_active = False
         self.live_scoped_frames = False
@@ -197,7 +213,7 @@ class _BarState:
         if phase != self.phase:
             self.started = self.clock()
             if self.media_phase is None:
-                self._levels.clear()
+                self._clear_levels()
         self.phase = phase
         self.status = _single_line(text, 240)
 
@@ -206,18 +222,35 @@ class _BarState:
             raise ValueError("Unknown voice activity phase.")
         if phase == self.media_phase:
             return False
-        self._levels.clear()
+        self._clear_levels()
         self.media_phase = phase
         return True
 
-    def add_level(self, level):
+    def _clear_levels(self):
+        changed=bool(self._levels)
+        self._levels.clear()
+        self._last_sample=None
+        return changed
+
+    def add_level(self, level, sample=None):
         if level is None:
-            self._levels.clear()
-            return
+            return self._clear_levels()
         if ((self.media_phase or self.phase) not in VOICE_PHASES or type(level) not in (int, float)
                 or not math.isfinite(level) or not 0.0 <= level <= 1.0):
-            return
-        self._levels.append((self.clock(), float(level)))
+            return False
+        now = self.clock()
+        if sample is not None:
+            from .audio_meter import MeterStamp
+            if (type(sample) is not MeterStamp or type(sample.sequence) is not int
+                    or sample.sequence < 1 or type(sample.sampled_at) not in (float,int)
+                    or not math.isfinite(sample.sampled_at)
+                    or not 0 <= now - sample.sampled_at <= METER_FRESH_SECONDS
+                    or sample == self._last_sample):
+                return False
+            self._last_sample = sample
+            now = sample.sampled_at
+        self._levels.append((now, float(level)))
+        return True
 
     def levels(self):
         if (self.media_phase or self.phase) not in VOICE_PHASES:
@@ -338,7 +371,7 @@ class FloatingBar:
         brand = tk.Label(header, text="Aero", bg=SHELL, fg=TEXT,
                          font=("Segoe UI", 13, "bold"), cursor="fleur")
         brand.pack(side="left", padx=(2, 7))
-        self.indicator = tk.Canvas(header, bg=SHELL, width=34, height=23,
+        self.indicator = tk.Canvas(header, bg=SHELL, width=METER_WIDTH, height=METER_HEIGHT,
                                    bd=0, highlightthickness=0)
         self.indicator.pack(side="left")
         self.phase_label = tk.Label(header, text="", bg=SHELL, fg=TEXT,
@@ -951,11 +984,11 @@ class FloatingBar:
             return bool(self._interaction_override[key])
         return self._state.phase not in BUSY_PHASES
 
-    def set_media_activity(self, phase, level):
+    def set_media_activity(self, phase, level, *, sample=None):
         if self._closed:
             return
         changed = self._state.set_media_phase(phase)
-        self.set_audio_level(level if phase in VOICE_PHASES else None)
+        self.set_audio_level(level if phase in VOICE_PHASES else None, sample=sample)
         if changed:
             self._render_state()
             self._finish_pending_if_inactive()
@@ -1121,9 +1154,8 @@ class FloatingBar:
             elif self._hide_pending:
                 self._hide_now()
 
-    def set_audio_level(self, level):
-        if not self._closed:
-            self._state.add_level(level)
+    def set_audio_level(self, level, *, sample=None):
+        if not self._closed and self._state.add_level(level, sample):
             self._render_meter()
 
     def _render_state(self):
@@ -1169,24 +1201,32 @@ class FloatingBar:
         voice_phase=self._state.media_phase or phase
         color = PHASES[voice_phase][1]
         levels = self._state.levels()
+        concurrent = (self._state.media_phase in VOICE_PHASES
+                      and phase in BUSY_PHASES - VOICE_PHASES)
+        center = 20 if concurrent else METER_WIDTH / 2
         if levels:
-            # Draw actual recent RMS measurements only. No clock-driven audio
-            # movement or fabricated amplitudes; stale samples disappear.
-            for index, level in enumerate(levels[-8:]):
-                x = 3 + index * 4
-                half = _meter_half_height(level)
-                self.indicator.create_line(x, 11-half, x, 11+half,
-                                           fill=color, width=2, capstyle="round")
+            # Every bar corresponds to one measured callback, not a GUI
+            # poll. Symmetric rounded envelope; no invented audio motion.
+            for x, half in _wave_columns(levels,concurrent):
+                self.indicator.create_line(x, 11.5-half, x, 11.5+half,
+                    fill=color, width=2, capstyle="round", tags=("audio",))
         elif voice_phase in VOICE_PHASES:
-            # Static privacy indicator when no real meter samples arrive.
-            self.indicator.create_oval(12, 7, 20, 15, fill=color, outline="")
-        elif phase in BUSY_PHASES:
+            # The lane can be listening with no fresh audible audio.
+            self.indicator.create_oval(center-3.5,8,center+3.5,15,
+                fill=color, outline="", tags=("voice-state",))
+        elif phase not in BUSY_PHASES:
+            self.indicator.create_oval(center-3.5,8,center+3.5,15,
+                fill=color, outline="", tags=("idle-state",))
+        if concurrent or (phase in BUSY_PHASES and voice_phase not in VOICE_PHASES):
+            # Independent task animation (not an audio waveform). Keep it
+            # visible alongside real measured audio when both lanes work.
+            cx = 49 if concurrent else center
+            half = 6.5 if concurrent else 8.5
             angle = (self._state.clock() - self._state.started) * 240 % 360
-            self.indicator.create_oval(8, 3, 25, 20, outline=EDGE, width=2)
-            self.indicator.create_arc(8, 3, 25, 20, start=angle, extent=106,
-                                      style="arc", outline=color, width=2)
-        else:
-            self.indicator.create_oval(12, 7, 20, 15, fill=color, outline="")
+            box=(cx-half,11.5-half,cx+half,11.5+half)
+            self.indicator.create_oval(*box, outline=EDGE, width=1.5,tags=("task-state",))
+            self.indicator.create_arc(*box, start=angle, extent=106,
+                style="arc", outline=PHASES[phase][1], width=2,tags=("task-state",))
 
     def _tick(self):
         if self._closed:

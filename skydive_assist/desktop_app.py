@@ -1277,16 +1277,17 @@ class DesktopController:
         elif (capture_callback_pending() or self._native_pending()) and not (self.worker and self.worker.is_alive()):
             self._display("stopping","Local selected-app capture is still completing; no transmission.","Local cleanup • no upload")
         elif self._busy() and self.kind in {"dictation","live"} and self.meter is not None:
-            phase,level=self.meter.reading()
+            phase,level,sample=self.meter.reading_sample()
             if self._terminal_media_status is None and phase in {"listening","speaking"}:
                 # Meter changes never overwrite the real stage diagnostic.
                 self._display(phase,self.status.get())
-            self.bar.set_audio_level(level if self._terminal_media_status is None else 0.)
+            self.bar.set_audio_level(level if self._terminal_media_status is None and sample is not None else None,
+                                     sample=sample)
         elif not self._busy() and self.kind:
             terminal=self._terminal_media_status
             self._terminal_media_status=None
             self.kind=None
-            self.bar.set_audio_level(0.)
+            self.bar.set_audio_level(None)
             self.privacy="Local preview • no transfer" if self.preview_frame else "No screen / mic shared"
             self.bar.set_privacy(self.privacy)
             if terminal:

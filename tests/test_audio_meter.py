@@ -37,3 +37,22 @@ class PcmMeterTests(unittest.TestCase):
         meter.observe("speaker", audio)
         self.assertEqual(meter.reading(), ("idle", 0.0))
         self.assertEqual(meter.samples, {})
+
+    def test_poll_does_not_create_new_snapshot_or_freshen_old_callback(self):
+        now=[0.]
+        meter=AudioMeter(lambda:now[0])
+        meter.observe("mic",struct.pack("<h",8192))
+        one=meter.reading_sample()
+        self.assertEqual(one[:2],("listening",.25))
+        now[0]=.1
+        self.assertEqual(meter.reading_sample(),one)
+        self.assertEqual(one[2].sampled_at,0.)
+        for invalid in (None,b"",b"\0"):
+            meter.observe("mic",invalid)
+            self.assertEqual(meter.reading_sample(),one)
+        meter.observe("mic",struct.pack("<h",8192)) # same RMS is a new callback
+        two=meter.reading_sample()
+        self.assertNotEqual(two[2],one[2])
+        self.assertEqual(two[2].sequence,one[2].sequence+1)
+        now[0]=.4
+        self.assertEqual(meter.reading_sample(),("idle",0.,None))

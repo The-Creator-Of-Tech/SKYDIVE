@@ -401,8 +401,8 @@ class ConcurrentControllerTests(unittest.TestCase):
         c.media_worker=Mock()
         c.media_worker.is_alive.return_value=True
         c.worker=None
-        c.media_meter=Mock()
-        c.media_meter.reading.return_value=("idle",0.)
+        from skydive_assist.audio_meter import AudioMeter
+        c.media_meter=AudioMeter()
         c.media_phase="connecting"
         c.media_message="Connecting"
         c.media_target=None
@@ -411,6 +411,27 @@ class ConcurrentControllerTests(unittest.TestCase):
         c.bar.set_media_activity.assert_called_once_with(None,None)
         c.bar.set_status.assert_called_once_with("Connecting","connecting")
         self.assertTrue(c.bar.set_interaction_allowed.call_args.args[0]["submit"])
+
+    def test_composed_real_audio_preserves_callback_stamp_between_polls(self):
+        from skydive_assist.audio_meter import AudioMeter
+        import struct
+        c=self.controller()
+        c.media_worker=Mock()
+        c.media_worker.is_alive.return_value=True
+        c.worker=None
+        c.media_meter=AudioMeter()
+        c.media_meter.observe("mic",struct.pack("<h",8192))
+        c.media_phase="listening"
+        c.media_message="Actual mic"
+        c.media_target=None
+        c._busy=Mock(return_value=False)
+        expected=c.media_meter.reading_sample()[2]
+        c._compose()
+        c._compose()
+        self.assertEqual(c.bar.set_media_activity.call_count,2)
+        for call in c.bar.set_media_activity.call_args_list:
+            self.assertEqual(call.args,("listening",.25))
+            self.assertIs(call.kwargs["sample"],expected)
 
 class LiveModeTests(unittest.TestCase):
     def controller(self, mode):

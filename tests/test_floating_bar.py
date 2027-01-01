@@ -30,6 +30,39 @@ class FloatingStateTests(unittest.TestCase):
         state.status_update("Reply audio", "speaking")
         self.assertEqual(state.levels(), ())
 
+    def test_actual_meter_stamp_deduplicates_ui_polls_and_expires_from_capture_time(self):
+        from skydive_assist.audio_meter import AudioMeter
+        import struct
+        now=[0.]
+        clock=lambda:now[0]
+        meter=AudioMeter(clock)
+        state=f._BarState(clock)
+        state.status_update("Applying","acting")
+        state.set_media_phase("listening")
+        meter.observe("mic",struct.pack("<h",8192))
+        _,level,sample=meter.reading_sample()
+        self.assertTrue(state.add_level(level,sample))
+        now[0]=.1
+        for _ in range(8):
+            self.assertFalse(state.add_level(level,sample))
+        self.assertEqual(state.levels(),(.25,))
+        meter.observe("mic",struct.pack("<h",8192))
+        _,level,sample=meter.reading_sample()
+        self.assertTrue(state.add_level(level,sample))
+        self.assertEqual(state.levels(),(.25,.25))
+        now[0]=.65
+        self.assertEqual(state.levels(),(.25,))
+        now[0]=.71
+        self.assertEqual(state.levels(),())
+
+    def test_wave_geometry_centered_real_measurements_only(self):
+        self.assertEqual(f._wave_columns(()),())
+        self.assertEqual(f._wave_columns((.25,))[0][0],f.METER_WIDTH/2)
+        points=f._wave_columns((.0,.25,1.),True)
+        self.assertEqual(tuple(x for x,_ in points),(16.,20.,24.))
+        self.assertEqual(tuple(h for _,h in points),tuple(f._meter_half_height(v) for v in (.0,.25,1.)))
+        self.assertEqual(len(f._wave_columns((.5,)*20)),f.METER_BARS)
+
     def test_elapsed_is_real_and_resets_only_when_phase_changes(self):
         now = [12.0]
         state = f._BarState(lambda: now[0])
@@ -667,6 +700,25 @@ class NativeFloatingTests(unittest.TestCase):
         self.assertTrue(self.bar._closed)
         self.assertFalse(self.bar.visible)
 
+
+    def test_native_real_meter_and_concurrent_task_glyph_share_bar(self):
+        from skydive_assist.audio_meter import AudioMeter
+        import struct
+        meter=AudioMeter()
+        self.bar.set_status("Applying verified task","acting")
+        self.bar.set_media_activity("listening",None)
+        self.assertEqual(self.bar.indicator.find_withtag("audio"),())
+        self.assertEqual(len(self.bar.indicator.find_withtag("voice-state")),1)
+        self.assertEqual(len(self.bar.indicator.find_withtag("task-state")),2)
+        meter.observe("mic",struct.pack("<h",8192))
+        phase,level,sample=meter.reading_sample()
+        for _ in range(5):self.bar.set_media_activity(phase,level,sample=sample)
+        self.assertEqual(len(self.bar.indicator.find_withtag("audio")),1)
+        self.assertEqual(len(self.bar.indicator.find_withtag("task-state")),2)
+        self.bar.set_media_activity(None,None)
+        self.assertEqual(self.bar.indicator.find_withtag("audio"),())
+        self.assertEqual(len(self.bar.indicator.find_withtag("task-state")),2)
+        self.assertEqual(str(self.bar._buttons["stop"].cget("state")),"normal")
 
     def test_native_concurrent_media_remains_visible_until_media_acknowledged(self):
         self.bar.set_status("Applying verified task", "acting")

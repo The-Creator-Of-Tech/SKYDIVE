@@ -2342,7 +2342,7 @@ class ConcurrentDesktopController(DesktopController):
             return
         action=bool(self.worker and self.worker.is_alive())
         canceled=self.media_lease.cancel.is_set()
-        phase,level=self.media_meter.reading() if self.media_meter else ("connecting",0.)
+        phase,level,sample=self.media_meter.reading_sample() if self.media_meter else ("connecting",0.,None)
         if canceled:
             self.bar.set_status("Stopping Live; waiting for cleanup.","stopping")
         elif action:
@@ -2367,7 +2367,10 @@ class ConcurrentDesktopController(DesktopController):
                              ("Mic + app → Gemini"+(" • "+getattr(self,"screen_observation_status","") if getattr(self,"screen_observation_status","") and not self.media_task else "")) if not self.screen_revoked else
                              "Mic → Gemini • screen paused" if self.media_target else "Mic only → Gemini")
         actual_phase=phase if not canceled and phase in {"listening","speaking"} else None
-        self.bar.set_media_activity(actual_phase,level if actual_phase else None)
+        if actual_phase is None:
+            self.bar.set_media_activity(None,None)
+        else:
+            self.bar.set_media_activity(actual_phase,level,sample=sample)
         ready=not self._busy() and not canceled and not active
         self.bar.set_interaction_allowed({"submit":ready,"capture":ready,"select":ready,
                                           "mic":True,"live":True,"guide":ready})

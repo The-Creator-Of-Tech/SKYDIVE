@@ -94,8 +94,8 @@ class LiveControllerTests(unittest.TestCase):
         c.worker.is_alive.return_value=True
         c._native_pending=Mock(return_value=False)
         c._busy=lambda:c.worker.is_alive()
-        c.meter=Mock()
-        c.meter.reading.return_value=("idle",0.)
+        from skydive_assist.audio_meter import AudioMeter
+        c.meter=AudioMeter()
         c._terminal_media_status=None
         c._display=Mock()
         c._remember=Mock()
