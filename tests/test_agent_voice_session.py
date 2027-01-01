@@ -407,6 +407,45 @@ class TalkAndActDispatchTests(unittest.TestCase):
                 self.assertIsNone(c.agent_voice_binding)  # media exit revokes
                 panel.ask.assert_not_called()
 
+    def test_panel_start_talk_and_act_uses_real_continuous_entry(self):
+        from skydive_assist.agent_panel import AgentPanel
+        from skydive_assist.concurrent_controller import CONTINUOUS_CONVERSATION
+        c,panel=self.live_entry_controller()
+        panel.controller=c
+        c._review_agent_voice_session.return_value=CONTINUOUS_CONVERSATION
+        with patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-test-key"},clear=True), patch(
+            "skydive_assist.concurrent_controller.run_live") as live:
+            self.assertTrue(AgentPanel.start_talk_and_act(panel))
+            c.media_worker.join(2)
+        self.assertTrue(live.call_args.kwargs["continuous_consent"])
+        self.assertTrue(live.call_args.kwargs["command_turn"].continuous)
+        c._choose_live_mode.assert_not_called()
+        panel.ask.assert_not_called()
+
+    def test_panel_entry_never_falls_back_or_cancels_existing_session(self):
+        from skydive_assist.agent_panel import AgentPanel
+        for scenario in ("stale", "missing", "different panel", "already live", "no key"):
+            with self.subTest(scenario=scenario):
+                c,panel=self.live_entry_controller()
+                panel.controller=c
+                if scenario=="stale":
+                    panel.frame.captured_at-=60
+                elif scenario=="missing":
+                    panel.frame=None
+                elif scenario=="different panel":
+                    c.agent_panel=None
+                elif scenario=="already live":
+                    c._media_busy.return_value=True
+                env={} if scenario=="no key" else {"GEMINI_API_KEY":"synthetic-test-key"}
+                with patch.dict(os.environ,env,clear=True), patch(
+                    "skydive_assist.concurrent_controller.run_live") as live:
+                    self.assertFalse(AgentPanel.start_talk_and_act(panel))
+                live.assert_not_called()
+                c._choose_live_mode.assert_not_called()
+                c._review_agent_voice_session.assert_not_called()
+                c._show_error.assert_called_once()
+                self.assertFalse(c.stop_requested)
+
     def test_declined_unified_consent_never_runs_provider(self):
         c,panel=self.live_entry_controller()
         c._review_agent_voice_session.return_value=None

@@ -1973,8 +1973,17 @@ class ConcurrentDesktopController(DesktopController):
             disclosure+"\n\nHold talk to speak. No installed bundled wake model was found.",parent=self._dialog_parent())
         return "" if accepted else None
 
-    def live(self, *, control=False):
+    def live(self, *, control=False, require_agent_panel=None):
         review_generation=self._review_generation()
+        if require_agent_panel is not None:
+            # The named Talk & Act entry may never become another mode or
+            # cancel an existing session merely because a preview expired.
+            if control or require_agent_panel is not getattr(self,"agent_panel",None) or require_agent_panel.closed:
+                self._show_error("Talk & Act requires the current selected-app panel. Open it and capture a fresh local preview.")
+                return False
+            if self._media_busy() or self._busy() or getattr(self,"control_session",None) is not None:
+                self._show_error("Stop the existing Live/control session or wait for the active task before starting Talk & Act.")
+                return False
         if self._media_busy():
             if getattr(self,"agent_voice_binding",None) is not None:
                 self._clear_agent_voice_turns(end=True)
@@ -2007,6 +2016,9 @@ class ConcurrentDesktopController(DesktopController):
             self.stop()
             return False
         binding=self._agent_voice_selection() if not control else None
+        if require_agent_panel is not None and (binding is None or binding[0] is not require_agent_panel):
+            self._show_error("Talk & Act requires a fresh local preview (30 seconds). Capture and review the selected app again; clear and recapture expired pinned apps. No microphone or network opened.")
+            return False
         wake_choice=None
         agent_vision_pairs=None
         if binding is not None:

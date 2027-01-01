@@ -61,8 +61,19 @@ class AgentPanel(SemanticPanel):
         self.workspace_button.pack(anchor="w",pady=(0,4),before=self.choices.master)
         self.review_unknown=tk.BooleanVar(master=self.window,value=False)
         ttk.Checkbutton(task_row,text="Permit individually reviewed controls in unfamiliar ordinary app",variable=self.review_unknown).pack(anchor="w",padx=5,pady=2)
+        voice_row=ttk.Frame(task_row)
+        voice_row.pack(fill="x",padx=5,pady=(3,5))
+        ttk.Button(voice_row,text="Start Talk & Act",command=self.start_talk_and_act).pack(side="left")
+        ttk.Label(voice_row,text="Fresh local preview required; choose continuous, wake or Hold. Each desktop goal is reviewed.",
+                  wraplength=530).pack(side="left",padx=8)
         self._set_goals(None)
         self.status.set("Capture and inspect an ordinary local app. Optionally pin it, then review another app before starting one task.")
+
+    def start_talk_and_act(self):
+        """Explicit entry into the exact scoped conversation, never a fallback."""
+        if self.closed:
+            return False
+        return self.controller.live(require_agent_panel=self)
 
     def _pin_label(self):
         if hasattr(self,"pin_summary"):
