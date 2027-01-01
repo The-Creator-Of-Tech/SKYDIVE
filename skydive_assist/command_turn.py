@@ -146,11 +146,14 @@ class CommandTurn:
         with self._lock:
             return self._hands_free_paused or self._state in {"closed","failed"}
 
-    def handsfree_capture_ready(self):
+    def handsfree_capture_ready(self, captured_at=None):
         with self._lock:
+            now=self._clock()
             return (self._hands_free and not self._hands_free_paused
                     and self._state in {"idle","review","candidate"}
-                    and self._clock()-self._last_playback>=PLAYBACK_QUIET_SECONDS)
+                    and now-self._last_playback>=PLAYBACK_QUIET_SECONDS
+                    and (captured_at is None or (type(captured_at) in (int,float) and
+                         self._last_playback+PLAYBACK_QUIET_SECONDS<=captured_at<=now)))
 
     @property
     def handsfree_generation(self):
@@ -502,11 +505,20 @@ class CommandTurn:
                 # A press and audio device callback raced; don't use that turn.
                 self._fail()
 
-    def capture(self, pcm):
-        """Only actual local microphone callback data, and only while held."""
+    def capture(self, pcm, *, captured_at=None):
+        """Only actual local microphone callback data, and only while held.
+
+        A known monotonic translation of the device ADC time must start inside
+        this exact local hold. Timestamp-unavailable drivers retain the existing
+        callback gate; they do not gain acoustic barge-in or additional scope.
+        """
         with self._lock:
             if self._state != "held":
                 return
+            if captured_at is not None:
+                if type(captured_at) not in (int,float) or not captured_at<=self._clock():
+                    self._fail();return
+                if captured_at<self._captured_at:return
             if (type(pcm) is not bytes or len(pcm) != PCM_BYTES
                     or self._clock() - self._captured_at > MAX_HOLD_SECONDS
                     or self._captured_samples + PCM_BYTES//2 > PCM_RATE*MAX_HOLD_SECONDS

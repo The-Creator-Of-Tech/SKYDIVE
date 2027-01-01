@@ -199,7 +199,7 @@ class LocalWakeCapture:
         self.quiet_rearm=True
         self.quiet_blocks=0
 
-    def feed(self,pcm):
+    def feed(self,pcm,*,captured_at=None):
         if type(pcm) is not bytes or len(pcm)!=PCM_BYTES:raise ValueError("Invalid local PCM.")
         with self.lock:
             if self.closed:return
@@ -211,7 +211,7 @@ class LocalWakeCapture:
                 self.marker=observed
                 self.reply_revision=reply
                 self.reply_ack_marker=ack
-            if not self.gate.handsfree_capture_ready():
+            if not self.gate.handsfree_capture_ready(captured_at):
                 self._reset();return
             if self.quiet_rearm:
                 if pcm_level(pcm)<.006:

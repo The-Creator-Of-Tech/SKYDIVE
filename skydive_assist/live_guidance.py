@@ -421,7 +421,9 @@ class _Audio:
         self.closed = threading.Event()
         self.failed = threading.Event()
         self.failure = "microphone_overflow"
-        self.mic = queue.Queue(maxsize=32)  # 640 ms at 20 ms/block
+        from .audio_frame_clock import SingleMicFrameClock
+        self._mic_clock=SingleMicFrameClock()
+        self.mic = queue.Queue(maxsize=32)  # bounded 20 ms frames; freshness checked at delivery
         self.output = bytearray()
         # One physical output callback, never simultaneous provider and local
         # speech. A receipt reserves this same lane for its exact turn.
@@ -433,33 +435,37 @@ class _Audio:
         self.streams = []
 
     def _mic_callback(self, indata, frames, time_info, status):
-        if self.closed.is_set() or self.stop.is_set():
+        if self.closed.is_set() or self.stop.is_set() or self.failed.is_set():
             return
-        if getattr(status, "input_overflow", False):
-            self.failure = "microphone_overflow"
-            self.failed.set()
-            return
+        from .audio_frame_clock import InputTimingError
+        if getattr(status, "input_overflow", False) or getattr(status,"input_underflow",False):
+            self._fail_mic("microphone_overflow");return
         try:
             data=bytes(indata)
+            frame=self._mic_clock.ingest(data,frames,time_info)
             if self.local_activity is not None:
                 self.local_activity.feed(data)
             if self.wake_capture is not None:
-                self.wake_capture.feed(data)  # entirely local until offline wake matched
+                self.wake_capture.feed(data,captured_at=frame.adc_started_at)  # local until addressed
             elif self.command_turn is None:
-                self.mic.put_nowait(data)
+                self.mic.put_nowait(frame)
             else:
-                self.command_turn.capture(data)  # idle samples discarded locally
-                if self.command_turn.failed:
-                    self.failure = "command_capture"
-                    self.failed.set()
+                self.command_turn.capture(data,captured_at=frame.adc_started_at)  # no pre-hold samples
+                if self.command_turn.failed:self._fail_mic("command_capture")
             if self.meter is not None:
                 self.meter.observe("mic",data)
         except queue.Full:
-            self.failure = "microphone_overflow"
-            self.failed.set()
+            self._fail_mic("microphone_overflow")
+        except InputTimingError:
+            self._fail_mic("microphone_timing")
         except Exception:
-            self.failure = "microphone_callback"
-            self.failed.set()
+            self._fail_mic("microphone_callback")
+
+    def _fail_mic(self,category):
+        """Immediately revoke any sealed/incomplete command, not just its queue."""
+        self.failure=category;self.failed.set()
+        if self.command_turn is not None:self.command_turn.close()
+        if self.wake_capture is not None:self.wake_capture.close()
 
     def _sync_output_locked(self):
         gate = self.command_turn
@@ -838,8 +844,6 @@ async def _frames(ws, frame_source, stop, allow_paused_frames=False, screen_guar
 
 async def _microphone(ws, audio, stop, progress, emit, user_event=None, command_turn=None):
     while not stop.is_set():
-        if command_turn is not None and (command_turn.failed or command_turn.closed):
-            raise _failure("command_capture", "audio", "Hold-to-command capture became unavailable. Session stopped; no command authorized.")
         if audio.failed.is_set():
             if audio.failure == "command_capture":
                 raise _failure("command_capture", "audio", "Hold-to-command capture failed. Session stopped; no command authorized.")
@@ -847,7 +851,11 @@ async def _microphone(ws, audio, stop, progress, emit, user_event=None, command_
                 raise _failure("microphone_overflow", "audio", "Microphone input overflowed. Restart guidance.")
             if audio.failure == "speaker_callback":
                 raise _failure("speaker_callback", "audio", "Speaker playback processing failed. Session stopped.")
+            if audio.failure == "microphone_timing":
+                raise _failure("microphone_timing", "audio", "Microphone frames became stale, duplicate or discontinuous. Session stopped; no command authorized.")
             raise _failure("microphone_callback", "audio", "Microphone capture processing failed. Session stopped.")
+        if command_turn is not None and (command_turn.failed or command_turn.closed):
+            raise _failure("command_capture", "audio", "Hold-to-command capture became unavailable. Session stopped; no command authorized.")
         if command_turn is not None:
             event = command_turn.next_wire()
             if event is None:
@@ -890,16 +898,26 @@ async def _microphone(ws, audio, stop, progress, emit, user_event=None, command_
             await asyncio.sleep(0)
             continue
         try:
-            pcm = audio.mic.get_nowait()
+            frame=audio.mic.get_nowait()
         except queue.Empty:
             await asyncio.sleep(0.01)
             continue
         if stop.is_set():
             break
-        if await _send(ws, {"realtimeInput": {"audio": _blob(pcm, "audio/pcm;rate=16000")}}, stop):
+        from .audio_frame_clock import InputTimingError
+        try:pcm=audio._mic_clock.queued_pcm(frame)
+        except InputTimingError:
+            audio._fail_mic("microphone_timing")
+            raise _failure("microphone_timing","audio","Queued microphone audio became stale. Session stopped; no stale input sent.") from None
+        class FrameStop:
+            def is_set(self):return stop.is_set() or audio.failed.is_set() or not audio._mic_clock.fresh(frame)
+        if await _send(ws, {"realtimeInput": {"audio": _blob(pcm, "audio/pcm;rate=16000")}}, FrameStop()):
             if not progress.sent_pcm:
                 progress.sent_pcm = True
                 _emit(emit, "Live microphone PCM sent to Gemini.")
+        elif not stop.is_set() and not audio.failed.is_set():
+            audio._fail_mic("microphone_timing")
+            raise _failure("microphone_timing","audio","Queued microphone audio expired before transport. Session stopped.")
         # ws.send may complete synchronously; give stop and recv their turn.
         await asyncio.sleep(0)
 
