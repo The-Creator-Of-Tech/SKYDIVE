@@ -119,7 +119,7 @@ executable plan. Clarify missing destination, uncertain
 ordinal or ambiguous target; do not guess. When local_filename_choice is true and
 an actual explicit save request lacks a filename, propose needs_filename with
 exactly one supported research_report, subject_report, save_direct or
-save_combined step; or a supported standalone sequence ending in a blank
+save_combined step; or a supported browser sequence ending in a blank
 save_direct argument, or an offered selected_sequence ending in blank save_combined. For a report argument is the public query WITHOUT newline
 or filename, for direct/combined save argument is empty. The local user will
 review a deterministic new filename in the already approved folder. Never
@@ -137,7 +137,7 @@ not live multi-source factual verification. Never reuse earlier summaries.
 For selected sequences at most ten steps and at least two distinct sources;
 no other operations or subject criteria, no browser-lane transitions. Do not
 claim that inactive frames remain unchanged. At most five proposed steps
-when standalone_sequence is offered; otherwise at most four. A reviewed standalone browser sequence can combine exact search,
+when standalone_sequence is offered; otherwise at most four. A reviewed browser sequence (standalone or separately approved unified browser lane) can combine exact search,
 open_result, summarize, back and one final named save_direct or save_notepad;
 optionally open the explicitly offered installed browser first; never substitute Chrome for Edge or Edge for Chrome. It must establish its own search before ordinal
 navigation, and a current sequence-owned summary before saving. Navigation
@@ -260,7 +260,7 @@ def capabilities_for(scope):
         browser is not None and getattr(browser,"allow_subject_comparison",False),
         (browser is not None and browser.direct_file_save and browser.output_folder is not None) or
         (selected is not None and selected.selected_structural_direct_save and selected.output_folder is not None),
-        type(scope) is ControlSession and getattr(scope,"_authority",None) is None and not scope.selected_structural and "chrome" in scope.approved_apps,selected_sequence,active)
+        browser is not None and "chrome" in browser.approved_apps and not selected_sequence,selected_sequence,active)
 
 
 def exact_local_request(transcript):

@@ -5,7 +5,7 @@ from dataclasses import replace
 
 from .agent_session import same_observation, validate_observation
 from .control_runner import ControlRunner, ControlResult, _observation_same
-from .control_session import UnifiedSessionAuthority, UnifiedSwitchPermit, ControlCommand
+from .control_session import UnifiedSessionAuthority, UnifiedSwitchPermit, ControlCommand, ReviewedSequencePermit
 from .control_structural import StructuralControlRunner
 from .control_structural_pair import StructuralControlPairRunner
 from .desktop_broker import _same_state, _validate_frame
@@ -175,7 +175,8 @@ class UnifiedControlRunner:
                             selected_scope.selected_route_identity!=selected.target.identity)):
                     raise Rejected("Named route did not end on its exact verified selected target.")
                 return result,None
-            if type(child_command) is not ControlCommand:raise Rejected("Missing exact authorized routed child command.")
+            if type(child_command) not in (ControlCommand,ReviewedSequencePermit) or (type(child_command) is ReviewedSequencePermit and route.sequence_commands!=child_command.commands):
+                raise Rejected("Missing exact authorized routed child command.")
             return result,child_command
         try:
             if not guard():raise Rejected("Unified lane switch revoked.")
@@ -239,6 +240,7 @@ class UnifiedControlRunner:
             from .control_session import UnifiedRoutedCommand
             from .control_session import ReviewedSequencePermit
             if type(command) is ReviewedSequencePermit:
+                if self.scope.active_lane=="browser":return self._run_child(command,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
                 if self.scope.active_lane!="selected" or type(self.selected_runner) is not StructuralControlPairRunner or not self.scope.current(command):
                     raise Rejected("No exact active unified selected sequence.")
                 return self.selected_runner.run(command,cancel,foreground=foreground,guard_ok=guard_ok,bind_broker=bind_broker,emit=emit)
@@ -258,7 +260,7 @@ class UnifiedControlRunner:
         finally:self._native_lane.release()
 
     def _run_child(self,command,cancel,*,foreground,guard_ok,bind_broker,emit):
-            if type(command) is not ControlCommand or not self.scope.current(command):
+            if (type(command) is not ControlCommand and not (type(command) is ReviewedSequencePermit and self.scope.active_lane=="browser")) or not self.scope.current(command):
                 raise Rejected("No current sealed unified child command.")
             lane=self.scope.active_lane
             def guard():return (not self._closed and not cancel.is_set() and guard_ok() is True and self.scope.current(command))
@@ -287,8 +289,8 @@ class UnifiedControlRunner:
                     try:self._focus(target,"browser");return
                     except Rejected:pass
                     if selected is None:
-                        # Child's own normal scoped app switching runs before
-                        # calling here; no arbitrary fallback into unrelated focus.
+                        # Child's existing normal scoped app switching runs
+                        # before calling here; no unrelated focus fallback.
                         raise Rejected("Exact browser-lane target is not foreground.")
                     self._read_selected(selected,guard)
                     if self._switch_foreground(selected.target,target,native_cancel,guard) is not True:

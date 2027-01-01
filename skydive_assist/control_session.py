@@ -1131,6 +1131,7 @@ class UnifiedRoutedCommand:
     command_revision: int
     destination_lane: str
     selected_alias: str | None = None
+    sequence_commands: tuple[str,...] | None = None
     @property
     def cancel(self):return self.switch.cancel
 
@@ -1380,6 +1381,10 @@ class UnifiedSessionAuthority:
             # the switch permit cannot replay because pending was consumed.
             self._admitting_route=route
             try:
+                if route.sequence_commands is not None:
+                    if route.destination_lane!="browser":raise Rejected("Reviewed browser sequence has no exact browser route.")
+                    return child._begin_reviewed_sequence(route.sequence_commands,route.voice_revision,route.command_revision,
+                        voice_current=voice_current,route=route)
                 return child._begin_command(route.transcript,route.voice_revision,route.command_revision,
                     voice_current=voice_current,route=route)
             except Exception:
@@ -1466,8 +1471,23 @@ class UnifiedSessionAuthority:
     def begin_reviewed_sequence(self,commands,voice_revision,command_revision,*,voice_current):
         with self._lock:
             child=self.active_scope
-            if self.active_lane!="selected" or child is None:
-                raise Rejected("Reviewed multi-window sequence requires active selected lane.")
+            if child is None:raise Rejected("Reviewed sequence requires an active exact lane.")
+            browser=self._lanes.get("browser")
+            if sequence_kinds(commands) is not None:
+                if browser is None:raise Rejected("No separately approved browser sequence capability.")
+                if self.active_lane=="browser":
+                    return browser._begin_reviewed_sequence(commands,voice_revision,command_revision,voice_current=voice_current)
+                # A new sealed turn first cancels older work; complete
+                # destination/engine/frame/budget preflight happens BEFORE
+                # reserving any lane movement or launching a window.
+                self._admit_switch_turn(commands[0],voice_revision,command_revision,voice_current)
+                browser._reviewed_sequence_preflight(commands,extra_actions=1)
+                self._actions+=1
+                permit=UnifiedSwitchPermit(self._epoch,self._actions,self._active,"browser",voice_revision,command_revision,secrets.token_hex(24),threading.Event())
+                route=UnifiedRoutedCommand(permit,commands[0],voice_revision,command_revision,"browser",sequence_commands=commands)
+                self._pending=permit;self._voice_current=voice_current;self._route=route
+                return route
+            if self.active_lane!="selected":raise Rejected("Reviewed multi-window sequence requires active selected lane.")
             return child.begin_reviewed_sequence(commands,voice_revision,command_revision,voice_current=voice_current)
 
     def begin_followup(self,*args,**kwargs):raise Rejected("Unified scope has no wake-free follow-up authority.")
@@ -2644,7 +2664,7 @@ class ControlSession:
     def _sequence_current_locked(self,permit):
         state=self._sequence
         if (type(permit) is not ReviewedSequencePermit or state is None or state["permit"] is not permit or
-                not self._live() or permit.cancel.is_set() or (getattr(self,"_authority",None) is not None and not self.selected_structural) or
+                not self._live() or permit.cancel.is_set() or (getattr(self,"_authority",None) is not None and not self._authority._lane_live(self)) or
                 permit.voice_revision!=self._last_voice or permit.command_revision!=self._last_turn):return False
         try:return state["voice_current"]() is True
         except Exception:return False
@@ -2655,44 +2675,58 @@ class ControlSession:
             if self._sequence is not None and self._sequence["permit"] is permit:self._revoke_locked()
             return False
 
-    def begin_reviewed_sequence(self,commands,voice_revision,command_revision,*,voice_current):
-        """Trusted local review reserves one exact sealed turn, not each step.
+    def _reviewed_sequence_preflight(self,commands,*,extra_actions=0):
+        """Independent immutable-grant and full graph check, no native action."""
+        selected=self.selected_structural
+        kinds=(selected_sequence_kinds(commands,self.selected_summary_aliases,self.active_selected_alias,allow_compare=self.allow_retained_comparison)
+               if selected and self.paired_selected and self.selected_structural_direct_save else sequence_kinds(commands))
+        if (kinds is None or not all(_browser_engine_compatible(command,self.browser_engine if not selected else None) for command in commands) or
+                (selected and (not self.paired_selected or not self.selected_structural_direct_save)) or
+                (not selected and "chrome" not in self.approved_apps) or
+                (not selected and any(kind=="open_chrome" and _direct_app_request(command,self.browser_engine)!=("chrome","open") for command,kind in zip(commands,kinds)))):
+            raise Rejected("No exact locally reviewed sequence for the current capability is authorized.")
+        cost=sum({"open_chrome":1,"search":2,"open_result":1,"back":1,"summarize":1,"save_direct":1,"save_notepad":3,"selected_switch":1,"selected_summary":1,"selected_compare":1,"selected_save":1}[kind] for kind in kinds)
+        if self.remaining_actions<cost+extra_actions or (("summarize" in kinds or "selected_summary" in kinds) and not self.allow_provider_frames):
+            raise Rejected("Not enough existing actions or frame consent for the whole reviewed sequence.")
+        if kinds[-1] in ("save_direct","save_notepad","selected_save"):
+            direct=kinds[-1]!="save_notepad"
+            leaf=_combined_named_summary(commands[-1]) if selected else _direct_named_summary(commands[-1]) if direct else _named_summary(commands[-1])
+            if (leaf is None or self._save_used or self.output_directory is None or
+                    direct!=(self.direct_file_save or self.selected_structural_direct_save) or (not direct and "notepad" not in self.approved_apps)):
+                raise Rejected("Sequence requires one exact existing locally granted new file destination.")
+            destination=ntpath.join(self.output_directory,leaf) if self._root[0]=="windows" else str(PurePosixPath(self.output_directory)/leaf)
+            if not _safe_output(destination,self._root) or (self.output_path is not None and not _same_output(destination,self.output_path,self._root)):
+                raise Rejected("Reviewed sequence filename does not match its existing folder/file grant.")
+        return kinds
 
-        Standalone Chrome/optional existing Notepad or direct output only.
-        Worst-case action budget and entire dependency graph preflight before
-        any native action. Sequence-specific step admission reuses existing
-        exact command validation without inventing a new voice revision.
-        """
+    def begin_reviewed_sequence(self,commands,voice_revision,command_revision,*,voice_current):
+        """Trusted local review reserves one exact sealed turn, not each step."""
+        if getattr(self,"_authority",None) is not None and not self.selected_structural:
+            raise Rejected("Unified browser sequence must enter through its shared session authority.")
+        return self._begin_reviewed_sequence(commands,voice_revision,command_revision,voice_current=voice_current)
+
+    def _begin_reviewed_sequence(self,commands,voice_revision,command_revision,*,voice_current,route=None):
         with self._lock:
+            authority=getattr(self,"_authority",None)
+            routed=(type(route) is UnifiedRoutedCommand and authority is not None and authority._admitting_route is route and
+                    authority.active_scope is self and route.destination_lane=="browser" and route.sequence_commands is commands and
+                    route.voice_revision==voice_revision==self._last_voice and route.command_revision==command_revision==self._last_turn and
+                    not route.cancel.is_set())
+            if route is not None and not routed:raise Rejected("No exact one-use routed sequence admission.")
             self._revoke_locked()
-            selected=self.selected_structural
-            kinds=(selected_sequence_kinds(commands,self.selected_summary_aliases,self.active_selected_alias,allow_compare=self.allow_retained_comparison)
-                   if selected and self.paired_selected and self.selected_structural_direct_save else sequence_kinds(commands))
-            if (kinds is None or not all(_browser_engine_compatible(command,self.browser_engine if not selected else None) for command in commands) or (selected and (not self.paired_selected or not self.selected_structural_direct_save)) or
-                    (not selected and (getattr(self,"_authority",None) is not None or "chrome" not in self.approved_apps)) or
-                    (not selected and kinds is not None and any(kind=="open_chrome" and _direct_app_request(command,self.browser_engine)!=("chrome","open") for command,kind in zip(commands,kinds))) or
-                    not self._live() or self._commands>=self.max_commands or type(voice_revision) is not int or voice_revision<=self._last_voice or
-                    type(command_revision) is not int or command_revision<=self._last_turn or not callable(voice_current)):
+            if (not self._live() or (not routed and self._commands>=self.max_commands) or type(voice_revision) is not int or
+                    (not routed and voice_revision<=self._last_voice) or type(command_revision) is not int or
+                    (not routed and command_revision<=self._last_turn) or not callable(voice_current)):
                 raise Rejected("No exact locally reviewed sequence for the current capability is authorized.")
-            self._last_voice=voice_revision;self._last_turn=command_revision;self._commands+=1
+            kinds=self._reviewed_sequence_preflight(commands)
+            if not routed:
+                self._last_voice=voice_revision;self._last_turn=command_revision;self._commands+=1
             try:valid=voice_current() is True
             except Exception:valid=False
             if not valid:raise Rejected("Reviewed sequence sealed voice turn is stale.")
-            cost=sum({"open_chrome":1,"search":2,"open_result":1,"back":1,"summarize":1,"save_direct":1,"save_notepad":3,"selected_switch":1,"selected_summary":1,"selected_compare":1,"selected_save":1}[kind] for kind in kinds)
-            if self.remaining_actions<cost or (("summarize" in kinds or "selected_summary" in kinds) and not self.allow_provider_frames):
-                raise Rejected("Not enough existing actions or frame consent for the whole reviewed sequence.")
-            if kinds[-1] in ("save_direct","save_notepad","selected_save"):
-                direct=kinds[-1]!="save_notepad"
-                leaf=_combined_named_summary(commands[-1]) if selected else _direct_named_summary(commands[-1]) if direct else _named_summary(commands[-1])
-                if (leaf is None or self._save_used or self.output_directory is None or
-                        direct!=(self.direct_file_save or self.selected_structural_direct_save) or (not direct and "notepad" not in self.approved_apps)):
-                    raise Rejected("Sequence requires one exact existing locally granted new file destination.")
-                destination=ntpath.join(self.output_directory,leaf) if self._root[0]=="windows" else str(PurePosixPath(self.output_directory)/leaf)
-                if not _safe_output(destination,self._root) or (self.output_path is not None and not _same_output(destination,self.output_path,self._root)):
-                    raise Rejected("Reviewed sequence filename does not match its existing folder/file grant.")
-            permit=ReviewedSequencePermit(commands,kinds,voice_revision,command_revision,secrets.token_hex(24),threading.Event())
+            permit=ReviewedSequencePermit(commands,kinds,voice_revision,command_revision,secrets.token_hex(24),route.cancel if routed else threading.Event())
             self._summary=None  # never borrow a prior task's summary
-            if selected:self._selected_summaries.clear()
+            if self.selected_structural:self._selected_summaries.clear()
             self._sequence={"permit":permit,"voice_current":voice_current,"index":0,"command":None,
                             "receipt_start":len(self._receipts),"summary":None,"admitting":False,"selected_records":{},"comparison":None}
             return permit
