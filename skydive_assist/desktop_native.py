@@ -40,6 +40,9 @@ _NOTEPAD_FAMILY = "Microsoft.WindowsNotepad_8wekyb3d8bbwe"
 _NOTEPAD_AUMID = _NOTEPAD_FAMILY + "!App"
 _CHROME_CLASS = "Chrome_WidgetWin_1"
 _NOTEPAD_CLASSES = {"Notepad", "WinUIDesktopWin32WindowClass"}
+# Modern English Notepad reports the unmodified status in its tab UIA name.
+# Exact names only; never accept arbitrary titles or an unsaved/modified status.
+_FRESH_NOTEPAD_TAB_NAMES = frozenset({"Untitled", "Untitled - Notepad", "New Tab", "Untitled. Unmodified."})
 _NATIVE_SLOT = threading.Lock()
 _MAX_OPERATION = 30.0
 _ISOLATED_CHROME = {}  # only direct, explicitly launched synthetic-profile Popen handles
@@ -432,7 +435,7 @@ def _prove_new_notepad_blank(descriptor, cancel):
         # Count all tab controls before looking for editor metadata.
         tabs = _elements(uia, root, 30003, 50019, 16)
         if (len(tabs) != 1 or tabs[0].CurrentProcessId != pid
-                or tabs[0].CurrentIsOffscreen or tabs[0].CurrentName not in {"Untitled", "Untitled - Notepad", "New Tab"}):
+                or tabs[0].CurrentIsOffscreen or tabs[0].CurrentName not in _FRESH_NOTEPAD_TAB_NAMES):
             raise Rejected("Notepad restored tabs or is not a fresh untitled window; open a new blank window manually.")
         _element_safe(tabs[0], pid)
         tab_id = _runtime(tabs[0])
@@ -448,7 +451,7 @@ def _prove_new_notepad_blank(descriptor, cancel):
         check()
         tabs = _elements(uia, _root(uia, hwnd, pid), 30003, 50019, 16)
         if (not blank or len(tabs) != 1 or _runtime(tabs[0]) != tab_id
-                or tabs[0].CurrentName not in {"Untitled", "Untitled - Notepad", "New Tab"}):
+                or tabs[0].CurrentName not in _FRESH_NOTEPAD_TAB_NAMES):
             raise Rejected("New blank document could not be proved without reading restored contents; open a fresh window manually.")
         check()
         return descriptor
@@ -488,6 +491,11 @@ def _launch_notepad(cancel, require_launch):
             if _Foreground() != descriptor.hwnd:
                 raise Rejected("New Notepad did not become foreground; inspect and select it manually.")
             verified = _prove_new_notepad_blank(descriptor, cancel)
+            require_launch()
+            # A second restored window can appear while verifying the first.
+            # Do not attach unless the inventory is still uniquely this window.
+            if _new_notepad_candidate(before, started, reasons) != verified:
+                raise Rejected("New Notepad window inventory changed; select a fresh blank window manually.")
             require_launch()
             return verified
         time.sleep(.12)
@@ -1024,7 +1032,7 @@ class DesktopTarget:
             observation, edit = self._chrome_state(uia, module, root, geometry, tab_id,
                                                    allow_navigation=allow_navigation)
         else:
-            if self._initial and tab.CurrentName not in {"Untitled", "Untitled - Notepad", "New Tab"}:
+            if self._initial and tab.CurrentName not in _FRESH_NOTEPAD_TAB_NAMES:
                 raise Rejected("NP-TAB: Notepad must be a fresh untitled single-tab editor.")
             observation, edit = self._notepad_state(uia, module, root, geometry, tab_id,
                                                     allow_changed=allow_changed)

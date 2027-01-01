@@ -163,6 +163,91 @@ class DesktopNativeBoundaryTests(unittest.TestCase):
             readback.assert_not_called()
             capture.assert_not_called()
 
+
+    def test_modern_untitled_accessibility_name_and_blank_launch_proof(self):
+        descriptor = DesktopWindow("notepad", 11, 22, 100, r"C:\Notepad.exe", "Notepad")
+        def run(work, cancel):
+            return work(Mock(), Mock(), lambda: False)
+        tab = SimpleNamespace(CurrentName="Untitled. Unmodified.", CurrentProcessId=22, CurrentIsOffscreen=False)
+        editor = Mock()
+        document = Mock()
+        document.CompareEndpoints.return_value = 0
+        pattern = SimpleNamespace(DocumentRange=document)
+        with patch.object(adapter, "_run_uia", side_effect=run), patch.object(
+                adapter, "_default_desktop"), patch.object(adapter, "_Foreground", return_value=11, create=True), patch.object(
+                adapter, "_describe", return_value=descriptor), patch.object(adapter, "_geometry", return_value=(0,0,800,600)), patch.object(
+                adapter, "_root", return_value=Mock()), patch.object(adapter, "_elements", return_value=[tab]), patch.object(
+                adapter, "_runtime", return_value=(7,8)), patch.object(adapter, "_element_safe"), patch.object(
+                adapter, "_notepad_editor_candidates", return_value=(editor, (0,0,800,600), None)) as candidates, patch.object(
+                adapter, "_text_pattern", return_value=pattern), patch.object(adapter, "_editor_readback") as readback, patch.object(
+                adapter, "_capture_png") as capture:
+            self.assertEqual(adapter._prove_new_notepad_blank(descriptor, None), descriptor)
+            document.CompareEndpoints.assert_called_once_with(0, document, 1)
+            document.CompareEndpoints.return_value = 1
+            with self.assertRaisesRegex(Rejected, "blank document could not be proved"):
+                adapter._prove_new_notepad_blank(descriptor, None)
+            document.CompareEndpoints.return_value = 0
+            for label in ("Untitled. Modified.", "Untitled. Unmodified. suffix",
+                          "Report.txt. Unmodified.", "untitled. unmodified."):
+                with self.subTest(label=label):
+                    candidates.reset_mock()
+                    tab.CurrentName = label
+                    with self.assertRaisesRegex(Rejected, "not a fresh untitled window"):
+                        adapter._prove_new_notepad_blank(descriptor, None)
+                    candidates.assert_not_called()
+            readback.assert_not_called()
+            capture.assert_not_called()
+
+    def test_selected_modern_untitled_accessibility_name(self):
+        target = Mock()
+        target.identity = SimpleNamespace(app="notepad", pid=22)
+        target._initial = True
+        target._require_foreground.return_value = 11
+        tab = SimpleNamespace(CurrentName="Untitled. Unmodified.")
+        target._tab.return_value = (tab, (7,8))
+        observation, edit = Mock(), Mock()
+        target._notepad_state.return_value = (observation, edit)
+        with patch.object(adapter, "_geometry", return_value=(0,0,800,600)), patch.object(adapter, "_root", return_value=Mock()):
+            self.assertEqual(DesktopTarget._observe(target, Mock(), Mock()), (observation, edit, tab))
+            target._notepad_state.assert_called_once()
+            for label in ("Untitled. Modified.", "Untitled. Unmodified. suffix", "Report.txt. Unmodified."):
+                with self.subTest(label=label):
+                    target._notepad_state.reset_mock()
+                    tab.CurrentName = label
+                    with self.assertRaisesRegex(Rejected, "NP-TAB"):
+                        DesktopTarget._observe(target, Mock(), Mock())
+                    target._notepad_state.assert_not_called()
+            # A recognized UIA name still never bypasses blank/document verification.
+            tab.CurrentName = "Untitled. Unmodified."
+            target._notepad_state.side_effect = Rejected("NP-EDITOR-STATE")
+            with self.assertRaisesRegex(Rejected, "NP-EDITOR-STATE"):
+                DesktopTarget._observe(target, Mock(), Mock())
+
+    def test_two_new_verified_notepad_roots_remain_ambiguous(self):
+        first = DesktopWindow("notepad", 11, 22, 100, r"C:\Notepad.exe", "Notepad")
+        second = DesktopWindow("notepad", 12, 22, 100, r"C:\Notepad.exe", "Notepad")
+        with patch.object(adapter.checks, "_visible_roots", return_value=[(11,22), (12,22)], create=True), patch.object(
+                adapter.checks, "_class", return_value="Notepad", create=True), patch.object(
+                adapter, "_describe", side_effect=[first, second]):
+            with self.assertRaisesRegex(Rejected, "Multiple new Notepad windows"):
+                adapter._new_notepad_candidate(set(), 100)
+
+    def test_notepad_launch_rechecks_inventory_before_return(self):
+        descriptor = DesktopWindow("notepad", 11, 22, 100, r"C:\Notepad.exe", "Notepad")
+        for final in (descriptor, None, Rejected("Multiple new Notepad windows appeared.")):
+            with self.subTest(final=final), patch.object(adapter, "_root_snapshot", return_value=set()), patch.object(
+                    adapter.checks, "_system_directory", return_value=r"C:\Windows\System32", create=True), patch.object(
+                    adapter.os.path, "isfile", return_value=True), patch.object(adapter, "_default_desktop"), patch.object(
+                    adapter.subprocess, "Popen"), patch.object(adapter, "_Foreground", return_value=11, create=True), patch.object(
+                    adapter, "_new_notepad_candidate", side_effect=[descriptor, final]) as inventory, patch.object(
+                    adapter, "_prove_new_notepad_blank", return_value=descriptor):
+                if final == descriptor:
+                    self.assertEqual(adapter._launch_notepad(None, lambda: None), descriptor)
+                else:
+                    with self.assertRaisesRegex(Rejected, "inventory changed|Multiple new Notepad windows"):
+                        adapter._launch_notepad(None, lambda: None)
+                self.assertEqual(inventory.call_count, 2)
+
     def test_native_editor_readback_fallback_requires_verified_handle(self):
         edit=Mock()
         with patch.object(adapter, "_verified_editor_handle", return_value=123), patch.object(
