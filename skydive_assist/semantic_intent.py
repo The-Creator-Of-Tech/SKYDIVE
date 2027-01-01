@@ -567,26 +567,67 @@ def semantic_output_scope(plan,scope):
     return None
 
 
-def output_location_matches(transcript,target):
-    """Preserve explicitly spoken common folder names during local review.
+def _known_folder_path(name):
+    """Current-user Windows Shell known folder; never infer from basename."""
+    ids={"desktop":"B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
+         "downloads":"374DE290-123F-4565-9164-39C4925E467B",
+         "documents":"FDD39AD0-238F-46AF-ADB4-6C85480369C7"}
+    if os.name!="nt" or name not in ids:return None
+    import ctypes
+    import uuid
+    try:
+        shell=ctypes.WinDLL("shell32")
+        # WinDLL preserves HRESULT for explicit failure/changed-mode handling.
+        ole=ctypes.WinDLL("ole32")
+        init=ole.CoInitializeEx;init.argtypes=[ctypes.c_void_p,ctypes.c_uint32];init.restype=ctypes.c_long
+        result=init(None,2)
+        if result not in (0,1,-2147417850):return None # already initialized in another apartment
+        ptr=ctypes.c_void_p()
+        try:
+            guid=(ctypes.c_ubyte*16).from_buffer_copy(uuid.UUID(ids[name]).bytes_le)
+            get=shell.SHGetKnownFolderPath
+            get.argtypes=[ctypes.c_void_p,ctypes.c_uint32,ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p)]
+            get.restype=ctypes.c_long
+            if get(ctypes.byref(guid),0,None,ctypes.byref(ptr))!=0 or not ptr.value:return None
+            return ctypes.wstring_at(ptr)
+        finally:
+            if ptr.value:
+                free=ole.CoTaskMemFree;free.argtypes=[ctypes.c_void_p];free.restype=None;free(ptr)
+            if result in (0,1):ole.CoUninitialize()
+    except (OSError,ValueError,AttributeError):return None
 
-    The original utterance is not replaced by the model's canonical command
-    for destination consent. Unknown colloquial locations still require the
-    exact visible local review, never filesystem discovery or a path guess.
+
+def output_location_matches(transcript,target):
+    """Check recognized spoken destination locally; unsupported paths clarify.
+
+    Shell identity, not folder basename or provider interpretation, determines
+    common Windows locations. Explicit arbitrary paths and ambiguous qualifiers
+    need a fresh precise local choice. The existing pinned root remains the
+    authority and must independently pass native checks before output.
     """
     if type(transcript) is not str or target is None:return False
-    n=_norm(_addressed_text(transcript));requested=set()
+    raw=_addressed_text(transcript);n=_norm(raw);requested=set()
+    # Never canonicalize an untrusted spoken absolute/relative/UNC pathname.
+    if re.search(r"(?:[a-zA-Z]:\s*[\\/]|\\\\|(?:~|\.{1,2})[\\/]|(?<!\w)[\\/][\w])",raw):return False
     names={"desktop":r"desktop|डेस्कटॉप","downloads":r"downloads(?:\s+folder)?|डाउनलोड्स","documents":r"documents(?:\s+folder)?|डॉक्यूमेंट्स"}
+    verbs=r"(?:save|write|export|store|put|likho|likh|सेव|सहेज|लिखो|रखो)"
+    post=r"(?:par|pe|mein|me|main|पर|पे|में)"
     for name,alias in names.items():
-        word=r"(?:"+alias+r")(?=$|[\s.,!?;:])"
-        if (re.search(r"\b(?:save|write|export|store|सेव|सहेज)\b.{0,120}?\b(?:to|on|in|into)\s+(?:my\s+|the\s+)?"+word,n)
-                or re.search(r"(?<!\w)"+word+r"\s+(?:par|pe|mein|me|main|पर|पे|में)\s+.{0,50}?(?:save|likho|likh|store|सेव|सहेज|लिखो|रखो)",n)):
+        word=r"(?<!\w)(?:"+alias+r")(?=$|[\s.,!?;:])"
+        if (re.search(r"(?<!\w)"+verbs+r".{0,120}?(?:\b(?:to|on|in|into)\s+(?:my\s+|the\s+)?"+word+r"|"+word+r"\s+"+post+r")",n)
+                or re.search(word+r"\s+"+post+r"\s+.{0,50}?"+verbs,n)):
             requested.add(name)
-    if not requested:return True
-    folder=target.output_directory
-    if not folder:return False
-    leaf=ntpath.basename(str(folder).replace("/","\\").rstrip("\\")).casefold()
-    return len(requested)==1 and leaf==next(iter(requested))
+    if not requested:return not bool(re.search(r"(?<!\w)"+verbs+r".{0,120}?\b(?:folder|directory)\b",n))
+    if len(requested)!=1 or re.search(r"\b(?:not|except|instead|rather|without|nahi|nahin)\b|नहीं|मत",n):return False
+    # Multiple named locations, even if only one matched the save construction,
+    # are ambiguous (e.g. 'not Desktop, Downloads instead').
+    if sum(bool(re.search(r"(?<!\w)(?:"+alias+r")(?=$|[\s.,!?;:])",n)) for alias in names.values())!=1:return False
+    folder=target.output_directory;known=_known_folder_path(next(iter(requested)))
+    if not folder or not known:return False
+    try:
+        return (ntpath.normcase(ntpath.normpath(str(folder)))==ntpath.normcase(ntpath.normpath(known)) and
+                os.path.samefile(folder,known))
+    except (OSError,TypeError,ValueError):return False
 
 
 def local_filename_plan(plan,caps,scope,*,exists=os.path.lexists,transcript=""):

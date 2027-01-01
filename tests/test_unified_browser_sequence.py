@@ -231,7 +231,8 @@ class UnifiedBrowserSequenceTests(unittest.TestCase):
             (step("search",QUERY),step("open_result","2"),step("summarize"),step("save_notepad")))
         transport=Mock(return_value=response(model));guard=Mock(available=True);guard.start.return_value=True
         c._start=Mock(side_effect=lambda kind,fn,*a,**kw:(fn(c.cancel,c.generation),True)[1])
-        with patch("skydive_assist.manual_activity.ManualActivityGuard",return_value=guard), \
+        with patch("skydive_assist.semantic_intent._known_folder_path",return_value=str(folder)), \
+             patch("skydive_assist.manual_activity.ManualActivityGuard",return_value=guard), \
              patch("skydive_assist.semantic_intent.propose_semantic_intent",partial(propose_semantic_intent,transport=transport)), \
              patch("skydive_assist.public_browser.launch_public_browser",return_value=self.native), \
              patch("skydive_assist.desktop_native.launch_fresh_app"), \
@@ -264,6 +265,25 @@ class UnifiedBrowserSequenceTests(unittest.TestCase):
         self.assertFalse(output_location_matches("Save it on Desktop",self.browser_scope))
         self.assertIsNone(local_filename_plan(plan,caps,self.authority,exists=lambda path:False,transcript="Save it on Desktop"))
         backend.create_text.assert_not_called();self.assertEqual(self.native.calls,[])
+
+    def test_destination_guard_does_not_equate_names_or_discard_explicit_location(self):
+        from skydive_assist.semantic_intent import output_location_matches
+        downloads=SimpleNamespace(output_directory=r"C:\Users\Fixture\Downloads")
+        shell={"desktop":r"C:\Users\Fixture\OneDrive\Desktop","downloads":downloads.output_directory}
+        wrong=("Save kar do Desktop par","Summary ko save kar do Desktop pe","Save summary Desktop par",
+               "Put the summary on my Desktop",r"Save summary to D:\Different\Desktop",
+               "Save summary on Desktop, not Downloads","Save summary to Downloads instead of Desktop",
+               "Save the summary without Desktop, in Downloads","Save summary in some folder")
+        with patch("skydive_assist.semantic_intent._known_folder_path",side_effect=shell.get), \
+             patch("skydive_assist.semantic_intent.os.path.samefile",side_effect=lambda a,b:a==b):
+            for utterance in wrong:
+                with self.subTest(utterance=utterance):self.assertFalse(output_location_matches(utterance,downloads))
+            self.assertTrue(output_location_matches("Save kar do Downloads par",downloads))
+            self.assertTrue(output_location_matches("Save summary in Notepad",downloads))
+            self.assertFalse(output_location_matches("Save summary on Desktop",SimpleNamespace(output_directory=r"D:\Different\Desktop")))
+            self.assertTrue(output_location_matches("Put the summary on my Desktop",SimpleNamespace(output_directory=shell["desktop"])))
+        with patch("skydive_assist.semantic_intent._known_folder_path",return_value=None):
+            self.assertFalse(output_location_matches("Save summary on Desktop",SimpleNamespace(output_directory=shell["desktop"])))
 
     def test_controller_voice_final_one_review_no_manual_lane_command(self):
         output,backend=self.synthetic_output();self.setup_runner(output)
