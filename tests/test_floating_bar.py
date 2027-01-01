@@ -9,6 +9,14 @@ from skydive_assist import floating_bar as f
 
 
 class FloatingStateTests(unittest.TestCase):
+    def test_default_floating_palette_is_neutral_and_warning_colors_distinct(self):
+        for name in ("SHELL","FIELD","EDGE","TEXT","MUTED","TEAL","BLUE"):
+            color=getattr(f,name)
+            channels=tuple(int(color[i:i+2],16) for i in (1,3,5))
+            self.assertEqual(len(set(channels)),1,name)
+        self.assertNotEqual(f.AMBER,f.TEXT)
+        self.assertNotEqual(f.RED,f.TEXT)
+
     def test_only_real_finite_audio_levels_visible_and_expire(self):
         now = [0.0]
         state = f._BarState(lambda: now[0])

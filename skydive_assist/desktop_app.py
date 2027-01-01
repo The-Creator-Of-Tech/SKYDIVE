@@ -1032,41 +1032,47 @@ class DesktopController:
         """Explicit microphone consent; screen sharing is optional and off by default."""
         parent=self._dialog_parent()
         dialog=tk.Toplevel(parent)
-        dialog.title("Start Gemini Live conversation")
+        dialog.title("Start conversation")
         dialog.transient(parent)
         body=ttk.Frame(dialog,padding=16)
         body.pack(fill="both",expand=True)
-        ttk.Label(body,text="Gemini Live",font=("Segoe UI",14,"bold")).pack(anchor="w")
-        ttk.Label(body,text="Talk naturally and hear spoken replies. Voice only works without any app or screen capture. "
-                  "Google receives microphone audio during the session; eligible free usage depends on your project quota "
-                  "and data-use terms. Use non-sensitive content and headphones.",
+        ttk.Label(body,text="Start a conversation",font=("Segoe UI",14,"bold")).pack(anchor="w")
+        ttk.Label(body,text=("Talk naturally and ask for tasks. Any proposed desktop work still needs your review; "
+                             if compatibility else "Talk naturally and hear spoken replies. ")+
+                  "The standard session lasts two minutes and shares microphone audio with Gemini, not your screen. "
+                  "Stop ends the session. Use non-sensitive content and headphones. Google quota and data-use terms apply.",
                   wraplength=440).pack(anchor="w",pady=(6,10))
         mode=tk.StringVar(master=dialog,value="audio")
         duration=tk.StringVar(master=dialog,value="120")
+        # The normal start has one explicit microphone consent, without
+        # requiring a provider-mode or duration choice. Advanced modes
+        # remain reachable for users who need them; no screen sharing is
+        # selected or started by default.
+        advanced=ttk.Frame(body)
         if compatibility:
-            ttk.Radiobutton(body,text="Voice only — compatibility (no speech transcript)",variable=mode,value="compat").pack(anchor="w",pady=3)
-            ttk.Label(body,text="Same audio-only setup as v0.3.1. Use this for a controlled voice connection test. Typed tasks remain available; spoken task review is not enabled.",
+            ttk.Radiobutton(advanced,text="Voice only — compatibility (no speech transcript)",variable=mode,value="compat").pack(anchor="w",pady=3)
+            ttk.Label(advanced,text="Same audio-only setup as v0.3.1. Use this for a controlled voice connection test. Typed tasks remain available; spoken task review is not enabled.",
                       wraplength=435).pack(anchor="w",pady=(0,5))
-            ttk.Radiobutton(body,text="Voice + reviewed spoken tasks (Gemini task requests)",variable=mode,value="audio").pack(anchor="w",pady=3)
-            ttk.Label(body,text="Gemini can propose selected-app navigation goals or exact Notepad/public Chrome tasks, not execute them directly. Review and authorize the actual work. No automatic retry or mode switching.",
+            ttk.Radiobutton(advanced,text="Voice + reviewed spoken tasks (Gemini task requests)",variable=mode,value="audio").pack(anchor="w",pady=3)
+            ttk.Label(advanced,text="Gemini can propose selected-app navigation goals or exact Notepad/public Chrome tasks, not execute them directly. Review and authorize the actual work. No automatic retry or mode switching.",
                       wraplength=435).pack(anchor="w",pady=(0,5))
-            ttk.Radiobutton(body,text="Hold to command — deliberate microphone turn",variable=mode,value="command").pack(anchor="w",pady=3)
-            ttk.Label(body,text="Optional manual-VAD mode: microphone audio is sent only while you hold the visible command button. "
+            ttk.Radiobutton(advanced,text="Hold to command — deliberate microphone turn",variable=mode,value="command").pack(anchor="w",pady=3)
+            ttk.Label(advanced,text="Optional manual-VAD mode: microphone audio is sent only while you hold the visible command button. "
                       "Uses strict provider offset checks; an absent or ambiguous transcript stays blocked. Review the exact heard objective before any action. No fallback or ambient command execution.",
                       wraplength=435).pack(anchor="w",pady=(0,5))
-            ttk.Radiobutton(body,text="Voice + transcript only (diagnostic, no task tool)",variable=mode,value="transcript").pack(anchor="w",pady=3)
+            ttk.Radiobutton(advanced,text="Voice + transcript only (diagnostic, no task tool)",variable=mode,value="transcript").pack(anchor="w",pady=3)
         else:
-            ttk.Radiobutton(body,text="Voice only • no screenshot or desktop action",variable=mode,value="audio").pack(anchor="w",pady=3)
-        screen=ttk.Radiobutton(body,text="Voice + explicitly reviewed selected-app preview",variable=mode,value="screen")
+            ttk.Radiobutton(advanced,text="Voice only • no screenshot or desktop action",variable=mode,value="audio").pack(anchor="w",pady=3)
+        screen=ttk.Radiobutton(advanced,text="Voice + explicitly reviewed selected-app preview",variable=mode,value="screen")
         screen.pack(anchor="w",pady=3)
         if not screen_available:
             screen.configure(state="disabled")
-            ttk.Label(body,text="To attach a screen later, Select an app and View its local preview.",
+            ttk.Label(advanced,text="To attach a screen later, Select an app and View its local preview.",
                       wraplength=435).pack(anchor="w",pady=(0,5))
         else:
-            ttk.Label(body,text="Optional app-only images at most once per second. Focus/state changes stop capture. Separately authorized desktop tasks may share verified frames while running.",
+            ttk.Label(advanced,text="Optional app-only images at most once per second. Focus/state changes stop capture. Separately authorized desktop tasks may share verified frames while running.",
                       wraplength=435).pack(anchor="w",pady=(0,5))
-        row=ttk.Frame(body)
+        row=ttk.Frame(advanced)
         row.pack(fill="x",pady=(5,8))
         ttk.Label(row,text="Session maximum:").pack(side="left")
         durations=ttk.Combobox(row,textvariable=duration,values=("30","60","120","180","300"),
@@ -1090,8 +1096,23 @@ class DesktopController:
             picked.append((selected,int(duration.get())))
             dialog.destroy()
         buttons=ttk.Frame(body)
+        expanded=False
+        def toggle_advanced():
+            nonlocal expanded
+            expanded=not expanded
+            if expanded:
+                advanced.pack(fill="x",before=buttons,pady=(3,5))
+            else:
+                # A hidden advanced selection must never silently retain a
+                # broader screen/mode or longer session permission.
+                mode.set("audio")
+                duration.set("120")
+                advanced.pack_forget()
+            advanced_button.configure(text="Hide advanced" if expanded else "Advanced")
+        advanced_button=ttk.Button(body,text="Advanced",command=toggle_advanced)
+        advanced_button.pack(anchor="w",pady=(0,4))
         buttons.pack(fill="x",pady=(8,0))
-        ttk.Button(buttons,text="Start Live (consent)",command=accept).pack(side="left")
+        ttk.Button(buttons,text="Start (consent)",command=accept).pack(side="left")
         ttk.Button(buttons,text="Cancel",command=dialog.destroy).pack(side="right")
         dialog.bind("<Escape>",lambda _event:dialog.destroy())
         dialog.grab_set()

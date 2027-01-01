@@ -12,15 +12,15 @@ import sys
 import time
 import tkinter as tk
 
-SHELL = "#151821"
-FIELD = "#252A36"
-EDGE = "#42495B"
-TEXT = "#F4F5FA"
-MUTED = "#B6BECE"
-TEAL = "#A6E6CF"
+SHELL = "#181818"
+FIELD = "#282828"
+EDGE = "#484848"
+TEXT = "#F5F5F5"
+MUTED = "#BDBDBD"
+TEAL = "#EAEAEA"
 AMBER = "#F6CB84"
 RED = "#FF9A9E"
-BLUE = "#B3CAFF"
+BLUE = "#D6D6D6"
 KEY = "#ff00ff"
 COMPACT_HEIGHT = 154
 EXPANDED_HEIGHT = 424
@@ -347,15 +347,15 @@ class FloatingBar:
         self._tick()
 
     def _button(self, parent, caption, key=None, command=None, accent=False, **kw):
-        normal = "#385A52" if accent else FIELD
+        normal = "#454545" if accent else FIELD
         fg = TEXT
         btn = tk.Button(parent, text=caption, command=command or
                         (lambda: self._invoke(key)), bg=normal, fg=fg,
-                        activebackground="#424B60", activeforeground=TEXT,
-                        disabledforeground="#858D9F", relief="flat", bd=0,
+                        activebackground="#505050", activeforeground=TEXT,
+                        disabledforeground="#909090", relief="flat", bd=0,
                         font=("Segoe UI", 9, "bold"), padx=9, pady=4,
                         cursor="hand2", highlightthickness=1, highlightbackground=normal, highlightcolor=BLUE, **kw)
-        btn.bind("<Enter>", lambda _: btn.configure(bg="#424B60")
+        btn.bind("<Enter>", lambda _: btn.configure(bg="#505050")
                  if str(btn.cget("state")) != "disabled" else None)
         btn.bind("<Leave>", lambda _: btn.configure(bg=normal))
         if key is not None:
@@ -419,7 +419,7 @@ class FloatingBar:
         stop_button.bind("<Leave>", lambda _: stop_button.configure(bg="#733841"))
         stop_button.bind("<Enter>", lambda _: stop_button.configure(bg="#954852"))
         stop_button.pack(side="right", fill="y", padx=(3,0))
-        self._button(row, "Live", key="live").pack(side="right", fill="y", padx=(3,0))
+        self._button(row, "Start", key="live").pack(side="right", fill="y", padx=(3,0))
         if self._callbacks["hands_free_pause"] is not None:
             self.hands_free_button = self._button(row, "Pause mic", command=self._toggle_hands_free_pause)
             self.hands_free_button.configure(state="disabled")

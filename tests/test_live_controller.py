@@ -113,3 +113,55 @@ class LiveControllerTests(unittest.TestCase):
         self.assertEqual(c._display.call_args.args,("error",message,"No screen / mic shared"))
         self.assertIsNone(c._terminal_media_status)
         c.bar.show_activity.assert_called()
+
+
+class NativeSimpleLiveStartTests(unittest.TestCase):
+    """Exercise actual Tk dialog buttons and values; no microphone or network."""
+    def test_standard_start_and_collapsed_advanced_reset_do_not_share_screen(self):
+        import tkinter as tk
+        from tkinter import ttk
+        try:
+            root=tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest("Native display unavailable: "+str(exc))
+        try:
+            root.geometry("400x200")
+            c=object.__new__(DesktopController)
+            c.root=root
+            c._dialog_parent=lambda:root
+            for select_advanced in (False,True):
+                checks=[]
+                def widgets(parent):
+                    for child in parent.winfo_children():
+                        yield child
+                        yield from widgets(child)
+                def click():
+                    dialogs=[w for w in root.winfo_children() if isinstance(w,tk.Toplevel)]
+                    if not dialogs:
+                        root.after(20,click)
+                        return
+                    d=dialogs[-1]
+                    items=list(widgets(d))
+                    radios=[w for w in items if isinstance(w,ttk.Radiobutton)]
+                    def button(text):
+                        return next(w for w in items if isinstance(w,ttk.Button) and w.cget("text")==text)
+                    try:
+                        d.update_idletasks()
+                        checks.append(not any(w.winfo_ismapped() for w in radios))
+                        if select_advanced:
+                            button("Advanced").invoke()
+                            d.update_idletasks()
+                            checks.append(any(w.winfo_ismapped() for w in radios))
+                            next(w for w in radios if w.cget("value")=="screen").invoke()
+                            button("Hide advanced").invoke()
+                            d.update_idletasks()
+                            checks.append(not any(w.winfo_ismapped() for w in radios))
+                        button("Start (consent)").invoke()
+                    except BaseException as exc:
+                        checks.append(exc)
+                        d.destroy()
+                root.after(50,click)
+                self.assertEqual(c._choose_live_mode(True,compatibility=True),("audio",120))
+                self.assertEqual(checks,[True,True,True] if select_advanced else [True])
+        finally:
+            root.destroy()
