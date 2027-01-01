@@ -45,6 +45,62 @@ class VoiceTaskLedgerTests(unittest.TestCase):
         self.assertEqual(c.agent_voice_ledger,())
         self.assertIsNone(c._agent_voice_projection(c.agent_voice_binding))
 
+    def test_held_out_end_session_during_immutable_receipt_advance_discards_result(self):
+        h=fixture.TalkAndActDispatchTests()
+        c,panel=h.controller()
+        h.queue_turn(c,"Expand the first row")
+        h.route(c,"desktop_task");c._review_agent_voice_route()
+        ticket=c.agent_voice_receipt_ticket
+        c._display.reset_mock();c._remember.reset_mock()
+        original=advance_voice_history
+        def compute_then_end(*args,**kwargs):
+            value=original(*args,**kwargs)
+            # Exact independent QA held-out interruption: end clears state
+            # after immutable advance but before the caller can assign it.
+            c._clear_agent_voice_turns(end=True)
+            return value
+        with patch("skydive_assist.agent_voice_intent.advance_voice_history",side_effect=compute_then_end):
+            self.assertFalse(c._accept_agent_voice_result((ticket,"failed",ConversationReceipt(1,"expand",False))))
+        self.assertIsNone(c.agent_voice_binding)
+        self.assertIsNone(c.agent_voice_history)
+        self.assertEqual(c.agent_voice_ledger,())
+        self.assertIsNone(c.agent_voice_receipt_ticket)
+        c._display.assert_not_called();c._remember.assert_not_called()
+
+    def test_new_onset_during_receipt_advance_keeps_only_unverified_history(self):
+        from skydive_assist.live_guidance import LiveUserEvent
+        h=fixture.TalkAndActDispatchTests()
+        c,panel=h.controller()
+        h.queue_turn(c,"Scroll down");h.route(c,"desktop_task");c._review_agent_voice_route()
+        ticket=c.agent_voice_receipt_ticket
+        c._display.reset_mock();c._remember.reset_mock()
+        original=advance_voice_history
+        interrupted=[False]
+        def compute_then_correct(*args,**kwargs):
+            value=original(*args,**kwargs)
+            if not interrupted[0]:
+                interrupted[0]=True
+                c._on_user_event(c.media_lease,LiveUserEvent("onset"))
+            return value
+        with patch("skydive_assist.agent_voice_intent.advance_voice_history",side_effect=compute_then_correct):
+            self.assertFalse(c._accept_agent_voice_result((ticket,"failed",ConversationReceipt(1,"scroll",False))))
+        self.assertEqual(c.agent_voice_ledger[-1][1].status,"unverified")
+        self.assertIsNone(c.agent_voice_ledger[-1][1].receipt)
+        c._display.assert_not_called();c._remember.assert_not_called()
+
+    def test_late_accept_after_end_cannot_create_new_ledger(self):
+        h=fixture.TalkAndActDispatchTests()
+        c,panel=h.controller()
+        h.queue_turn(c,"Inspect the section");h.route(c,"desktop_task")
+        def late_accept(**options):
+            c._clear_agent_voice_turns(end=True)
+            return True
+        panel.ask.side_effect=late_accept
+        c._review_agent_voice_route()
+        self.assertIsNone(c.agent_voice_history)
+        self.assertEqual(c.agent_voice_ledger,())
+        self.assertIsNone(c.agent_voice_receipt_ticket)
+
     def test_pending_revoked_before_new_turn_and_stale_result_rejected(self):
         first=VoiceTaskContext("First","pending")
         second=VoiceTaskContext("Second","pending")

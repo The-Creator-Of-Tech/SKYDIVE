@@ -40,6 +40,8 @@ class ConcurrentDesktopController(DesktopController):
         self.agent_voice_receipt_ticket=None
         self.agent_voice_history=None
         self.agent_voice_ledger=()
+        self.agent_voice_state_lock=threading.RLock()
+        self.agent_voice_state_epoch=0
         self.agent_voice_deadline=0.
         self.agent_voice_vision=None
         self.agent_voice_vision_draining=None
@@ -868,111 +870,152 @@ class ConcurrentDesktopController(DesktopController):
             return (selection is not None and selection[0] is binding[0] and selection[1]==binding[1])
         return True
 
+    def _agent_voice_state_guard(self):
+        lock=getattr(self,"agent_voice_state_lock",None)
+        if lock is None:
+            # Test-only uninitialized controller fixtures; production creates
+            # this RLock before any media/action worker can exist.
+            lock=threading.RLock()
+            self.agent_voice_state_lock=lock
+        return lock
+
     def _clear_agent_voice_turns(self,*,end=False):
-        self.agent_voice_pending=None
-        self.agent_voice_route=None
-        self.agent_voice_receipt_ticket=None
-        vision=getattr(self,"agent_voice_vision",None)
-        if vision is not None:
+        with self._agent_voice_state_guard():
+            self.agent_voice_state_epoch=getattr(self,"agent_voice_state_epoch",0)+1
+            self.agent_voice_pending=None
+            self.agent_voice_route=None
+            self.agent_voice_receipt_ticket=None
+            vision=getattr(self,"agent_voice_vision",None)
             if end:
-                vision.close()
-                # Never lose the admission barrier while the closed source
-                # still owns an actual native capture. A new task/session
-                # cannot bypass cleanup just because its media lane ended.
-                if vision.try_begin_action():
-                    vision.end_action_start()
+                # Revoke binding and memory before any cleanup callback can
+                # reenter. No result from this scope may later restore it.
+                self.agent_voice_binding=None
+                self.agent_voice_context=()
+                self.agent_voice_seen=-1
+                self.agent_voice_history=None
+                self.agent_voice_ledger=()
+                self.agent_voice_deadline=0.
+            else:
+                previous=getattr(self,"agent_voice_history",None)
+                if previous is not None and previous[1].status=="pending":
+                    from .agent_voice_intent import VoiceTaskContext
+                    aborted=VoiceTaskContext(previous[1].objective,"unverified")
+                    ledger=getattr(self,"agent_voice_ledger",())
+                    if ledger and previous[0] is getattr(self,"agent_voice_binding",None):
+                        self._record_agent_voice_context(previous[0],ledger[-1][0],aborted)
+                    elif previous[0] is getattr(self,"agent_voice_binding",None):
+                        self.agent_voice_history=(previous[0],aborted)
+            if vision is not None:
+                if end:
+                    vision.close()
+                    # Preserve the draining capture barrier even when the
+                    # media binding ended. No new native observer overlaps.
+                    if vision.try_begin_action():
+                        vision.end_action_start()
+                    else:
+                        self.agent_voice_vision_draining=vision
                 else:
-                    self.agent_voice_vision_draining=vision
-            else:
-                vision.invalidate()
-        if end:
-            # The active share always becomes inactive immediately. Only its
-            # closed draining barrier may remain, never an image or consent.
-            self.agent_voice_vision=None
-        self._cancel_local_receipt()
-        previous=getattr(self,"agent_voice_history",None)
-        if previous is not None and previous[1].status=="pending":
-            from .agent_voice_intent import VoiceTaskContext
-            aborted=VoiceTaskContext(previous[1].objective,"unverified")
-            ledger=getattr(self,"agent_voice_ledger",())
-            if ledger and previous[0] is getattr(self,"agent_voice_binding",None):
-                self._record_agent_voice_context(previous[0],ledger[-1][0],aborted)
-            else:
-                self.agent_voice_history=(previous[0],aborted)
-        if end:
-            self.agent_voice_binding=None
-            self.agent_voice_context=()
-            self.agent_voice_seen=-1
-            self.agent_voice_history=None
-            self.agent_voice_ledger=()
-            self.agent_voice_deadline=0.
+                    vision.invalidate()
+            if end:
+                self.agent_voice_vision=None
+            self._cancel_local_receipt()
 
     def _agent_voice_prior(self,binding):
-        entry=getattr(self,"agent_voice_history",None)
-        return entry[1] if entry is not None and entry[0] is binding else None
+        with self._agent_voice_state_guard():
+            entry=getattr(self,"agent_voice_history",None)
+            return entry[1] if entry is not None and entry[0] is binding else None
 
-    def _record_agent_voice_context(self,binding,revision,context):
-        """UI-owned bounded history; never accept records for a revoked scope."""
+    def _record_agent_voice_context(self,binding,revision,context,*,current=None,expected_epoch=None):
+        """Bounded atomic history transition; reject stale/reentrant updates."""
         from .agent_voice_intent import advance_voice_history
-        if binding is None or binding is not getattr(self,"agent_voice_binding",None):
-            return False
-        try:
-            self.agent_voice_ledger=advance_voice_history(
-                getattr(self,"agent_voice_ledger",()),revision,context)
-        except Rejected:
-            return False
-        self.agent_voice_history=(binding,context)
-        return True
+        with self._agent_voice_state_guard():
+            epoch=getattr(self,"agent_voice_state_epoch",0)
+            ledger=getattr(self,"agent_voice_ledger",())
+            def valid():
+                return ((current is None or current() is True)
+                        and binding is not None and binding is getattr(self,"agent_voice_binding",None)
+                        and epoch==getattr(self,"agent_voice_state_epoch",0)
+                        and (expected_epoch is None or expected_epoch==epoch)
+                        and ledger is getattr(self,"agent_voice_ledger",()))
+            if not valid():
+                return False
+            try:
+                advanced=advance_voice_history(ledger,revision,context)
+            except Rejected:
+                return False
+            # The pure helper is bounded, but another callback may revoke
+            # the scope or reenter cleanup before the value is assigned.
+            if not valid():
+                return False
+            self.agent_voice_ledger=advanced
+            self.agent_voice_history=(binding,context)
+            return True
 
     def _agent_voice_projection(self,binding):
         from .agent_voice_intent import VoiceTaskHistory
-        prior=self._agent_voice_prior(binding)
-        ledger=getattr(self,"agent_voice_ledger",())
-        if prior is not None and len(ledger)>1 and ledger[-1][1] is prior:
-            return VoiceTaskHistory(ledger)
-        return prior
+        with self._agent_voice_state_guard():
+            prior=self._agent_voice_prior(binding)
+            ledger=getattr(self,"agent_voice_ledger",())
+            if prior is not None and len(ledger)>1 and ledger[-1][1] is prior:
+                return VoiceTaskHistory(ledger)
+            return prior
+
+    def _append_agent_voice_context(self,pending,binding,gate):
+        with self._agent_voice_state_guard():
+            epoch=getattr(self,"agent_voice_state_epoch",0)
+            if (not self._agent_voice_current(pending,binding,gate)
+                    or epoch!=getattr(self,"agent_voice_state_epoch",0)
+                    or binding is not getattr(self,"agent_voice_binding",None)):
+                return False
+            self.agent_voice_context=(self.agent_voice_context+(pending[1].transcript,))[-4:]
+            return True
 
     def _accept_agent_voice_result(self,entry):
-        ticket,status,receipt=entry
-        pending,binding,gate=ticket
-        if (ticket is not getattr(self,"agent_voice_receipt_ticket",None)
-                or not self._agent_voice_current(pending,binding,gate)):
-            return False
-        self.agent_voice_receipt_ticket=None
-        from .agent_voice_intent import VoiceTaskContext
-        from .conversation_receipt import receipt_fields
-        from .local_receipt_speech import ReceiptSpeechStatus
-        from .live_guidance import LocalReceiptRequest
-        dto=pending[1]
-        fields=receipt_fields(receipt,status)
-        if fields is None:
-            previous=VoiceTaskContext(dto.transcript,"unverified")
-            message="The task ended without an independently verified result."
-            spoken=ReceiptSpeechStatus.FAILED
-        else:
-            previous=VoiceTaskContext(dto.transcript,status,receipt)
-            message=(f"Verified {fields['verified_steps']} operations"
-                     + (f"; last: {fields['last_verified_action']}." if fields['verified_steps'] else ".")
-                     + (" Independent requested goal verified." if fields['independently_verified_goal']
-                        else " Overall requested goal not independently verified."))
-            spoken=(ReceiptSpeechStatus.COMPLETED_VERIFIED if fields["independently_verified_goal"] else
-                    ReceiptSpeechStatus.VERIFIED_STEPS if fields["verified_steps"] else ReceiptSpeechStatus.FAILED)
-        if not self._record_agent_voice_context(binding,dto.revision,previous):
-            return False
-        self._display("idle",message)
-        self._remember(message)
-        lock=getattr(self,"local_receipt_lock",None)
-        if lock is not None:
-            with lock:
-                if (fields is not None and self._agent_voice_current(pending,binding,gate) and self._local_receipt_authorized()
-                        and not self.local_receipt_muted and dto.revision>self.local_receipt_last_revision):
-                    self._cancel_local_receipt()
-                    request=LocalReceiptRequest(dto.revision,spoken,threading.Event(),
-                        min(self.agent_voice_deadline,time.monotonic()+12.),status,receipt)
-                    self.local_receipt_last_revision=dto.revision
-                    self.local_receipt_active=request
-                    self.local_receipt_pending=request
-        return True
+        with self._agent_voice_state_guard():
+            ticket,status,receipt=entry
+            pending,binding,gate=ticket
+            if (ticket is not getattr(self,"agent_voice_receipt_ticket",None)
+                    or not self._agent_voice_current(pending,binding,gate)):
+                return False
+            self.agent_voice_receipt_ticket=None
+            from .agent_voice_intent import VoiceTaskContext
+            from .conversation_receipt import receipt_fields
+            from .local_receipt_speech import ReceiptSpeechStatus
+            from .live_guidance import LocalReceiptRequest
+            dto=pending[1]
+            fields=receipt_fields(receipt,status)
+            if fields is None:
+                previous=VoiceTaskContext(dto.transcript,"unverified")
+                message="The task ended without an independently verified result."
+                spoken=ReceiptSpeechStatus.FAILED
+            else:
+                previous=VoiceTaskContext(dto.transcript,status,receipt)
+                message=(f"Verified {fields['verified_steps']} operations"
+                         + (f"; last: {fields['last_verified_action']}." if fields['verified_steps'] else ".")
+                         + (" Independent requested goal verified." if fields['independently_verified_goal']
+                            else " Overall requested goal not independently verified."))
+                spoken=(ReceiptSpeechStatus.COMPLETED_VERIFIED if fields["independently_verified_goal"] else
+                        ReceiptSpeechStatus.VERIFIED_STEPS if fields["verified_steps"] else ReceiptSpeechStatus.FAILED)
+            current=lambda:self._agent_voice_current(pending,binding,gate)
+            epoch=getattr(self,"agent_voice_state_epoch",0)
+            if (not self._record_agent_voice_context(binding,dto.revision,previous,current=current,expected_epoch=epoch)
+                    or not current() or epoch!=getattr(self,"agent_voice_state_epoch",0)):
+                return False
+            self._display("idle",message)
+            self._remember(message)
+            lock=getattr(self,"local_receipt_lock",None)
+            if lock is not None:
+                with lock:
+                    if (fields is not None and self._agent_voice_current(pending,binding,gate) and self._local_receipt_authorized()
+                            and not self.local_receipt_muted and dto.revision>self.local_receipt_last_revision):
+                        self._cancel_local_receipt()
+                        request=LocalReceiptRequest(dto.revision,spoken,threading.Event(),
+                            min(self.agent_voice_deadline,time.monotonic()+12.),status,receipt)
+                        self.local_receipt_last_revision=dto.revision
+                        self.local_receipt_active=request
+                        self.local_receipt_pending=request
+            return True
+
 
     def _take_agent_voice_receipt(self,lease,binding,gate):
         with self.local_receipt_lock:
@@ -1036,7 +1079,7 @@ class ConcurrentDesktopController(DesktopController):
             return
         lease,dto,revision=pending
         if route.route=="conversation":
-            self.agent_voice_context=(self.agent_voice_context+(dto.transcript,))[-4:]
+            self._append_agent_voice_context(pending,binding,gate)
             return  # Live already speaks; no desktop prompt.
         if route.route!="desktop_task":
             self._display("paused","I could not distinguish a desktop task from conversation. Say your intended task again.")
@@ -1047,7 +1090,10 @@ class ConcurrentDesktopController(DesktopController):
             self._display("paused","Selected app review expired or changed. Refresh the exact app previews and repeat your request.")
             return
         panel=binding[0]
-        self.agent_voice_context=(self.agent_voice_context+(dto.transcript,))[-4:]
+        if not self._append_agent_voice_context(pending,binding,gate):
+            return
+        with self._agent_voice_state_guard():
+            review_epoch=getattr(self,"agent_voice_state_epoch",0)
         self.agent_voice_reviewing=True
         self.agent_voice_task_guard=current
         self.agent_voice_task_ticket=(pending,binding,gate)
@@ -1059,9 +1105,12 @@ class ConcurrentDesktopController(DesktopController):
             options={"expected_voice_revision":revision,"consent_guard":current}
             if prior is not None:
                 options["voice_context"]=self._agent_voice_projection(binding)
-            if panel.ask(**options) is True and self._agent_voice_current(pending,binding,gate):
-                if self._record_agent_voice_context(binding,dto.revision,VoiceTaskContext(dto.transcript,"pending")):
-                    self.agent_voice_receipt_ticket=self.agent_voice_task_ticket
+            if panel.ask(**options) is True:
+                with self._agent_voice_state_guard():
+                    same_turn=lambda:self._agent_voice_current(pending,binding,gate)
+                    if self._record_agent_voice_context(binding,dto.revision,VoiceTaskContext(dto.transcript,"pending"),
+                            current=same_turn,expected_epoch=review_epoch):
+                        self.agent_voice_receipt_ticket=self.agent_voice_task_ticket
         finally:
             self.agent_voice_task_guard=None
             self.agent_voice_task_ticket=None
