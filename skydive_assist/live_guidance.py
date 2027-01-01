@@ -176,13 +176,27 @@ class LocalReceiptRequest:
     status: ReceiptSpeechStatus
     cancel: threading.Event
     deadline: float
+    task_status: str | None = None
+    task_receipt: ConversationReceipt | None = None
+
+
+def _receipt_status_valid(request):
+    if type(request.status) is not ReceiptSpeechStatus:
+        return False
+    if request.task_status is None and request.task_receipt is None:
+        return request.status in {ReceiptSpeechStatus.VERIFIED_STEPS,ReceiptSpeechStatus.SAVED_VERIFIED,
+                                  ReceiptSpeechStatus.EXPLANATION_READY,ReceiptSpeechStatus.CLARIFICATION_NEEDED}
+    fields=receipt_fields(request.task_receipt,request.task_status)
+    if fields is None:
+        return False
+    expected=(ReceiptSpeechStatus.COMPLETED_VERIFIED if fields["independently_verified_goal"] else
+              ReceiptSpeechStatus.VERIFIED_STEPS if fields["verified_steps"] else ReceiptSpeechStatus.FAILED)
+    return request.status is expected
 
 
 def _receipt_current(request, gate, stop):
     return (type(request) is LocalReceiptRequest and type(request.revision) is int
-            and type(request.status) is ReceiptSpeechStatus
-            and request.status in {ReceiptSpeechStatus.VERIFIED_STEPS,ReceiptSpeechStatus.SAVED_VERIFIED,
-                                   ReceiptSpeechStatus.EXPLANATION_READY,ReceiptSpeechStatus.CLARIFICATION_NEEDED}
+            and _receipt_status_valid(request)
             and type(request.cancel) is threading.Event and not request.cancel.is_set()
             and type(request.deadline) is float and math.isfinite(request.deadline)
             and time.monotonic() < request.deadline and not stop.is_set()
@@ -209,6 +223,46 @@ class LiveTaskOutcome:
     receipt: ConversationReceipt | None = None
 
 
+class _ProviderReplyBoundary:
+    """Conservative Bidi output association for sealed local turns.
+
+    Gemini model audio has no local revision identifier. Never relabel
+    delayed output as a later command: overlapping unresolved turns are
+    ambiguous, so discard their provider PCM until terminal boundaries drain.
+    Local recognition and independently verified action/result lanes continue.
+    """
+    def __init__(self):
+        self.pending=0
+        self.revision=None
+        self.ambiguous=False
+        self.interrupted=False
+
+    def start(self,revision):
+        self.pending+=1
+        if self.pending==1:
+            self.revision=revision
+            self.ambiguous=False
+            self.interrupted=False
+        else:
+            self.ambiguous=True
+            self.revision=None
+        return not self.ambiguous
+
+    def current(self):
+        return self.revision if self.pending==1 and not self.ambiguous and not self.interrupted else None
+
+    def interrupt(self):
+        self.interrupted=True
+
+    def finish(self):
+        if self.pending:
+            self.pending-=1
+        if not self.pending:
+            self.revision=None
+            self.ambiguous=False
+            self.interrupted=False
+
+
 @dataclass
 class _Progress:
     setup: bool = False
@@ -222,6 +276,7 @@ class _Progress:
     transcript_at: float = 0.0
     reset_review_on_input: bool = False
     command_revision: int | None = None
+    provider_reply: _ProviderReplyBoundary = field(default_factory=_ProviderReplyBoundary)
 
 
 def _failure(category, stage, message):
@@ -548,21 +603,23 @@ class _Audio:
                 raise _failure("microphone_device", "audio",
                     "Microphone capture could not start. Check Windows microphone permission and input device.") from None
 
-    def enqueue(self, pcm):
+    def enqueue(self, pcm, *, expected_revision=None):
         if self.closed.is_set() or self.stop.is_set():
-            return
+            return False
         if len(pcm) % 2:
             raise Rejected("Live guidance received invalid audio.")
         with self.lock:
             revision = self._sync_output_locked()
             if self.command_turn is not None and self.command_turn.blocks_playback():
-                return
+                return False
             if self.command_turn is not None and self.command_turn.final_capture:
-                if revision is None or revision == self.local_revision:
-                    return
+                if (revision is None or revision == self.local_revision
+                        or expected_revision is not None and revision!=expected_revision):
+                    return False
             if len(self.output) + len(pcm) > MAX_PLAYBACK_BYTES:
                 raise Rejected("Voice playback queue overflowed. Restart guidance.")
             self.output.extend(pcm)
+            return True
 
     def clear_playback(self, *, provider_only=False):
         with self.lock:
@@ -806,6 +863,10 @@ async def _microphone(ws, audio, stop, progress, emit, user_event=None, command_
                 # reply-candidate revocation. Do not duplicate an onset at wire
                 # start; it could consume the still-valid scope reply offer.
                 progress.command_revision = None
+                if command_turn.final_capture:
+                    if not progress.provider_reply.start(event.revision):
+                        audio.clear_playback(provider_only=True)
+                        _emit(emit,"Overlapping provider replies muted; addressed local command recognition remains active.")
                 payload = {"realtimeInput": {"activityStart": {}}}
             elif event.kind == "end":
                 payload = {"realtimeInput": {"activityEnd": {}}}
@@ -1424,11 +1485,19 @@ async def _speaker(ws, audio, stop, emit, progress, user_event=None, task_lane=N
             _input_event(content, stop, progress, user_event, command_turn)
         if stop.is_set():
             break
+        final_mode=command_turn is not None and command_turn.final_capture
+        terminal=content.get("turnComplete") is True
         if content.get("interrupted"):
             audio.clear_playback(provider_only=True)
+            if final_mode:
+                progress.provider_reply.interrupt()
+                if terminal:
+                    progress.provider_reply.finish()
             continue
         turn = content.get("modelTurn")
         if not turn:
+            if final_mode and terminal:
+                progress.provider_reply.finish()
             continue
         if not isinstance(turn, dict) or not isinstance(turn.get("parts"), list):
             raise Rejected("Live guidance received invalid response.")
@@ -1450,10 +1519,17 @@ async def _speaker(ws, audio, stop, emit, progress, user_event=None, task_lane=N
             except (ValueError, TypeError, binascii.Error):
                 raise Rejected("Live guidance received invalid audio.") from None
             if pcm:
-                audio.enqueue(pcm)
-                if not progress.reply_received and not stop.is_set():
+                expected=progress.provider_reply.current() if final_mode else None
+                # Do not let a late reply cross a newly addressed turn. This
+                # final check under the output lock also closes UI-thread races.
+                accepted=False
+                if not final_mode or expected is not None:
+                    accepted=audio.enqueue(pcm,expected_revision=expected)
+                if accepted and not progress.reply_received and not stop.is_set():
                     progress.reply_received = True
                     _emit(emit, "Gemini voice reply received.")
+        if final_mode and terminal:
+            progress.provider_reply.finish()
 
 
 def _setup_profile(frame, user_event, task_lane=None, command_turn=None, hands_free_frames=False):

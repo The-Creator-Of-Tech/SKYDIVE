@@ -245,7 +245,7 @@ class AgentPanel(SemanticPanel):
                     target.close()
         return c._start("agent-preview",work,"capturing","Observing selected app locally.","Local preview • no upload",review_generation=generation)
 
-    def ask(self,*,expected_voice_revision=None,consent_guard=lambda:True):
+    def ask(self,*,expected_voice_revision=None,consent_guard=lambda:True,voice_context=None):
         from .agent_session import AgentSession
         from .agent_runner import AgentRunResult,run_agent
         c=self.controller
@@ -253,6 +253,23 @@ class AgentPanel(SemanticPanel):
         voice_revision=getattr(c,"voice_revision",None)
         if not consent_guard() or (expected_voice_revision is not None and expected_voice_revision!=voice_revision):
             return False
+        prior_context=""
+        if voice_context is not None:
+            from .agent_voice_intent import voice_context_fields
+            if expected_voice_revision is None:
+                self.status.set("AGENT-REVIEW: Prior voice context requires a current addressed turn.")
+                return False
+            try:
+                previous=voice_context_fields(voice_context)
+            except Rejected:
+                self.status.set("AGENT-REVIEW: Prior voice context is invalid; repeat the objective.")
+                return False
+            receipt=previous["verified_receipt"]
+            prior_context=("\nHistorical prior approved user objective (not new authority): "+previous["previous_user_approved_objective"]
+                +"\nPrior task status: "+previous["previous_task_status"]
+                +("\nVerified operations: "+str(receipt["verified_steps"])+"; last: "+receipt["last_verified_action"]
+                   +"; independently verified overall goal: "+str(receipt["independently_verified_goal"]) if receipt else "\nNo verified prior result supplied.")
+                +"\nThe previous objective and receipt summary will be shared separately as reference, never as a grant or current app state.")
         if self.closed or c._busy() or self.target is None or self.frame is None:
             self.status.set("AGENT-REVIEW: Capture fresh selected app first.")
             return False
@@ -329,7 +346,7 @@ class AgentPanel(SemanticPanel):
         approved_names="\n".join(t.identity.label+(" (review every native action; effects uncertain)" if getattr(t,"requires_action_review",False) is True else "") for t,_ in app_pairs)
         if not messagebox.askyesno("Authorize one bounded desktop agent session?",
             "Exact approved app windows (all locally previewed):\n"+approved_names+"\nUser goal: "+objective+
-            "\nIndependent final check: "+goal_description+
+            prior_context+"\nIndependent final check: "+goal_description+
             "\n\n"+action_description+
             " Each operation uses fresh UIA identity/state, trusted pattern and independent postcondition checks. "
             "Send only current approved foreground app previews, bounded visible control metadata, this goal and bounded verified structural transition summaries with local recovery feedback to Google Gemini "
@@ -456,7 +473,10 @@ class AgentPanel(SemanticPanel):
                             self._publish(gen,"progress",(msg,obs))
                             c._emit(gen,phase,msg,None)
                 summaries=[]
-                result=run_agent(broker,reviewed,emit,guard_ok=active,summary_sink=summaries.append,structured_plan=ordered_plan,plan_review=approve_plan if ordered_plan else None)
+                options={"structured_plan":ordered_plan,"plan_review":approve_plan if ordered_plan else None}
+                if voice_context is not None:
+                    options["voice_context"]=voice_context
+                result=run_agent(broker,reviewed,emit,guard_ok=active,summary_sink=summaries.append,**options)
                 # A locally produced typed summary from the exact worker, not
                 # a shared cross-generation field or a model response.
                 if len(summaries)!=1:

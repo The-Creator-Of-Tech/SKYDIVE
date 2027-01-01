@@ -12,7 +12,7 @@ class AgentRunResult:
     receipt: ConversationReceipt
 
 
-def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summary_sink=None,verified_receipt_sink=None,structured_plan=False,plan_review=None):
+def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summary_sink=None,verified_receipt_sink=None,structured_plan=False,plan_review=None,voice_context=None):
     """The caller owns an active native lane and explicit session consent.
 
     No deterministic task script or model-provided success flag. If an
@@ -34,6 +34,9 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
     def require():
         if not guard():
             raise Rejected("AGENT: Scope stopped or manual activity guard unavailable.")
+    if voice_context is not None:
+        from .agent_voice_intent import voice_context_fields
+        voice_context_fields(voice_context)
     if type(structured_plan) is not bool:
         raise Rejected("AGENT: Invalid local plan mode.")
     if structured_plan:
@@ -77,6 +80,8 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
                               allow_draft=broker.allow_draft,working_notes=broker.working_notes)
             if ledger is not None:
                 kwargs["plan_state"]=ledger.projection()
+            if voice_context is not None:
+                kwargs["voice_context"]=voice_context
             proposal=planner(broker.scope,current,**kwargs)
             require()
             if time.monotonic()-current.captured_at>MAX_AGE:
