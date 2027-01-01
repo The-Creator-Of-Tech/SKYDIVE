@@ -7,6 +7,7 @@ on:
       - windows-general-agent-development-20261230
       - windows-general-action-engine-20261230
       - feature/freefall-engine-integration
+      - feature/unified-desktop-agent
   pull_request:
   workflow_dispatch:
 permissions:

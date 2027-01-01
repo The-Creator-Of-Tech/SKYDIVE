@@ -24,7 +24,7 @@ class AgentPanel(SemanticPanel):
         self.window.title("Aero Workbench — scoped desktop task agent")
         self.window.geometry("860x860")
         self.window.minsize(720,700)
-        self.question.set("Navigate the selected application toward my goal.")
+        self.question.set("Describe what you want to achieve in the selected apps.")
         self.ask_button.configure(text="Review and start agent")
         self.marker_button.pack_forget()
         parent=self.marker_button.master
@@ -313,6 +313,9 @@ class AgentPanel(SemanticPanel):
             action_description+=" The planner may switch only between these exact pinned/current windows using normal verified Windows activation. "
         action_description+=f" Total shared budget: {budget} steps, {ttl} seconds."
         allow_draft=bool(hasattr(self,"draft_mode") and self.draft_mode.get())
+        ordered_plan=not edit_mode and not allow_draft
+        if ordered_plan:
+            action_description+=" The planner proposes an ordered goal-directed navigation plan, then binds each operation to fresh actual app controls. Necessary prerequisites may be added within the same scope, but pending operations cannot be silently discarded. Verified plan steps are reported separately from proof of the overall goal."
         if allow_draft:
             action_description+=" Permit bounded unverified model working notes within this approved app set and a local draft preview. Draft text is never native input until separately reviewed and authorized for a fresh blank editor or a new local workspace output."
         approved_names="\n".join(t.identity.label+(" (review every native action; effects uncertain)" if getattr(t,"requires_action_review",False) is True else "") for t,_ in app_pairs)
@@ -417,7 +420,7 @@ class AgentPanel(SemanticPanel):
                             self._publish(gen,"progress",(msg,obs))
                             c._emit(gen,phase,msg,None)
                 summaries=[]
-                result=run_agent(broker,reviewed,emit,guard_ok=active,summary_sink=summaries.append)
+                result=run_agent(broker,reviewed,emit,guard_ok=active,summary_sink=summaries.append,structured_plan=ordered_plan)
                 # A locally produced typed summary from the exact worker, not
                 # a shared cross-generation field or a model response.
                 if len(summaries)!=1:

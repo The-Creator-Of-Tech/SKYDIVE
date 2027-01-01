@@ -573,6 +573,84 @@ class OwnedNativeScrollTests(unittest.TestCase):
                     time.sleep(.015)
             return True
         self.assertIs(adapter.native._run_uia(work),True)
+        # Exercise the *same* ordered planner, ledger and PolicyBroker against
+        # the real test-owned Win32 listbox. Transport and PNG are synthetic;
+        # every action/control and both independent scroll readbacks are real.
+        # This is not installed-app, microphone or paid-provider acceptance.
+        import json
+        from io import BytesIO
+        from hashlib import sha256
+        from PIL import Image
+        from skydive_assist.agent_session import AgentSession,Observation,PolicyBroker
+        from skydive_assist.agent_planner import plan_step
+        from skydive_assist.agent_runner import run_agent
+        class OwnedTarget:
+            identity=SemanticWindow(hwnd,os.getpid(),1,sys.executable,name)
+            def __init__(self):self.positions=[];self.runtime=None
+            def _scope(self,uia,module,cancelled):
+                elem=uia.ElementFromHandle(box)
+                runtime=adapter.native._runtime(elem)
+                if self.runtime is None:self.runtime=runtime
+                geometry=adapter.native._geometry(hwnd)
+                bounds=adapter.native._bounds(elem,geometry)
+                def guard():
+                    if (cancelled() or stop.is_set() or win.GetForegroundWindow()!=hwnd
+                            or not win.IsWindow(box) or win.owner(box)!=os.getpid()
+                            or win.GetAncestor(box,2)!=hwnd or elem.CurrentNativeWindowHandle!=box
+                            or elem.CurrentProcessId!=os.getpid() or adapter.native._runtime(elem)!=self.runtime
+                            or adapter.native._geometry(hwnd)!=geometry or adapter.native._bounds(elem,geometry)!=bounds
+                            or elem.CurrentIsPassword):
+                        raise Rejected("Exact owned ordered-plan scroll scope changed.")
+                guard()
+                caps,_,_,v,h,_,_,patterns=adapter._capabilities(elem,module,"list",True)
+                if "scroll" not in caps or v is None or h is None:raise Rejected("Owned fixture scroll unavailable.")
+                return AgentControl(CID,"list","",bounds,("scroll",),scroll_vertical=v,scroll_horizontal=h),patterns,guard,geometry
+            def observe(self):
+                def capture(uia,module,cancelled):
+                    control,_,guard,geometry=self._scope(uia,module,cancelled);guard()
+                    w,h=geometry[2:]
+                    png=BytesIO();Image.new("RGB",(w,h),"white").save(png,format="PNG")
+                    pos=(win.send(box,0x018E),getscroll(box,0))
+                    return Observation(self.identity,secrets.token_hex(16),time.monotonic(),
+                        sha256(repr((control,pos)).encode()).hexdigest(),png.getvalue(),w,h,(control,))
+                return adapter.native._run_uia(capture)
+            def execute(self,action,observed,cancel):
+                def act(uia,module,cancelled):
+                    control,patterns,guard,_=self._scope(uia,module,cancelled)
+                    if control!=observed.controls[0]:raise Rejected("Owned fixture changed before actual dispatch.")
+                    axis=0 if action.direction=="down" else 1
+                    read=lambda:(win.send(box,0x018E),getscroll(box,0))
+                    before=read()
+                    adapter._perform(action,control,patterns,guard)
+                    deadline=time.monotonic()+1
+                    while time.monotonic()<deadline:
+                        guard();after=read()
+                        if after[axis]>before[axis]:
+                            self.positions.append((before,after));return True
+                        time.sleep(.015)
+                    raise Rejected("Owned fixture native scroll did not change position.")
+                if adapter.native._run_uia(act,cancel) is not True:raise Rejected("Owned fixture operation not verified.")
+        target=OwnedTarget()
+        review=target.observe()
+        scope=AgentSession(target.identity,"Inspect both directions in this test-owned list",1,time.monotonic(),
+                           max_actions=2,allowed_ops=("scroll",))
+        broker=PolicyBroker(scope,target,guard_ok=lambda:win.GetForegroundWindow()==hwnd and not stop.is_set())
+        stages=[dict(app_id="selected",kind="scroll",role="list",label="",direction=d) for d in ("down","right")]
+        transport_calls=[]
+        def transport(url,payload,key):
+            index=len(transport_calls);transport_calls.append(payload)
+            return {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps({
+                "remaining_plan":stages[index:],"action":{"kind":"scroll","control_id":CID,
+                    "direction":stages[index]["direction"],"amount":1,"expected":"scroll_changed","text":""}})}]}}]}
+        receipts=[]
+        with patch.dict("os.environ",{"GEMINI_API_KEY":"synthetic-fixture-only"}):
+            self.assertFalse(run_agent(broker,review,Mock(),planner=lambda *a,**kw:plan_step(
+                *a,transport=transport,**kw),structured_plan=True,summary_sink=receipts.append))
+        self.assertEqual(len(transport_calls),2);self.assertEqual(len(target.positions),2)
+        self.assertEqual(receipts[0].verified_steps,2)
+        self.assertFalse(receipts[0].independently_verified_goal)
+        self.assertGreater(target.positions[0][1][0],target.positions[0][0][0])
+        self.assertGreater(target.positions[1][1][1],target.positions[1][0][1])
         close();self.assertFalse(thread.is_alive());self.assertFalse(win.IsWindow(hwnd))
 
 

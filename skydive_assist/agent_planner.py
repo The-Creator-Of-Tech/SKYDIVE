@@ -44,6 +44,27 @@ cannot prove objective completion: only independent verified native receipts or
 explicit observable goal do so. Otherwise ask the user to review result. JSON only.
 """
 
+
+ORDERED_PLAN_SYSTEM = """
+In ordered-plan mode, return {"remaining_plan":[...],"action":{...}}. Every
+stage has exactly app_id, kind, role, label, direction. Plan 1–12 scoped routine
+semantic operations, including explicit switches with role/label/direction
+empty and app_id set to an inactive approved app grant. A single-app plan uses
+app_id 'selected'. Each native stage must use one approved app operation, role
+and exact visible control label (possibly empty; must be unique in its role),
+and a direction only for scroll. Later controls can be hypotheses; actual
+action uses only fresh observed control ID and must implement FIRST stage.
+Operations and apps are bounded by ordered_plan_state.approved_operations.
+After a verified step the locally retained pending suffix is immutable. Repeat
+it exactly; only if a necessary prerequisite is now revealed, prepend at most
+two new stages without replacing, reordering or discarding any pending stage.
+Never repeat a verified stage or invent native capabilities. If an action is
+unavailable, ambiguous or blocked, return guide/done with unchanged remaining
+plan and a review message rather than make up a substitute. No note/draft/edit
+in this mode. Local receipts, not your plan, prove actual effects. A verified
+plan does not alone prove the entire natural-language objective was fulfilled.
+"""
+
 def _plain(text,limit,*,empty=False):
     return type(text) is str and len(text)<=limit and (empty or bool(text.strip())) and all(c.isprintable() for c in text)
 
@@ -81,7 +102,7 @@ def _parse(output,frame,permitted=None,app_choices=(),active_app=None,allow_draf
     return proposal
 
 def plan_step(scope,frame,*,remote_consent=False,progress=(),guard_ok=lambda:True,transport=request_json,
-              app_choices=(),active_app=None,remaining_actions=None,allow_draft=False,working_notes=(),feedback=()):
+              app_choices=(),active_app=None,remaining_actions=None,allow_draft=False,working_notes=(),feedback=(),plan_state=None):
     from .agent_session import AgentSession,Observation,validate_scope,validate_observation,permitted_actions,validate_action,EXPECTED
     from .freefall_context import validate_projection
     if remote_consent is not True or type(scope) is not AgentSession or type(frame) is not Observation:
@@ -118,14 +139,30 @@ def plan_step(scope,frame,*,remote_consent=False,progress=(),guard_ok=lambda:Tru
             "local_recovery_feedback":list(feedback),
             "local_literal_authorized":bool(scope.literal_text),"review_every_native_action":scope.review_all_actions,
             "independent_goal":None if scope.goal is None else {"control_id":scope.goal.control_id,"field":scope.goal.field,"value":scope.goal.value}}
-    payload={"systemInstruction":{"parts":[{"text":SYSTEM}]},
+    action_schema={"type":"OBJECT","required":["kind","control_id","direction","amount","expected","text"],
+        "properties":{"kind":{"type":"STRING","enum":list(EXPECTED)+["switch","guide","done"]+(["note","draft"] if allow_draft else [])},
+            "control_id":{"type":"STRING"},"direction":{"type":"STRING"},"amount":{"type":"INTEGER"},
+            "expected":{"type":"STRING"},"text":{"type":"STRING"}}}
+    schema=action_schema
+    system=SYSTEM
+    if plan_state is not None:
+        from .agent_plan import PLAN_OPS, MAX_PLAN_STAGES
+        if allow_draft or scope.literal_text is not None or type(plan_state) is not dict:
+            raise Rejected("AGENT-PLAN: Ordered plans cannot grant draft or literal input.")
+        detail["ordered_plan_state"]=plan_state
+        system+=ORDERED_PLAN_SYSTEM
+        action_schema["properties"]["kind"]["enum"]=sorted(PLAN_OPS)+["switch","guide","done"]
+        schema={"type":"OBJECT","required":["remaining_plan","action"],
+                "properties":{"remaining_plan":{"type":"ARRAY","maxItems":MAX_PLAN_STAGES,
+                    "items":{"type":"OBJECT","required":["app_id","kind","role","label","direction"],
+                        "properties":{"app_id":{"type":"STRING"},"kind":{"type":"STRING","enum":sorted(PLAN_OPS)+["switch"]},
+                            "role":{"type":"STRING"},"label":{"type":"STRING"},"direction":{"type":"STRING"}}}},
+                    "action":action_schema}}
+    payload={"systemInstruction":{"parts":[{"text":system}]},
              "contents":[{"role":"user","parts":[{"text":json.dumps(detail,ensure_ascii=False)},
                  {"inlineData":{"mimeType":"image/png","data":base64.b64encode(frame.png).decode("ascii")}}]}],
-             "generationConfig":{"responseMimeType":"application/json","candidateCount":1,"maxOutputTokens":2048,
-                 "responseSchema":{"type":"OBJECT","required":["kind","control_id","direction","amount","expected","text"],
-                    "properties":{"kind":{"type":"STRING","enum":list(EXPECTED)+["switch","guide","done"]+(["note","draft"] if allow_draft else [])},
-                        "control_id":{"type":"STRING"},"direction":{"type":"STRING"},"amount":{"type":"INTEGER"},
-                        "expected":{"type":"STRING"},"text":{"type":"STRING"}}}}}
+             "generationConfig":{"responseMimeType":"application/json","candidateCount":1,"maxOutputTokens":4096 if plan_state is not None else 2048,
+                 "responseSchema":schema}}
     if not guard_ok():
         raise Rejected("AGENT-PLAN: Scope stopped before provider dispatch.")
     validate_scope(scope)
@@ -141,10 +178,22 @@ def plan_step(scope,frame,*,remote_consent=False,progress=(),guard_ok=lambda:Tru
         output="".join(p["text"] for p in candidates[0]["content"]["parts"] if not p.get("thought",False))
     except (KeyError,TypeError,ValueError,IndexError,AttributeError):
         raise Rejected("AGENT-PLAN: Provider response incomplete or blocked.") from None
+    stages=None
+    if plan_state is not None:
+        from .agent_plan import decode_stages, PlannedAction
+        try:
+            obj=json.loads(output,object_pairs_hook=_unique_object)
+            if type(obj) is not dict or set(obj)!={"remaining_plan","action"}:
+                raise ValueError
+            stages=decode_stages(obj["remaining_plan"])
+            output=json.dumps(obj["action"],ensure_ascii=False)
+        except (TypeError,ValueError):
+            raise Rejected("AGENT-PLAN: Invalid ordered plan response.") from None
     proposal=_parse(output,frame,permitted,app_choices,active_app,allow_draft)
-    if proposal.kind in {"switch","note","draft"}:
-        return proposal
-    if proposal.kind not in ("done","guide") and proposal.kind not in scope.allowed_ops:
-        raise Rejected("AGENT-PLAN: Operation outside session grant.")
-    validate_action(proposal,scope,frame)
+    if proposal.kind not in {"switch","note","draft"}:
+        if proposal.kind not in ("done","guide") and proposal.kind not in scope.allowed_ops:
+            raise Rejected("AGENT-PLAN: Operation outside session grant.")
+        validate_action(proposal,scope,frame)
+    if stages is not None:
+        return PlannedAction(stages,proposal)
     return proposal

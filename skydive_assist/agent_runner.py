@@ -12,7 +12,7 @@ class AgentRunResult:
     receipt: ConversationReceipt
 
 
-def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summary_sink=None,verified_receipt_sink=None):
+def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summary_sink=None,verified_receipt_sink=None,structured_plan=False):
     """The caller owns an active native lane and explicit session consent.
 
     No deterministic task script or model-provided success flag. If an
@@ -34,6 +34,16 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
     def require():
         if not guard():
             raise Rejected("AGENT: Scope stopped or manual activity guard unavailable.")
+    if type(structured_plan) is not bool:
+        raise Rejected("AGENT: Invalid local plan mode.")
+    if structured_plan:
+        from .agent_plan import PlanLedger
+        if broker.scope.literal_text is not None or (multi and broker.allow_draft):
+            raise Rejected("AGENT: Ordered navigation plan cannot grant literal editing or draft authority.")
+        ledger=PlanLedger(broker.plan_grants if multi else {"selected":broker.scope.allowed_ops},
+                          broker.scope.max_actions)
+    else:
+        ledger=None
     epoch=broker.scope.epoch
     ids=tuple(item["id"] for item in broker.app_choices) if multi else ("selected",)
     history=EvidenceContext(epoch,ids,deadline=broker.scope.authorized_at+broker.scope.ttl_seconds)
@@ -59,6 +69,8 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
             if multi:
                 kwargs.update(app_choices=broker.app_choices,active_app=broker.active_grant,remaining_actions=broker.remaining_actions,
                               allow_draft=broker.allow_draft,working_notes=broker.working_notes)
+            if ledger is not None:
+                kwargs["plan_state"]=ledger.projection()
             proposal=planner(broker.scope,current,**kwargs)
             require()
             if time.monotonic()-current.captured_at>MAX_AGE:
@@ -69,6 +81,11 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
                 current=broker.observe()
                 emit("capturing","Observation expired while planning; reobserving, no operation sent.",current)
                 continue
+            if ledger is not None:
+                proposal=ledger.admit(proposal,broker.scope,current,broker.active_grant if multi else "selected",
+                                      broker.remaining_actions if multi else broker.scope.max_actions-spent)
+                if proposal.kind not in ("done","guide"):
+                    emit("thinking",f"Scoped plan: {ledger.verified} verified, {len(ledger.pending)} pending.",current)
             if type(proposal) is not NextAction:
                 raise Rejected("AGENT: Planner returned invalid action type.")
             emit("acting","Reobserving and independently checking proposed operation.",None)
@@ -122,6 +139,8 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
                 if verified_receipt_sink(before,receipt) is not True:
                     raise Rejected("AGENT: Local selected-app receipt was not independently retained.")
                 require()
+            if ledger is not None:
+                ledger.record(receipt,broker.active_grant if multi else "selected")
             verified_steps+=1
             last_action=proposal.kind
             label=("Observed app-state transition (no native input): " if proposal.kind=="wait" else
@@ -143,6 +162,10 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
                 require()
                 history.feedback("cycle_review",epoch=epoch)
                 emit("paused",decision.reason or "Verified state cycle detected; review before another operation.",current)
+                return False
+            if ledger is not None and ledger.exhausted:
+                require()
+                emit("paused",f"All {ledger.verified} planned operations independently verified. Review whether the requested objective is fully achieved.",current)
                 return False
             if receipt.action_count>=broker.scope.max_actions:
                 emit("paused","Bounded session used all steps; verified actions recorded. Review result.",current)

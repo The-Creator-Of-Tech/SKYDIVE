@@ -139,6 +139,11 @@ class AgentTaskRouter:
     @property
     def working_notes(self): return tuple(dict(note) for note in self._notes)
     @property
+    def plan_grants(self):
+        """Local approved operation set per opaque reviewed app grant."""
+        return {gid: grant.scope.allowed_ops for gid,grant in self._grants.items()}
+
+    @property
     def app_choices(self):
         return tuple({"id":gid,"label":grant.scope.identity.label,
                       "active":gid==self._active,
