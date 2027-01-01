@@ -620,6 +620,56 @@ def _browser_app_words(browser_engine):
     return (("edge","microsoft edge","एज","माइक्रोसॉफ्ट एज") if browser_engine=="edge" else ("chrome","google chrome","क्रोम"))+generic
 
 
+def _explicit_browser_engines(text):
+    """Local routing qualifiers, not a browser-topic keyword blacklist.
+
+    An explicitly requested engine in a command clause (including Hinglish
+    location grammar) cannot disappear in model canonicalization. An ordinary
+    public topic such as `Search for Chrome extensions` contains no engine
+    qualifier. Ambiguous multi-engine routing is intentionally not resolved.
+    """
+    if type(text) is not str:return frozenset()
+    heard=_norm(_addressed_text(text))
+    brands={"chrome":r"(?:google\s+)?chrome(?:\s+browser)?|क्रोम|गूगल\s+क्रोम",
+            "edge":r"(?:microsoft\s+|ms\s+)?edge(?:\s+browser)?|(?:माइक्रोसॉफ्ट\s+)?एज",
+            "brave":r"brave(?:\s+browser)?|ब्रेव",
+            "firefox":r"(?:mozilla\s+)?firefox(?:\s+browser)?|फायरफॉक्स",
+            "opera":r"opera(?:\s+(?:gx|browser))?|ओपेरा",
+            "vivaldi":r"vivaldi(?:\s+browser)?|विवाल्डी",
+            "safari":r"(?:apple\s+)?safari(?:\s+browser)?|सफारी",
+            "chromium":r"chromium(?:\s+browser)?|क्रोमियम",
+            "arc":r"arc\s+browser",
+            "tor":r"tor\s+browser",
+            "duckduckgo":r"duckduckgo\s+browser"}
+    action=r"(?:search|find|google|research|browse|look\s+(?:up|for)|open|click|summarize|explain|खोजो|खोज|सर्च|ढूंढो|ढूँढो|खोलो|dhundo|dhundho|khojo|khoj)"
+    clause=r"(?:^|[;,.:!?]\s*|\b(?:and(?:\s+then)?|then|aur|phir|और|फिर)\s+)"
+    politeness=r"(?:(?:please|kindly|now|ab|actually|कृपया|अब)\s+)*(?:(?:could|can|would|will)\s+you\s+(?:please\s+)?|i\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+|(?:mujhe|mere\s+liye)\s+)?"
+    found=set()
+    for engine,aliases in brands.items():
+        # Explicit application verbs, in either order. Clause anchoring
+        # avoids interpreting 'search how to open Chrome' as a launch.
+        name=r"(?<!\w)(?:"+aliases+r")(?=$|[\s.,!?;:])"
+        lead=clause+politeness+r"(?:open|launch|start|use|switch\s+to|return\s+to|go\s+back\s+to)\s+(?:(?:the|my|our)\s+)?"+name
+        after=name+r"\s+(?:kholo|khol\s+do|open\s+karo|switch\s+karo|wapas\s+jao|waapas\s+jao|खोलो|खोल\s+दो|वापस\s+जाओ)(?=$|[\s.,!?;:])"
+        # English explicit location phrase attached to an operation, e.g.
+        # Search Python on Chrome; Hinglish 'Chrome mein Python search karo'.
+        location=r"(?:\b"+action+r"\b.{0,350}?\b(?:on|in|using|via|through|with)\s+(?:(?:the|my|our)\s+)?"+name+r"|"+name+r"\s+(?:mein|me|main|par|pe|में|पर|पे)\s+.{0,350}?"+action+r"(?=$|[\s.,!?;:])|"+clause+politeness+r"(?:using|via|through|in|on)\s+(?:(?:the|my|our)\s+)?"+name+r".{0,350}?"+action+r"(?=$|[\s.,!?;:]))"
+        direct_prefix=clause+politeness+name+r"\s+(?:search|find|google|look\s+(?:for|up)|सर्च|खोजो|khojo)(?=$|[\s.,!?;:])"
+        if any(re.search(pattern,heard) for pattern in (lead,after,location,direct_prefix)):found.add(engine)
+    if found:
+        # Explicit alternatives do not silently choose one of two engines.
+        names=r"(?:"+"|".join("(?:"+a+")" for a in brands.values())+r")"
+        for engine,aliases in brands.items():
+            pair=r"(?<!\w)(?:(?:"+aliases+r")\s+(?:or|and|ya|या|aur|और)\s+"+names+r"|"+names+r"\s+(?:or|and|ya|या|aur|और)\s+(?:"+aliases+r"))(?=$|[\s.,!?;:])"
+            if re.search(pair,heard):found.add(engine)
+    return frozenset(found)
+
+
+def _browser_engine_compatible(text,browser_engine):
+    requested=_explicit_browser_engines(text)
+    return not requested or requested==frozenset((browser_engine,))
+
+
 def _direct_app_request(text,browser_engine="chrome"):
     """Whole explicit app launch/focus request, fixed reusable app identities."""
     value=_norm(_addressed_text(text)).strip(" .!")
@@ -1262,6 +1312,7 @@ class UnifiedSessionAuthority:
         interpreted=_addressed_text(transcript)
         app,mode=_direct_app_request(interpreted,browser.browser_engine)
         if (self._active!="selected" or "chrome" not in browser.approved_apps or
+                not _browser_engine_compatible(interpreted,browser.browser_engine) or
                 _private_text(transcript) or "?" in transcript or _indirect(interpreted) or
                 (query is not None and not _imperative(interpreted)) or
                 ((app!="chrome" or mode not in ("open","switch") or
@@ -1293,7 +1344,7 @@ class UnifiedSessionAuthority:
     def _reserve_compound_route(self,transcript,voice_revision,command_revision,*,voice_current,compound):
         self._admit_switch_turn(transcript,voice_revision,command_revision,voice_current)
         browser=self._lanes["browser"]
-        if self._active!="selected" or _compound_request(transcript)!=compound or not browser.allow_compound_research or browser._save_used or (compound[3] and not browser.allow_compound_comparison) or (_subject_criteria(transcript) and not browser.allow_subject_comparison):
+        if self._active!="selected" or not _browser_engine_compatible(transcript,browser.browser_engine) or _compound_request(transcript)!=compound or not browser.allow_compound_research or browser._save_used or (compound[3] and not browser.allow_compound_comparison) or (_subject_criteria(transcript) and not browser.allow_subject_comparison):
             raise Rejected("No exact separately consented compound public research route.")
         required=3*compound[1]+(2 if browser._identities.get("chrome") else 3)+int(compound[3])
         if self.remaining_actions<required:raise Rejected("Not enough global actions for routed compound research and verified output.")
@@ -1350,6 +1401,10 @@ class UnifiedSessionAuthority:
                 raise Rejected("Unified scope has no wake-free follow-up authority.")
             interpreted=_addressed_text(transcript) if type(transcript) is str else ""
             normalized=_norm(interpreted)
+            browser_scope=self._lanes.get("browser")
+            if not _browser_engine_compatible(interpreted,browser_scope.browser_engine if browser_scope is not None else None):
+                self._admit_switch_turn(transcript,voice_revision,command_revision,voice_current)
+                raise Rejected("Explicit browser engine differs from or is ambiguous under the selected engine grant; no fallback or launch.")
             compound=_compound_request(interpreted)
             if compound is not None:
                 if self.active_lane=="selected":
@@ -2613,7 +2668,7 @@ class ControlSession:
             selected=self.selected_structural
             kinds=(selected_sequence_kinds(commands,self.selected_summary_aliases,self.active_selected_alias,allow_compare=self.allow_retained_comparison)
                    if selected and self.paired_selected and self.selected_structural_direct_save else sequence_kinds(commands))
-            if (kinds is None or (selected and (not self.paired_selected or not self.selected_structural_direct_save)) or
+            if (kinds is None or not all(_browser_engine_compatible(command,self.browser_engine if not selected else None) for command in commands) or (selected and (not self.paired_selected or not self.selected_structural_direct_save)) or
                     (not selected and (getattr(self,"_authority",None) is not None or "chrome" not in self.approved_apps)) or
                     (not selected and kinds is not None and any(kind=="open_chrome" and _direct_app_request(command,self.browser_engine)!=("chrome","open") for command,kind in zip(commands,kinds))) or
                     not self._live() or self._commands>=self.max_commands or type(voice_revision) is not int or voice_revision<=self._last_voice or
@@ -2805,6 +2860,8 @@ class ControlSession:
             except Exception:
                 valid=False
             interpreted=_addressed_text(transcript)
+            if not _browser_engine_compatible(interpreted,self.browser_engine if "chrome" in self.approved_apps else None):
+                raise Rejected("Explicit browser engine differs from or is ambiguous under the selected engine grant; no fallback or launch.")
             compound=_compound_request(interpreted)
             if compound is not None:
                 topic,count,leaf,compare=compound

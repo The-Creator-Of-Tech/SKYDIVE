@@ -14,7 +14,7 @@ import unicodedata
 
 from .control_session import (
     _addressed_text, _private_text, _public_query, _compound_request,
-    _validated_filename, _direct_search_query, _direct_app_request,
+    _validated_filename, _direct_search_query, _direct_app_request, _explicit_browser_engines,
     _read_only_request, _reference_request, _teaching_request,
     _back_request, _rank_request, _selected_switch_request,
     _direct_named_summary, _named_summary, _selected_summary_request,
@@ -815,17 +815,14 @@ def _decode(response,caps,*,previous=None,transcript="",context=(),strict_schema
                 source_counts=_source_counts(transcript)
                 if source_counts and (type(step["count"]) is not int or source_counts!={step["count"]}):raise ValueError
             candidate=SemanticStep(step["kind"],step["argument"],step["count"],step["compare"],criteria,requirements,target,recommendations)
-            if candidate.kind in ("open_app","switch_app") and candidate.argument in ("chrome","edge"):
-                # Model interpretation cannot substitute another engine for
-                # a deliberately named app. A search topic may merely mention
-                # a browser, so bind only explicit open/switch expressions.
-                heard=_norm(transcript)
-                named=set()
-                for engine,words in (("chrome",r"(?:google\s+)?chrome|क्रोम"),("edge",r"(?:microsoft\s+)?edge|एज"),("brave",r"brave(?:\s+browser)?|ब्रेव")):
-                    if (re.search(r"\b(?:open|launch|start|switch to|return to|go back to)\s+(?:the\s+)?(?:"+words+r")(?:\b|\s)",heard)
-                            or re.search(r"(?:\b|\s)(?:"+words+r")\s+(?:kholo|khol do|open karo|switch karo|wapas jao|खोलो|खोल दो)",heard)):
-                        named.add(engine)
-                if named and named!={candidate.argument}:raise ValueError
+            # Browser qualifier binds the real scope even if the proposed
+            # step silently omits an app launch; never let canonicalization
+            # erase an explicitly named different engine.
+            named=_explicit_browser_engines(transcript)
+            offered=frozenset(caps.apps)&{"chrome","edge"}
+            if named and (named!=offered or (candidate.kind in ("open_app","switch_app") and
+                    candidate.argument in ("chrome","edge") and named!={candidate.argument})):
+                raise ValueError
             # Current schema requires an explicit typed-list field. Older
             # proposal fixtures may omit it; preserve their reviewed legacy
             # compatibility while refusing partial modern typed predicates.
@@ -879,6 +876,9 @@ def propose_semantic_intent(transcript,capabilities,*,context=(),pending=None,re
     if (remote_consent is not True or not _caps_ok(capabilities) or not _plain(transcript,1000) or
             type(context) is not tuple or len(context)>6 or not all(_plain(x,350) for x in context) or not _pending_valid(pending)):
         raise Rejected("Explicit semantic text consent and a non-private bounded utterance are required.")
+    named=_explicit_browser_engines(transcript)
+    if named and named!=(frozenset(capabilities.apps)&{"chrome","edge"}):
+        raise Rejected("Explicit browser engine differs from or is ambiguous under the selected grant; no fallback or model canonicalization.")
     guard()
     key=os.environ.get("GEMINI_API_KEY")
     if not key or not key.isascii() or len(key)>512 or any(c.isspace() or not c.isprintable() for c in key):

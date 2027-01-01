@@ -105,6 +105,57 @@ class EdgeBoundaryTests(unittest.TestCase):
             self.assertIn(engine,capabilities_for(scope).apps)
             self.assertNotIn("chrome" if engine=="edge" else "edge",capabilities_for(scope).apps)
 
+    def test_wrong_engine_compound_and_routing_qualifier_not_silently_substituted(self):
+        from skydive_assist.control_session import UnifiedSessionAuthority
+        wrong=("Open Chrome and search Python","Search Python on Chrome","Chrome mein Python search karo",
+            "Open Brave and search Python","Research Python on Brave and save summary directly as report.txt",
+            "Chrome में Python सर्च करो","Use Chrome or Edge to search Python","Search Python on Chrome and Edge",
+            "Could you open Chrome and search Python","I want you to open Chrome and search Python",
+            "Can you use Chrome to search Python","In Google Chrome look for Python","Chrome pe Python ka tutorial khojo",
+            "Open Firefox and search Python","Use Safari to search Python","Search Python using Opera",
+            "Vivaldi mein Python search karo","Open Tor Browser and search Python","Chrome search Python","Open my Firefox browser and search Python")
+        for utterance in wrong:
+            with self.subTest(utterance=utterance):
+                scope=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com",),allow_provider_frames=True,browser_engine="edge")
+                with self.assertRaises(Rejected):scope.begin_command(utterance,1,1,voice_current=lambda:True)
+                self.assertEqual(scope.receipts,());self.assertEqual(scope.remaining_actions,scope.max_actions)
+                scope.close()
+                # Unified route must refuse BEFORE reserving lane activation.
+                authority=UnifiedSessionAuthority(authorized=True)
+                browser=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com",),allow_provider_frames=True,browser_engine="edge",authority=authority,lane="browser")
+                selected=ControlSession(authorized=True,approved_apps=(),approved_hosts=(),allow_provider_frames=True,selected_structural=True,authority=authority,lane="selected")
+                authority.arm(initial_lane="selected");budget=authority.remaining_actions
+                with self.assertRaises(Rejected):authority.begin_command(utterance,1,1,voice_current=lambda:True)
+                self.assertEqual(authority.active_lane,"selected");self.assertEqual(authority.remaining_actions,budget)
+                authority.close()
+        for utterance in ("Search for Chrome extensions","Search how to open Chrome","Search for differences between Edge and Chrome","Search for Firefox extensions","Search for Opera browser alternatives"):
+            scope=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com",),allow_provider_frames=True,browser_engine="edge")
+            command=scope.begin_command(utterance,1,1,voice_current=lambda:True)
+            self.assertIsNotNone(scope.authorize(command,"launch","chrome"));scope.close()
+
+    def test_sequence_mismatch_refused_before_any_step_and_topic_preserved(self):
+        scope=ControlSession(authorized=True,approved_apps=("chrome",),approved_hosts=("www.google.com",),allow_provider_frames=True,browser_engine="edge")
+        with self.assertRaises(Rejected):scope.begin_reviewed_sequence(("Search for Python on Chrome","Summarize this screen"),1,1,voice_current=lambda:True)
+        self.assertEqual(scope.receipts,())
+        scope.begin_reviewed_sequence(("Search for Chrome extensions","Summarize this screen"),2,2,voice_current=lambda:True)
+        scope.close()
+
+    def test_semantic_search_cannot_drop_explicit_wrong_engine(self):
+        from skydive_assist.semantic_intent import SemanticCapabilities,propose_semantic_intent,canonical_command
+        from tests.test_semantic_intent import response,ready,step
+        caps=SemanticCapabilities(("search","open_app"),("edge",))
+        for utterance in ("Open Chrome and search Python","Search Python on Chrome","Chrome mein Python search karo","Open Brave and search Python","Use Chrome or Edge to search Python","Could you open Chrome and search Python",
+                          "Can you use Firefox to search Python","Chrome pe Python ka tutorial khojo","In Google Chrome look for Python"):
+            transport=Mock(return_value=response(ready(step("search","Python"))))
+            with self.subTest(utterance=utterance),patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-only"}),self.assertRaises(Rejected):
+                propose_semantic_intent(utterance,caps,remote_consent=True,guard_ok=lambda:True,transport=transport)
+            transport.assert_not_called()
+        for utterance,query in (("Search for Chrome extensions","Chrome extensions"),("Search Python on Edge","Python")):
+            transport=Mock(return_value=response(ready(step("search",query))))
+            with patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-only"}):
+                plan=propose_semantic_intent(utterance,caps,remote_consent=True,guard_ok=lambda:True,transport=transport)
+            self.assertEqual(canonical_command(plan,caps),"Search for "+query)
+
     def test_edge_selected_choices_explicit(self):
         opts=dict(output_path=None,ttl="120",commands="8",actions="24",voice=True,frames=True,
             chrome=True,notepad=False,hosts="www.google.com")
