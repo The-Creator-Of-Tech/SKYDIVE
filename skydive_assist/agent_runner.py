@@ -12,7 +12,7 @@ class AgentRunResult:
     receipt: ConversationReceipt
 
 
-def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summary_sink=None,verified_receipt_sink=None,structured_plan=False,plan_review=None,voice_context=None):
+def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summary_sink=None,verified_receipt_sink=None,structured_plan=False,plan_review=None,voice_context=None,fast_path=True):
     """The caller owns an active native lane and explicit session consent.
 
     No deterministic task script or model-provided success flag. If an
@@ -37,7 +37,7 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
     if voice_context is not None:
         from .agent_voice_intent import voice_context_fields
         voice_context_fields(voice_context)
-    if type(structured_plan) is not bool:
+    if type(structured_plan) is not bool or type(fast_path) is not bool:
         raise Rejected("AGENT: Invalid local plan mode.")
     if structured_plan:
         from .agent_plan import PlanLedger,has_negative_constraint,requires_plan_review
@@ -53,6 +53,8 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
                           broker.scope.max_actions)
     else:
         ledger=None
+    from .agent_fast_path import ApprovedFastPath
+    approved_fast=None
     epoch=broker.scope.epoch
     ids=tuple(item["id"] for item in broker.app_choices) if multi else ("selected",)
     history=EvidenceContext(epoch,ids,deadline=broker.scope.authorized_at+broker.scope.ttl_seconds)
@@ -71,20 +73,28 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
             require()
             if time.monotonic()-broker.scope.authorized_at>broker.scope.ttl_seconds:
                 raise Rejected("AGENT: Session time elapsed.")
-            emit("thinking","Planning one semantic operation on the reviewed app.",current)
-            progress,feedback=history.snapshot(epoch=epoch)
-            kwargs={"remote_consent":True,"progress":progress,"feedback":feedback,"guard_ok":guard,
-                    "remaining_actions":broker.remaining_actions if multi else broker.scope.max_actions-spent}
-            if multi:
-                kwargs.update(app_choices=broker.app_choices,active_app=broker.active_grant,remaining_actions=broker.remaining_actions,
-                              allow_draft=broker.allow_draft,working_notes=broker.working_notes)
-            if ledger is not None:
-                kwargs["plan_state"]=ledger.projection()
-            if voice_context is not None:
-                kwargs["voice_context"]=voice_context
-            proposal=planner(broker.scope,current,**kwargs)
+            active=broker.active_grant if multi else "selected"
+            remaining=broker.remaining_actions if multi else broker.scope.max_actions-spent
+            proposal=(approved_fast.propose(ledger.pending,broker.scope,current,active,remaining)
+                      if fast_path and approved_fast is not None and ledger is not None else None)
+            if proposal is None:
+                emit("thinking","Planning one semantic operation on the reviewed app.",current)
+                progress,feedback=history.snapshot(epoch=epoch)
+                kwargs={"remote_consent":True,"progress":progress,"feedback":feedback,"guard_ok":guard,
+                        "remaining_actions":remaining}
+                if multi:
+                    kwargs.update(app_choices=broker.app_choices,active_app=broker.active_grant,remaining_actions=broker.remaining_actions,
+                                  allow_draft=broker.allow_draft,working_notes=broker.working_notes)
+                if ledger is not None:
+                    kwargs["plan_state"]=ledger.projection()
+                if voice_context is not None:
+                    kwargs["voice_context"]=voice_context
+                proposal=planner(broker.scope,current,**kwargs)
+            else:
+                emit("thinking","Binding an exact previously approved routine stage to the fresh verified control.",current)
             require()
             if time.monotonic()-current.captured_at>MAX_AGE:
+                approved_fast=None
                 stale+=1
                 if stale>2:
                     raise Rejected("AGENT: Provider response arrived after observation expiry repeatedly; no action sent.")
@@ -110,6 +120,13 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
                         if not same_observation(current,fresh) or current.png!=fresh.png:
                             raise Rejected("AGENT-PLAN: App changed during local plan review; no operation sent.")
                         current=fresh
+                        if fast_path:
+                            approved_fast=ApprovedFastPath.pin(ledger.pending,broker.scope,current,
+                                                              broker.active_grant if multi else "selected")
+                    elif prior != ledger.pending:
+                        # A direct one-stage authorization exception is not
+                        # an explicit reviewed plan grant for a fast suffix.
+                        approved_fast=None
             if type(proposal) is not NextAction:
                 raise Rejected("AGENT: Planner returned invalid action type.")
             emit("acting","Reobserving and independently checking proposed operation.",None)
@@ -118,6 +135,7 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
             try:
                 receipt=broker.step(proposal,current)
             except StaleObservation:
+                approved_fast=None
                 stale+=1
                 if stale>2:
                     raise Rejected("AGENT: App changed repeatedly. No stale operation dispatched.")
@@ -164,7 +182,10 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
                     raise Rejected("AGENT: Local selected-app receipt was not independently retained.")
                 require()
             if ledger is not None:
+                stage=ledger.pending[0]
                 ledger.record(receipt,broker.active_grant if multi else "selected")
+                if approved_fast is not None:
+                    approved_fast=approved_fast.advance(stage,broker.active_grant if multi else "selected")
             verified_steps+=1
             last_action=proposal.kind
             label=("Observed app-state transition (no native input): " if proposal.kind=="wait" else
