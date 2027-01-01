@@ -121,18 +121,37 @@ def credential_status():
         return _status
 
 def load_remembered_key():
-    """Called only by normal desktop entry before any user media/action grant."""
-    global _status
+    """Normal startup: explicit app-saved key before external env fallback.
+
+    An inherited environment value is not an app credential or a prior
+    in-process user choice. Query only the exact app vault target first on
+    Windows. Never save an environment value implicitly; if the vault read
+    fails, do not mistake an inherited stale key for the saved credential.
+    """
+    global _key,_status
     with _lock:
-        if get_session_key():
+        if _key is not None:
+            return
+        if sys.platform!="win32":
+            # No Windows vault on this platform; legacy explicit environment
+            # configuration remains available, with no persistence.
+            if get_session_key():_status="External environment key available for this session only; not saved."
             return
         try:
             key=_vault().read()
             if key is not None:
                 set_session_key(key)
                 _status="Remembered Gemini key loaded from Windows Credential Manager."
+            elif get_session_key():
+                _status="No remembered key found. External environment key available for this session only; not saved."
+            else:
+                _status=""
         except Exception:
-            _status="Remembered key could not be loaded; enter your key or continue offline."
+            # Fail closed for this app process only. The empty sentinel
+            # prevents get_session_key from reviving inherited credentials.
+            _key=""
+            os.environ.pop("GEMINI_API_KEY",None)
+            _status="Remembered key could not be loaded; external key not selected. Enter your key or continue offline."
 
 def remember_key(key):
     """Explicit user clicked Save. Never store an invalid or unapproved key."""

@@ -39,10 +39,63 @@ class CredentialTests(unittest.TestCase):
             self.assertEqual(creds.get_session_key(),"synthetic-session-key")
 
     def test_legacy_env_input_is_not_persisted_automatically(self):
-        with patch.dict(os.environ,{"GEMINI_API_KEY":"legacy-synthetic"}),patch.object(creds,"_vault") as vault:
+        with patch.dict(os.environ,{"GEMINI_API_KEY":"legacy-synthetic"}),patch.object(creds.sys,"platform","linux"),patch.object(creds,"_vault") as vault:
             creds.load_remembered_key()
             self.assertEqual(creds.get_session_key(),"legacy-synthetic")
             vault.assert_not_called()
+            self.assertIn("not saved",creds.credential_status())
+
+    def test_windows_saved_app_key_precedes_inherited_environment_and_is_never_written_again(self):
+        vault=Mock();vault.read.return_value="synthetic-saved-key"
+        with patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-stale-env"}),patch.object(creds.sys,"platform","win32"),patch.object(creds,"_vault",return_value=vault):
+            creds.load_remembered_key()
+            self.assertEqual(creds.get_session_key(),"synthetic-saved-key")
+            self.assertIn("Remembered Gemini key loaded",creds.credential_status())
+            self.assertNotIn("GEMINI_API_KEY",os.environ)
+            creds.load_remembered_key()  # explicit already-loaded in-process key is not replaced
+            vault.read.assert_called_once_with();vault.write.assert_not_called();vault.delete.assert_not_called()
+
+    def test_windows_environment_fallback_only_after_confirmed_missing_exact_app_key(self):
+        vault=Mock();vault.read.return_value=None
+        with patch.dict(os.environ,{"GEMINI_API_KEY":"legacy-synthetic"}),patch.object(creds.sys,"platform","win32"),patch.object(creds,"_vault",return_value=vault):
+            creds.load_remembered_key()
+            self.assertEqual(creds.get_session_key(),"legacy-synthetic")
+            self.assertIn("No remembered key found",creds.credential_status());self.assertIn("not saved",creds.credential_status())
+            vault.read.assert_called_once_with();vault.write.assert_not_called();vault.delete.assert_not_called()
+
+    def test_windows_vault_read_failure_does_not_revive_stale_external_key(self):
+        vault=Mock();vault.read.side_effect=Rejected("synthetic private diagnostic")
+        with patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-stale-env"}),patch.object(creds.sys,"platform","win32"),patch.object(creds,"_vault",return_value=vault):
+            creds.load_remembered_key()
+            self.assertEqual(creds.get_session_key(),"");self.assertNotIn("GEMINI_API_KEY",os.environ)
+            self.assertIn("could not be loaded",creds.credential_status());self.assertIn("external key not selected",creds.credential_status())
+            self.assertNotIn("synthetic private diagnostic",creds.credential_status())
+            vault.read.assert_called_once_with();vault.write.assert_not_called();vault.delete.assert_not_called()
+
+    def test_actual_packaged_normal_entry_loads_saved_key_before_controller_creation(self):
+        # Run the actual PyInstaller entrypoint and main() with synthetic
+        # vault/Tk/controller boundaries. No real stored key, device or network.
+        import runpy
+        from pathlib import Path
+        from skydive_assist import desktop_app,concurrent_controller
+        entry=Path(__file__).resolve().parents[1]/"packaging"/"workbench_entry.py"
+        for args in ([str(entry)],[str(entry),"--controls"]):
+            with self.subTest(args=args):
+                creds.clear_session_key()
+                vault=Mock();vault.read.return_value="synthetic-saved-key"
+                root=Mock();controller=Mock()
+                def construct(observed_root):
+                    self.assertIs(observed_root,root)
+                    self.assertEqual(creds.get_session_key(),"synthetic-saved-key")
+                    self.assertIn("Remembered Gemini key loaded",creds.credential_status())
+                    self.assertNotIn("GEMINI_API_KEY",os.environ)
+                    return controller
+                with patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-stale-env"}),patch.object(creds.sys,"platform","win32"),patch.object(creds,"_vault",return_value=vault),patch.object(sys,"argv",args),patch.object(desktop_app,"set_dpi_awareness"),patch.object(desktop_app.tk,"Tk",return_value=root),patch.object(concurrent_controller,"ConcurrentDesktopController",side_effect=construct):
+                    runpy.run_path(str(entry),run_name="__main__")
+                vault.read.assert_called_once_with();vault.write.assert_not_called();vault.delete.assert_not_called()
+                controller.live.assert_not_called();controller.control_toggle.assert_not_called()
+                root.mainloop.assert_called_once_with()
+                self.assertEqual(controller.show_panel.call_count,1 if len(args)==2 else 0)
 
     def test_failures_are_truthful_and_never_expose_secret(self):
         vault=Mock()
