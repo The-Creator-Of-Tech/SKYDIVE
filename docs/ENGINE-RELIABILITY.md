@@ -19,3 +19,8 @@ Before a product release, test the exact executable with an ordinary Windows use
 
 ## Absolute consent deadline and cleanup regression
 Local addressed sessions now enforce the absolute monotonic consent deadline at the device and recognition worker boundaries, independent of periodic owner wake-up. Stop and gate closure still immediately revoke admission; no extra permissions or retries. Cleanup errors cannot bypass asynchronous worker cancellation. See [Python time](https://docs.python.org/3.12/library/time.html) and [asyncio tasks](https://docs.python.org/3.12/library/asyncio-task.html). Four new synthetic scenario comparisons: three baseline failures repaired and one unchanged PASS. Combined 37/37 compared scenarios, 8 repairs; public Linux active suite 1,313 cases, 1,229 passed and 84 skipped. Native Windows and microphone acceptance remains pending.
+
+## Typed local-only route isolation
+A typed navigation envelope now requires exact local object identity plus its existing shared revision. The typed route discards stale evidence when selected app or pending objective changes, rejects provider-planning entry independently, and excludes typed text from future semantic context. See [Python data-class value equality](https://docs.python.org/3.12/library/dataclasses.html) and [object identity](https://docs.python.org/3.12/reference/expressions.html#is-not). Eight new synthetic controller/consent scenarios: six baseline failures repaired, two unchanged passes. Combined 45/45 compared scenarios and 14 repairs. No native desktop or provider acceptance claimed.
+
+Public Linux active suite after route isolation: 1,321 cases, 1,237 passed, 84 skipped; zero failures/errors.

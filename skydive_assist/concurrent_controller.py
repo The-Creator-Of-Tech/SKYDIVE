@@ -1292,6 +1292,12 @@ class ConcurrentDesktopController(DesktopController):
     def _start_semantic_proposal(self,pending,scope,runner,gate):
         from .semantic_intent import capabilities_for, propose_semantic_intent
         lease,dto,revision=pending
+        from .local_interaction import TypedRoutineCommand
+        if type(dto) is TypedRoutineCommand:
+            gate.discard_typed_routine(dto)
+            self.scoped_completed_revision=dto.revision
+            self._display("paused","Typed navigation is local-only; no provider planning or action.")
+            return
         if (dto.revision<=getattr(self,"semantic_seen",-1) or getattr(self,"semantic_calls",0)>=min(8,scope.max_commands) or scope.remaining_commands<=0
                 or not self._semantic_current(pending,scope,runner,gate)):
             self._display("paused","Semantic proposal budget exhausted or session expired; no action.")
@@ -1456,7 +1462,20 @@ class ConcurrentDesktopController(DesktopController):
         if not self._semantic_current(pending,scope,runner,gate):return
         self._invalidate_scoped_frames()
         self._clear_result_guide()
-        from .local_interaction import parse_routine
+        from .local_interaction import TypedRoutineCommand,parse_routine
+        # Explicit typed requests never fall through to semantic inference
+        # (which may transfer text or frames). Even a change after submission
+        # must be resolved by a new deliberate local turn, not a new planner.
+        if type(dto) is TypedRoutineCommand:
+            if (getattr(scope,"selected_structural",False)
+                    and parse_routine(dto.transcript) is not None
+                    and self._current_semantic_objective(scope,gate) is None):
+                self._execute_control_final(pending)
+            else:
+                gate.discard_typed_routine(dto)
+                self.scoped_completed_revision=dto.revision
+                self._display("paused","Typed navigation target or pending objective changed; no provider planning or action. Reissue in the reviewed app.")
+            return
         # The general local navigation lane is direct only for a sealed
         # deliberate command in the already reviewed selected-app scope.
         if (not dto.follow_up and getattr(scope,"selected_structural",False)
@@ -1494,7 +1513,11 @@ class ConcurrentDesktopController(DesktopController):
         if not current():return
         from .local_interaction import TypedRoutineCommand,parse_routine
         if type(dto) is TypedRoutineCommand and (reviewed_entry is not None or
-                not getattr(scope,"selected_structural",False) or parse_routine(dto.transcript) is None):
+                not getattr(scope,"selected_structural",False) or parse_routine(dto.transcript) is None
+                or self._current_semantic_objective(scope,gate) is not None):
+            gate.discard_typed_routine(dto)
+            self.scoped_completed_revision=dto.revision
+            self._display("paused","Typed navigation is no longer current for the reviewed app; no action.")
             return
         command_text=None;commands=None
         if reviewed_entry is not None:
@@ -1533,7 +1556,8 @@ class ConcurrentDesktopController(DesktopController):
                     command=scope.begin_command(dto.transcript if command_text is None else command_text,
                         revision,dto.revision,voice_current=current)
                 self.semantic_objective=None  # accepted exact turn supersedes untrusted draft
-                if command_text is None and commands is None and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True:
+                if (type(dto) is not TypedRoutineCommand and command_text is None and commands is None
+                        and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True):
                     self._remember_semantic_user_turn(dto.transcript)
         except Rejected as exc:
             self.scoped_completed_revision=dto.revision

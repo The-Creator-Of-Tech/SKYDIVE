@@ -107,7 +107,7 @@ class CommandTurn:
         self._active_sealed = None
         self._final_token = None
         self._final_text = None
-        self._typed_text = None
+        self._typed_command = None
         self._state = "idle"
         self._last_playback = float("-inf")
         self._playback_epoch = 0
@@ -445,7 +445,7 @@ class CommandTurn:
         self._active_sealed = None
         self._final_token = None
         self._final_text = None
-        self._typed_text = None
+        self._typed_command = None
 
     def accept_typed_routine(self, text):
         """Exact local entry box submission sharing the current turn order.
@@ -461,16 +461,25 @@ class CommandTurn:
             self._revision+=1
             self._clear_final()
             self._state="review"
-            self._typed_text=text
-            return TypedRoutineCommand(self._revision,text)
+            self._typed_command=TypedRoutineCommand(self._revision,text)
+            return self._typed_command
 
     def valid_typed_routine(self, command):
         from .local_interaction import TypedRoutineCommand
         with self._lock:
             return (type(command) is TypedRoutineCommand and self._local_clip_only and
                     self._state=="review" and command.revision==self._revision and
-                    self._typed_text is not None and command.transcript==self._typed_text and
+                    command is self._typed_command and
                     command.follow_up is False and command.local_intent is None)
+
+    def discard_typed_routine(self, command):
+        """Discard only the exact current locally minted typed envelope."""
+        with self._lock:
+            if not self.valid_typed_routine(command):
+                return False
+            self._clear_final()
+            self._state="idle"
+            return True
 
     def _fail(self):
         self._clear_final()
