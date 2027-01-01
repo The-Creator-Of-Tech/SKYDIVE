@@ -118,11 +118,11 @@ nonvisible task, a negation, unsafe or unsupported action must not become an
 executable plan. Clarify missing destination, uncertain
 ordinal or ambiguous target; do not guess. When local_filename_choice is true and
 an actual explicit save request lacks a filename, propose needs_filename with
-exactly one supported research_report, subject_report, save_direct or
+exactly one supported research_report, subject_report, save_direct, save_notepad or
 save_combined step; or a supported browser sequence ending in a blank
-save_direct argument, or an offered selected_sequence ending in blank save_combined. For a report argument is the public query WITHOUT newline
-or filename, for direct/combined save argument is empty. The local user will
-review a deterministic new filename in the already approved folder. Never
+save_direct or save_notepad argument, or an offered selected_sequence ending in blank save_combined. For a report argument is the public query WITHOUT newline
+or filename, for any save argument is empty. The local user will
+review the exact existing file grant or a deterministic new filename in the already approved folder. Never
 choose a filename yourself in this case. Do not propose a save if not requested. If the user corrects or adds a
 constraint, preserve the previous stated goal only where clearly applicable.
 When selected_sequence is offered, it lists only locally reviewed source aliases
@@ -258,7 +258,8 @@ def capabilities_for(scope):
     return SemanticCapabilities(tuple(sorted(operations)),tuple(sorted(apps)),tuple(sorted(reviewed)),
         browser is not None and browser.allow_compound_comparison,
         browser is not None and getattr(browser,"allow_subject_comparison",False),
-        (browser is not None and browser.direct_file_save and browser.output_folder is not None) or
+        (browser is not None and ((browser.direct_file_save and browser.output_folder is not None) or
+             ("notepad" in browser.approved_apps and browser.output_directory is not None))) or
         (selected is not None and selected.selected_structural_direct_save and selected.output_folder is not None),
         browser is not None and "chrome" in browser.approved_apps and not selected_sequence,selected_sequence,active)
 
@@ -295,7 +296,7 @@ def _filename(name):
 
 _MISSING=frozenset({"topic","constraints","criteria","destination","filename","scope","clarification"})
 _SAVE_KINDS=frozenset({"research_report","subject_report","save_direct","save_combined","save_notepad"})
-_LOCAL_LEAF_KINDS=_SAVE_KINDS-{"save_notepad"}
+_LOCAL_LEAF_KINDS=_SAVE_KINDS
 
 
 def cancels_output(text):
@@ -549,31 +550,75 @@ def _missing_leaf_step(step,caps):
     except Rejected:return False
 
 
-def local_filename_plan(plan,caps,scope,*,exists=os.path.lexists):
-    """Choose a deterministic unoccupied local leaf, not provider output.
+def semantic_output_scope(plan,scope):
+    """Return the exact existing owning output lane, never the model's choice.
 
-    The exact leaf is still a proposal until the trusted approval UI accepts
-    it; exclusive native creation later rechecks absence and pinned parents.
-    Never retry another name after review or after a native failure.
+    A reviewed browser sequence may begin in the selected-app lane but output
+    belongs to its separately granted browser lane. A standalone save_direct
+    still uses the active source: no cross-source summary borrowing.
+    """
+    if type(plan) is not SemanticPlan or not plan.steps or plan.steps[-1].kind not in _SAVE_KINDS:return None
+    kind=plan.steps[-1].kind
+    if type(scope) is ControlSession:return scope
+    if type(scope) is not UnifiedSessionAuthority:return None
+    if kind in ("research_report","subject_report","save_notepad") or (kind=="save_direct" and len(plan.steps)>1):
+        return scope._lanes.get("browser")
+    if kind=="save_combined" or kind=="save_direct":return scope.active_scope
+    return None
+
+
+def output_location_matches(transcript,target):
+    """Preserve explicitly spoken common folder names during local review.
+
+    The original utterance is not replaced by the model's canonical command
+    for destination consent. Unknown colloquial locations still require the
+    exact visible local review, never filesystem discovery or a path guess.
+    """
+    if type(transcript) is not str or target is None:return False
+    n=_norm(_addressed_text(transcript));requested=set()
+    names={"desktop":r"desktop|डेस्कटॉप","downloads":r"downloads(?:\s+folder)?|डाउनलोड्स","documents":r"documents(?:\s+folder)?|डॉक्यूमेंट्स"}
+    for name,alias in names.items():
+        word=r"(?:"+alias+r")(?=$|[\s.,!?;:])"
+        if (re.search(r"\b(?:save|write|export|store|सेव|सहेज)\b.{0,120}?\b(?:to|on|in|into)\s+(?:my\s+|the\s+)?"+word,n)
+                or re.search(r"(?<!\w)"+word+r"\s+(?:par|pe|mein|me|main|पर|पे|में)\s+.{0,50}?(?:save|likho|likh|store|सेव|सहेज|लिखो|रखो)",n)):
+            requested.add(name)
+    if not requested:return True
+    folder=target.output_directory
+    if not folder:return False
+    leaf=ntpath.basename(str(folder).replace("/","\\").rstrip("\\")).casefold()
+    return len(requested)==1 and leaf==next(iter(requested))
+
+
+def local_filename_plan(plan,caps,scope,*,exists=os.path.lexists,transcript=""):
+    """Choose the existing exact file or a deterministic unused local leaf.
+
+    The exact leaf remains a proposal until trusted local approval. Existing
+    native output absence, pinned parent and independent byte checks remain
+    authoritative. Never retry another path after review/native dispatch.
     """
     if (type(plan) is not SemanticPlan or plan.status!="needs_filename" or not 1<=len(plan.steps)<=10 or
             not _caps_ok(caps) or not _missing_leaf_step(plan.steps[-1],caps) or
             (len(plan.steps)>1 and not _missing_leaf_sequence(plan,caps)) or
             plan.draft is None or not plan.draft.output_requested):return None
-    step=plan.steps[-1]
-    if type(scope) is UnifiedSessionAuthority:
-        target=scope._lanes.get("browser") if step.kind in ("research_report","subject_report") else scope.active_scope
-    elif type(scope) is ControlSession:target=scope
-    else:return None
-    folder=target.output_folder if target is not None else None
-    if not folder or not (target.direct_file_save or target.selected_structural_direct_save):return None
+    step=plan.steps[-1];target=semantic_output_scope(plan,scope)
+    if target is None or (transcript and not output_location_matches(transcript,target)):return None
+    if step.kind=="save_notepad":
+        if target.selected_structural or target.direct_file_save or "notepad" not in target.approved_apps:return None
+        folder=target.output_directory
+        fixed=target.output_path
+    else:
+        folder=target.output_folder
+        fixed=None
+        if not (target.direct_file_save or target.selected_structural_direct_save):return None
+    if not folder:return None
     if step.kind in ("research_report","subject_report") and not target.allow_compound_research:return None
-    stem={"research_report":"Research report","subject_report":"Comparison report","save_direct":"Summary","save_combined":"Combined summary"}[step.kind]
+    stem={"research_report":"Research report","subject_report":"Comparison report","save_direct":"Summary","save_notepad":"Summary","save_combined":"Combined summary"}[step.kind]
     join=ntpath.join if re.match(r"^[A-Za-z]:[\\/]",folder) else os.path.join
-    for index in range(1,33):
-        leaf=stem+("" if index==1 else " "+str(index))+".txt"
+    choices=(ntpath.basename(fixed) if join is ntpath.join else os.path.basename(fixed),) if fixed else tuple(stem+("" if index==1 else " "+str(index))+".txt" for index in range(1,33))
+    for leaf in choices:
+        if not _filename(leaf):return None
         try:
-            if exists(join(folder,leaf)):continue
+            if exists(fixed or join(folder,leaf)):continue
         except (OSError,ValueError):return None
         candidate=replace(step,argument=step.argument+"\n"+leaf if step.kind in ("research_report","subject_report") else leaf)
         adjusted=replace(plan,status="ready",steps=(*plan.steps[:-1],candidate),draft=replace(plan.draft,missing=()))
@@ -747,7 +792,7 @@ def _missing_leaf_sequence(plan,caps):
     if caps.selected_sequence and 3<=len(plan.steps)<=10 and plan.steps[-1].kind=="save_combined" and plan.steps[-1].argument=="" and plan.draft is not None and plan.draft.output_requested and _selected_plan_matches(plan,caps,missing_filename=True):
         candidate=replace(plan,status="ready",steps=(*plan.steps[:-1],replace(plan.steps[-1],argument="Review report.txt")),draft=replace(plan.draft,missing=()))
         return canonical_sequence(candidate,caps) is not None
-    if (not caps.sequence_enabled or len(plan.steps)<2 or len(plan.steps)>5 or plan.steps[-1].kind!="save_direct" or
+    if (not caps.sequence_enabled or len(plan.steps)<2 or len(plan.steps)>5 or plan.steps[-1].kind not in ("save_direct","save_notepad") or
             plan.steps[-1].argument!="" or plan.draft is None or not plan.draft.output_requested or
             not _draft_sequence_matches(plan.draft,plan.steps,missing_filename=True)):
         return False

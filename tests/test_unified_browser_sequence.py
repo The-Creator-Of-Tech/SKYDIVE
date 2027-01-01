@@ -165,11 +165,9 @@ class UnifiedBrowserSequenceTests(unittest.TestCase):
         self.setup_runner(output);result=self.run_permit(self.permit())
         self.assertTrue(result.saved);self.assertEqual((folder/LEAF).read_bytes(),SUMMARY.encode("utf-8"))
 
-    def test_unified_edge_to_separately_granted_notepad_fixture_real_file_bytes(self):
+    def _verified_editor_fixture(self):
         from skydive_assist.desktop_broker import DesktopReceipt
         from tests.test_control_runner import NamedOutputFixtureTests
-        tmp=TemporaryDirectory(prefix="AeroUnifiedBrowserNotepad");self.addCleanup(tmp.cleanup)
-        folder=Path(tmp.name).resolve(strict=True);self.setup_runner(None,editor_folder=folder)
         editor=NamedOutputFixtureTests.Editor()
         # Unified result retention independently validates image geometry. The
         # older local-only editor double omitted PNG; provide a real encoded
@@ -195,6 +193,12 @@ class UnifiedBrowserSequenceTests(unittest.TestCase):
                     with Path(self.auth.save_path).open("xb") as stream:stream.write(raw)
                     self.completed=True
                 return DesktopReceipt(self.target.capture(),action,self.completed,self.count,0.)
+        return editor,Broker
+
+    def test_unified_edge_to_separately_granted_notepad_fixture_real_file_bytes(self):
+        tmp=TemporaryDirectory(prefix="AeroUnifiedBrowserNotepad");self.addCleanup(tmp.cleanup)
+        folder=Path(tmp.name).resolve(strict=True);self.setup_runner(None,editor_folder=folder)
+        editor,Broker=self._verified_editor_fixture()
         commands=(*COMMANDS[:-1],"Save summary as "+LEAF)
         permit=self.permit(commands)
         with patch("skydive_assist.public_browser.launch_public_browser",return_value=self.native), \
@@ -206,6 +210,60 @@ class UnifiedBrowserSequenceTests(unittest.TestCase):
         self.assertTrue(result.saved);self.assertEqual(result.verified_actions,("launch","search","open_link","summarize","launch","draft","save"))
         self.assertEqual(self.switches,[(100,101),(101,editor.identity.hwnd)])
         self.assertEqual((folder/LEAF).read_bytes(),SUMMARY.encode("utf-8"));self.assertEqual(self.authority.remaining_commands,0)
+
+    def test_controller_unnamed_notepad_save_on_approved_desktop_no_overwrite(self):
+        from tests.test_semantic_pending import data,draft
+        tmp=TemporaryDirectory(prefix="AeroUnnamedNotepad");self.addCleanup(tmp.cleanup)
+        folder=Path(tmp.name).resolve(strict=True)/"Desktop";folder.mkdir();(folder/"Summary.txt").write_bytes(b"old untouched")
+        self.setup_runner(None,editor_folder=folder)
+        editor,Broker=self._verified_editor_fixture()
+        c=test_concurrent_controller.ConcurrentControllerTests().controller();c.coordinator.finish(c.action_lease)
+        c.control_session=self.authority;c.control_runner=self.runner;c.control_choices=SimpleNamespace(allow_semantic_intent=True)
+        c.control_reply_offer=None;c.semantic_pending=None;c.semantic_context=();c.semantic_calls=0
+        c.command_turn=CommandTurn(final_capture=True,hands_free=True);c.hotkey=SimpleNamespace(available=True)
+        cap=candidate(c.command_turn);item=cap.take_candidate();self.assertTrue(c.command_turn.confirm_handsfree_candidate(item.revision,item.pcm,"cloudy"))
+        while (evt:=c.command_turn.next_wire()) is not None:c.command_turn.sent(evt)
+        utterance="In Microsoft Edge, find urban balcony gardening, open the second result, summarize it and save it in Notepad on Desktop"
+        sealed=c.command_turn.take_sealed();self.assertTrue(c.command_turn.complete_final(sealed,utterance))
+        c.voice_revision=1;dto=FinalVoiceCommand(item.revision,utterance);c.control_final_pending=(c.media_lease,dto,c.voice_revision)
+        c._dialog_parent=Mock(return_value=None);c._remember=Mock();c._emit=Mock();c._foreground=lambda *_:None;c._bind_broker=lambda *_:True
+        model=data("needs_filename",draft(topic=QUERY,constraints=(),criteria=(),output=True,missing=("filename",)),
+            (step("search",QUERY),step("open_result","2"),step("summarize"),step("save_notepad")))
+        transport=Mock(return_value=response(model));guard=Mock(available=True);guard.start.return_value=True
+        c._start=Mock(side_effect=lambda kind,fn,*a,**kw:(fn(c.cancel,c.generation),True)[1])
+        with patch("skydive_assist.manual_activity.ManualActivityGuard",return_value=guard), \
+             patch("skydive_assist.semantic_intent.propose_semantic_intent",partial(propose_semantic_intent,transport=transport)), \
+             patch("skydive_assist.public_browser.launch_public_browser",return_value=self.native), \
+             patch("skydive_assist.desktop_native.launch_fresh_app"), \
+             patch("skydive_assist.desktop_native.DesktopTarget",return_value=editor), \
+             patch("skydive_assist.control_runner.DesktopBroker",Broker), \
+             patch("skydive_assist.control_runner._same_path",side_effect=lambda a,b:a==b), \
+             patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-only"}), \
+             patch("skydive_assist.concurrent_controller.messagebox.askyesno",return_value=True) as review:
+            c._dispatch_control_final();lease,kind,value=c.media_events.get_nowait();self.assertEqual(kind,"semantic_plan")
+            c.semantic_pending=value;c._dispatch_semantic_review();review.assert_called_once()
+            self.assertIn("4. Save summary as Summary 2.txt",review.call_args.args[1]);self.assertIn(str(folder/"Summary 2.txt"),review.call_args.args[1])
+            self.assertNotIn(str(folder),str(transport.call_args.args[1]));self.assertNotIn("Summary 2.txt",str(transport.call_args.args[1]))
+            _,kind,receipt=c.media_events.get_nowait();self.assertEqual(kind,"control_result");self.assertTrue(receipt[-1].saved)
+        self.assertEqual((folder/"Summary.txt").read_bytes(),b"old untouched")
+        self.assertEqual((folder/"Summary 2.txt").read_bytes(),SUMMARY.encode("utf-8"));self.assertEqual(self.authority.remaining_commands,0)
+        self.assertEqual(self.switches,[(100,101),(101,editor.identity.hwnd)])
+
+    def test_default_direct_filename_and_review_scope_uses_browser_not_initial_selected(self):
+        from tests.test_semantic_pending import data,draft
+        from skydive_assist.semantic_intent import local_filename_plan,semantic_output_scope,output_location_matches
+        output,backend=self.synthetic_output();self.setup_runner(output)
+        caps=capabilities_for(self.authority);self.assertTrue(caps.local_filename_choice)
+        model=data("needs_filename",draft(topic=QUERY,constraints=(),criteria=(),output=True,missing=("filename",)),
+            (step("search",QUERY),step("open_result","2"),step("summarize"),step("save_direct")))
+        with patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-only"}):
+            plan=propose_semantic_intent("Search gardening and save the summary",caps,remote_consent=True,guard_ok=lambda:True,transport=Mock(return_value=response(model)))
+        self.assertIs(semantic_output_scope(plan,self.authority),self.browser_scope)
+        filled=local_filename_plan(plan,caps,self.authority,exists=lambda path:False)
+        self.assertEqual(canonical_sequence(filled,caps)[-1],"Save summary directly as Summary.txt")
+        self.assertFalse(output_location_matches("Save it on Desktop",self.browser_scope))
+        self.assertIsNone(local_filename_plan(plan,caps,self.authority,exists=lambda path:False,transcript="Save it on Desktop"))
+        backend.create_text.assert_not_called();self.assertEqual(self.native.calls,[])
 
     def test_controller_voice_final_one_review_no_manual_lane_command(self):
         output,backend=self.synthetic_output();self.setup_runner(output)

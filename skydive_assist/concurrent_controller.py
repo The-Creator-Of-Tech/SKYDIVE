@@ -1310,7 +1310,7 @@ class ConcurrentDesktopController(DesktopController):
                     and getattr(getattr(self,"control_choices",None),"allow_semantic_intent",False) is True)
         if not current() or dto.revision<=getattr(self,"semantic_reviewed_revision",-1):return
         self.semantic_reviewed_revision=dto.revision
-        from .semantic_intent import SemanticPlan,canonical_command,canonical_sequence,capabilities_for,local_filename_plan,next_pending
+        from .semantic_intent import SemanticPlan,canonical_command,canonical_sequence,capabilities_for,local_filename_plan,next_pending,semantic_output_scope,output_location_matches
         if type(plan) is not SemanticPlan or capabilities_for(scope)!=caps:return
         try:
             if plan.draft is not None:next_pending(plan,previous,dto.transcript)
@@ -1330,7 +1330,12 @@ class ConcurrentDesktopController(DesktopController):
             return
         local_leaf=False
         if plan.status=="needs_filename":
-            filled=local_filename_plan(plan,caps,scope)
+            target=semantic_output_scope(plan,scope)
+            if target is None or not output_location_matches(dto.transcript,target):
+                self._display("paused","Requested output location does not match the explicitly granted local destination. Review the intended folder; no native action.")
+                self.scoped_completed_revision=dto.revision
+                return
+            filled=local_filename_plan(plan,caps,scope,transcript=dto.transcript)
             if filled is None:
                 self._retain_semantic_objective(scope,gate,plan,previous,dto)
                 self._remember_semantic_user_turn(dto.transcript)
@@ -1358,10 +1363,24 @@ class ConcurrentDesktopController(DesktopController):
         destination=""
         output_kind=plan.steps[-1].kind
         if output_kind in ("save_direct","save_notepad","save_combined","research_report","subject_report"):
-            from .control_session import UnifiedSessionAuthority
-            target=(scope._lanes.get("browser") if type(scope) is UnifiedSessionAuthority and output_kind in ("research_report","subject_report","save_notepad") else
-                    scope.active_scope if type(scope) is UnifiedSessionAuthority else scope)
-            destination="\n\nExisting local destination: "+str(target.output_directory or "Not granted")
+            target=semantic_output_scope(plan,scope)
+            if target is None or not target.output_directory or not output_location_matches(dto.transcript,target):
+                self._display("paused","Requested output location does not match the explicitly granted local destination. Review the intended folder; no native action.")
+                self.scoped_completed_revision=dto.revision
+                return
+            import ntpath
+            output_folder=target.output_directory
+            path_join=ntpath.join if ntpath.splitdrive(output_folder)[0] else os.path.join
+            leaf=plan.steps[-1].argument.rsplit("\n",1)[-1]
+            path=path_join(output_folder,leaf)
+            if target.output_path is not None:
+                from .control_session import _same_output
+                if not _same_output(path,target.output_path,target._root):
+                    self._display("paused","Proposed filename does not match the exact locally selected new file. No native action.")
+                    self.scoped_completed_revision=dto.revision
+                    return
+                path=target.output_path
+            destination="\n\nExact proposed new local file: "+str(path)
         exact_operation=command_text if commands is None else "\n".join(f"{i}. {text}" for i,text in enumerate(commands,1))
         if commands is not None and caps.selected_sequence:
             exact_operation+="\n\nReviewed source aliases: "+", ".join(alias+" ("+(name or "reviewed app")+")" for alias,name in caps.selected_sequence)
@@ -1377,7 +1396,7 @@ class ConcurrentDesktopController(DesktopController):
                 ("\n\nRequested recommendation count: "+str(plan.steps[-1].recommendation_count)+". No additional choice or ranking will be fabricated." if plan.steps[-1].recommendation_count is not None else "")+
                 ("\n\nCorrection/new objective: prior constraints are retained unless you explicitly reset them." if plan.draft is not None and plan.draft.mode=="replace" else "")+
                 "\n\nExact proposed operation/sequence (within your existing local permissions):\n"+exact_operation+
-                ("\n\nFilename was unspecified; this new leaf was selected locally, not by Gemini. Decline and say save as a different filename, or cancel." if local_leaf else "")+destination+"\n\nNo additional apps, websites or file locations are granted. Execute exactly this operation?",
+                ("\n\nFilename was unspecified; the exact existing file grant or this new leaf was selected locally, not by Gemini. Decline and say save as a different filename, or cancel." if local_leaf else "")+destination+"\n\nNo additional apps, websites or file locations are granted. Execute exactly this operation?",
                 default="no",parent=self._dialog_parent())
         finally:self.semantic_reviewing=False
         if not approved or not current() or capabilities_for(scope)!=caps:
