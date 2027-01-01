@@ -173,6 +173,32 @@ class OrderedAgentPlanTests(unittest.TestCase):
         self.assertFalse(result)
         self.assertEqual([a.kind for a in target.executed],["scroll"])
 
+
+    def test_unbound_qualifier_and_cross_role_scroll_ambiguity_require_review(self):
+        for objective,extra in (("Scroll down in sidebar",False),
+                                ("Scroll down only inside the advanced options pane",False),
+                                ("When modal opens scroll down",False),("Scroll down 3 pages",False),
+                                ("Scroll down",True)):
+            with self.subTest(objective=objective):
+                target=fixture.TestNative(time.monotonic)
+                if extra:
+                    from skydive_assist.agent_session import AgentControl
+                    target.controls+=(AgentControl("ui-"+"8"*24,"list","Settings list",(10,10,100,80),("scroll",),scroll_vertical=20.),)
+                broker=PolicyBroker(AgentSession(target.identity,objective,1,time.monotonic()),target,guard_ok=lambda:True)
+                replies=[answer([stage("selected","scroll","document",direction="down")],"scroll",fixture.SID,"down")]
+                with self.assertRaisesRegex(Rejected,"not locally approved"):
+                    self.run_script(broker,target.observe(),replies,plan_review=None)
+                self.assertFalse(target.executed)
+
+    def test_named_scroll_exact_qualifier_and_unique_control_can_be_routine(self):
+        target=fixture.TestNative(time.monotonic)
+        target.controls=tuple(replace(c,name="sidebar") if c.id==fixture.SID else c for c in target.controls)
+        broker=PolicyBroker(AgentSession(target.identity,"Please scroll down in sidebar",1,time.monotonic()),target,guard_ok=lambda:True)
+        result,_=self.run_script(broker,target.observe(),[answer([stage("selected","scroll","document",label="sidebar",direction="down")],
+                                 "scroll",fixture.SID,"down")],plan_review=None)
+        self.assertFalse(result)
+        self.assertEqual([a.kind for a in target.executed],["scroll"])
+
     def test_changed_app_during_plan_review_stops_before_dispatch(self):
         target=fixture.TestNative(time.monotonic)
         broker=PolicyBroker(AgentSession(target.identity,"Make navigation easier",1,time.monotonic()),target,guard_ok=lambda:True)

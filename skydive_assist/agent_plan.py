@@ -73,40 +73,57 @@ def has_negative_constraint(objective):
     return any(token in value for token in ("मत","नहीं","नही","बिना","छोड़ दो","जैसा है","जैसी है","अपरिवर्तित"))
 
 
-def requires_plan_review(objective, stages, *, review_all=False):
-    """Independent gate for optional one-time routine-plan review exemption.
+def requires_plan_review(objective, stages, *, scope=None, frame=None, action=None, review_all=False):
+    """Exempt only a uniquely bound, direct routine utterance from plan review.
 
-    This does not create actions; model still proposes each step. Only a
-    single exact routine operation whose affirmative verb, direction and
-    visible label are directly stated can skip plan review. Multi-step,
-    cross-app, inferred or consequential plans need one local confirmation.
+    This is not a task parser: the provider still proposes the operation and
+    all unsupported/qualified/inferred utterances use the compact review.
+    Check all eligible controls across roles, not just the model's chosen role.
     """
     import re
-    if review_all or len(stages)!=1 or type(objective) is not str:
+    if (review_all or len(stages)!=1 or type(objective) is not str
+            or scope is None or frame is None or type(action) is not NextAction):
         return True
     s=stages[0]
     words={"scroll":("scroll","स्क्रॉल"),"expand":("expand","विस्तार"),
            "collapse":("collapse","सिकोड़ो"),"focus":("focus","फोकस"),
            "select":("select","choose","चुनो"),"wait":("wait","इंतजार")}
-    value=" ".join(objective.casefold().split())
     if s.kind not in words or s.kind=="select" and s.role!="tab-item":
         return True
-    if not any(re.search(r"(?<!\w)"+re.escape(word)+r"(?!\w)",value) for word in words[s.kind]):
+    value=" ".join(objective.casefold().strip().rstrip(".").split())
+    if value.startswith("please "):
+        value=value[7:]
+    if value.endswith(" please"):
+        value=value[:-7]
+    label=" ".join(s.label.casefold().split())
+    if not label and s.kind not in {"scroll","wait"}:
         return True
-    if s.kind=="scroll" and not re.search(r"(?<!\w)"+re.escape(s.direction)+r"(?!\w)",value):
+    phrases=set()
+    for verb in words[s.kind]:
+        if s.kind=="scroll":
+            stem=verb+" "+s.direction
+            phrases.update((stem+" "+label,stem+" in "+label,stem+" on "+label) if label else (stem,))
+        elif label:
+            phrases.update((verb+" "+label,verb+" the "+label))
+        else:
+            phrases.add(verb)
+    # Unbound qualifiers, other targets, compound instructions or inferred
+    # verbs cannot be exempted by a mere substring match.
+    if value not in phrases:
         return True
-    if s.label:
-        label=" ".join(s.label.casefold().split())
-        if not re.search(r"(?<!\w)"+re.escape(label)+r"(?!\w)",value):
-            return True
-    elif s.kind not in {"scroll","wait"}:
-        return True
-    # A recognized routine verb alone is insufficient when the user added
-    # another operation, conditional instructions, or a different objective.
-    if any(token in value for token in (" then "," and "," or "," if "," unless "," after "," before ",";","?"," फिर "," और ")):
-        return True
-    return False
-
+    permitted=permitted_actions(scope,frame)
+    candidates=[]
+    for control in frame.controls:
+        if s.kind not in permitted.get(control.id,()):
+            continue
+        if label and " ".join(control.name.casefold().split()) != label:
+            continue
+        if s.kind=="scroll":
+            position=control.scroll_vertical if s.direction in {"up","down"} else control.scroll_horizontal
+            if position is None or position==(0 if s.direction in {"up","left"} else 100):
+                continue
+        candidates.append(control.id)
+    return candidates != [action.control_id]
 
 class PlanLedger:
     def __init__(self, grants, max_actions):

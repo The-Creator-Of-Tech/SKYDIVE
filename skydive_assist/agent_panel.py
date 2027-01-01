@@ -66,7 +66,7 @@ class AgentPanel(SemanticPanel):
 
     def _pin_label(self):
         if hasattr(self,"pin_summary"):
-            self.pin_summary.set("Pinned (local only): "+"; ".join(x[0].identity.label for x in self.pinned)
+            self.pin_summary.set("Pinned (local only): "+"; ".join(f"Window {i+1} — {x[0].identity.label}" for i,x in enumerate(self.pinned))
                                  if self.pinned else "No additional apps pinned.")
 
     def pin_current(self):
@@ -343,7 +343,7 @@ class AgentPanel(SemanticPanel):
             action_description+=" The planner proposes an ordered goal-directed navigation plan, then binds each operation to fresh actual app controls. Necessary prerequisites may be added within the same scope, but pending operations cannot be silently discarded. Verified plan steps are reported separately from proof of the overall goal."
         if allow_draft:
             action_description+=" Permit bounded unverified model working notes within this approved app set and a local draft preview. Draft text is never native input until separately reviewed and authorized for a fresh blank editor or a new local workspace output."
-        approved_names="\n".join(t.identity.label+(" (review every native action; effects uncertain)" if getattr(t,"requires_action_review",False) is True else "") for t,_ in app_pairs)
+        approved_names="\n".join(f"Window {i+1} — "+t.identity.label+(" (review every native action; effects uncertain)" if getattr(t,"requires_action_review",False) is True else "") for i,(t,_) in enumerate(app_pairs))
         if not messagebox.askyesno("Authorize one bounded desktop agent session?",
             "Exact approved app windows (all locally previewed):\n"+approved_names+"\nUser goal: "+objective+
             prior_context+"\nIndependent final check: "+goal_description+
@@ -423,7 +423,7 @@ class AgentPanel(SemanticPanel):
                 from .agent_session import MAX_APPROVAL_AGE
                 deadline=min(observation.captured_at+MAX_APPROVAL_AGE,authorized+ttl)
                 ticket={"objective":scope.objective,"stages":stages,"observation":observation,
-                        "names":{g.id:g.scope.identity.label for g in grants},
+                        "names":{g.id:f"Window {i+1} — {g.scope.identity.label}" for i,g in enumerate(grants)},
                         "done":threading.Event(),"approved":False,"deadline":deadline,
                         "voice_revision":getattr(c,"voice_revision",None)}
                 if not self._publish(gen,"plan-review",ticket):
@@ -609,11 +609,14 @@ class AgentPanel(SemanticPanel):
         ttk.Label(dialog,text="Your goal: "+ticket["objective"],wraplength=660).pack(anchor="w",padx=10,pady=8)
         ttk.Label(dialog,text="Approve this ordered plan only if it matches your request. Each action is still checked against fresh app controls; consequential actions require their existing confirmation.",
                   wraplength=660).pack(anchor="w",padx=10,pady=4)
-        rows=tk.Listbox(dialog,height=14)
-        rows.pack(fill="both",expand=True,padx=10,pady=4)
+        plan_frame=ttk.Frame(dialog);plan_frame.pack(fill="both",expand=True,padx=10,pady=4)
+        scroll=ttk.Scrollbar(plan_frame,orient="vertical");scroll.pack(side="right",fill="y")
+        rows=tk.Text(plan_frame,height=14,wrap="word",yscrollcommand=scroll.set)
+        scroll.configure(command=rows.yview);rows.pack(side="left",fill="both",expand=True)
         for i,stage in enumerate(ticket["stages"],1):
             app=ticket["names"].get(stage.app_id,"Selected app")
-            rows.insert("end",f"{i}. {app}: {stage.kind} {stage.direction} {stage.role} {stage.label}".strip())
+            rows.insert("end",f"{i}. {app}: {stage.kind} {stage.direction} {stage.role} {stage.label}".strip()+"\n\n")
+        rows.configure(state="disabled")
         buttons=ttk.Frame(dialog);buttons.pack(fill="x",padx=10,pady=8)
         remaining=tk.StringVar(master=dialog,value="")
         ttk.Label(buttons,textvariable=remaining).pack(side="left")

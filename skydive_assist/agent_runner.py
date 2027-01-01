@@ -98,7 +98,7 @@ def run_agent(broker,reviewed,emit,*,planner=plan_step,guard_ok=lambda:True,summ
                                       broker.remaining_actions if multi else broker.scope.max_actions-spent)
                 if proposal.kind not in ("done","guide"):
                     emit("thinking",f"Scoped plan: {ledger.verified} verified, {len(ledger.pending)} pending.",current)
-                    if prior != ledger.pending and requires_plan_review(broker.scope.objective,ledger.pending,review_all=broker.scope.review_all_actions):
+                    if prior != ledger.pending and requires_plan_review(broker.scope.objective,ledger.pending,scope=broker.scope,frame=current,action=proposal,review_all=broker.scope.review_all_actions):
                         require()
                         if plan_review is None or plan_review(broker.scope,ledger.pending,current) is not True:
                             raise Rejected("AGENT-PLAN: Ordered plan not locally approved; no planned operation sent.")
