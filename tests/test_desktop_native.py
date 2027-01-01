@@ -248,6 +248,120 @@ class DesktopNativeBoundaryTests(unittest.TestCase):
                         adapter._launch_notepad(None, lambda: None)
                 self.assertEqual(inventory.call_count, 2)
 
+
+    def test_save_dialog_modern_direct_owner_and_transition(self):
+        from contextlib import ExitStack
+        target = object.__new__(DesktopTarget)
+        target.descriptor = DesktopWindow("notepad", 11, 22, 100, r"C:\Notepad.exe", "Notepad", "pkg")
+        target.identity = SimpleNamespace(hwnd=11, pid=22)
+        uia, dialog = Mock(), Mock()
+        # Model Windows metadata; no OS windows, COM, input or file save.
+        with ExitStack() as stack:
+            def stub(obj, name, **kwargs):
+                return stack.enter_context(patch.object(obj, name, create=True, **kwargs))
+            stub(adapter, "_default_desktop")
+            stub(adapter.native, "IsWindow", return_value=True)
+            stub(adapter.native, "IsWindowVisible", return_value=True)
+            stub(adapter.native, "IsIconic", return_value=False)
+            stub(adapter.checks, "_IsHung", return_value=False)
+            owner_pid = stub(adapter.checks, "_owner_pid", side_effect=lambda w: 22 if w in (11,33,44) else 99)
+            owner = stub(adapter.checks, "_GetWindow", side_effect=lambda w, flag: 11 if w in (33,44) else 0)
+            stub(adapter, "_Ancestor", side_effect=lambda w, flag: w)  # direct owner, different GA_ROOTOWNER
+            stub(adapter.checks, "_class", side_effect=lambda w: "Notepad" if w == 11 else "#32770")
+            stub(adapter.checks, "_IsEnabled", side_effect=lambda w: w != 11)
+            title = stub(adapter, "_title", return_value="Save as")
+            roots = stub(adapter.checks, "_visible_roots", return_value=[(11,22)])
+            fg = stub(adapter, "_Foreground", return_value=11)
+            stub(adapter.checks, "_process_metadata", return_value=(100, target.descriptor.executable))
+            stub(adapter, "_notepad_package", return_value="pkg")
+            root = stub(adapter, "_root", return_value=dialog)
+            self.assertIsNone(target._save_dialog(uia, 11, pending=True))
+            root.assert_not_called()
+            fg.return_value = 33  # verified direct owner foreground, not yet in inventory
+            self.assertIsNone(target._save_dialog(uia, 11, pending=True))
+            root.assert_not_called()
+            with self.assertRaisesRegex(Rejected, "dialog is missing"):
+                target._save_dialog(uia, 11)
+            roots.return_value = [(11,22),(33,22)]
+            self.assertEqual(target._save_dialog(uia, 11, pending=True), (33,dialog))
+            root.assert_called_once_with(uia, 33, 22)
+            title.return_value = "Save As"
+            self.assertEqual(target._save_dialog(uia, 11), (33,dialog))
+            fg.return_value = 11
+            self.assertIsNone(target._save_dialog(uia, 11, pending=True))
+
+    def test_save_dialog_rejects_unrelated_nested_duplicate_and_changed_process(self):
+        from contextlib import ExitStack
+        target = object.__new__(DesktopTarget)
+        target.descriptor = DesktopWindow("notepad", 11, 22, 100, r"C:\Notepad.exe", "Notepad", "pkg")
+        target.identity = SimpleNamespace(hwnd=11, pid=22)
+        with ExitStack() as stack:
+            def stub(obj, name, **kwargs):
+                return stack.enter_context(patch.object(obj, name, create=True, **kwargs))
+            stub(adapter, "_default_desktop")
+            stub(adapter.native, "IsWindow", return_value=True)
+            stub(adapter.native, "IsWindowVisible", return_value=True)
+            stub(adapter.native, "IsIconic", return_value=False)
+            stub(adapter.checks, "_IsHung", return_value=False)
+            pid = stub(adapter.checks, "_owner_pid", side_effect=lambda w: 22 if w in (11,33,44) else 99)
+            owner = stub(adapter.checks, "_GetWindow", side_effect=lambda w, flag: 11 if w in (33,44) else 0)
+            ancestor = stub(adapter, "_Ancestor", side_effect=lambda w, flag: w)
+            stub(adapter.checks, "_class", side_effect=lambda w: "Notepad" if w == 11 else "#32770")
+            enabled = stub(adapter.checks, "_IsEnabled", side_effect=lambda w: w != 11)
+            title = stub(adapter, "_title", return_value="Save as")
+            roots = stub(adapter.checks, "_visible_roots", return_value=[(11,22)])
+            fg = stub(adapter, "_Foreground", return_value=99)
+            metadata = stub(adapter.checks, "_process_metadata", return_value=(100, target.descriptor.executable))
+            stub(adapter, "_notepad_package", return_value="pkg")
+            root = stub(adapter, "_root")
+            with self.assertRaises(Rejected):
+                target._save_dialog(Mock(), 11, pending=True)
+            title.assert_not_called()
+            fg.return_value = 33
+            roots.return_value = [(11,22),(33,22),(44,22)]
+            with self.assertRaisesRegex(Rejected, "unexpected popup"):
+                target._save_dialog(Mock(), 11, pending=True)
+            roots.return_value = [(11,22),(33,22)]
+            owner.side_effect = lambda w, flag: 55 if w == 33 else 0
+            ancestor.side_effect = lambda w, flag: 11 if w == 33 and flag == 3 else w
+            with self.assertRaisesRegex(Rejected, "unverified"):
+                target._save_dialog(Mock(), 11, pending=True)
+            owner.side_effect = lambda w, flag: 11 if w == 33 else 0
+            title.return_value = "Save as (unrelated)"
+            with self.assertRaisesRegex(Rejected, "unverified"):
+                target._save_dialog(Mock(), 11, pending=True)
+            title.return_value = "Save as"
+            pid.side_effect = lambda w: 22 if w == 11 else 99
+            with self.assertRaisesRegex(Rejected, "unverified"):
+                target._save_dialog(Mock(), 11, pending=True)
+            pid.side_effect = lambda w: 22
+            enabled.side_effect = lambda w: True
+            with self.assertRaisesRegex(Rejected, "unverified"):
+                target._save_dialog(Mock(), 11)
+            enabled.side_effect = lambda w: w != 11
+            metadata.return_value = (101, target.descriptor.executable)
+            with self.assertRaisesRegex(Rejected, "process identity changed"):
+                target._save_dialog(Mock(), 11)
+            root.assert_not_called()
+
+    def test_save_wait_cancellation_stops_before_any_dialog_input(self):
+        target = Mock()
+        target.identity = SimpleNamespace(hwnd=11, pid=22)
+        target._expected_text = "approved"
+        target._saved_path = ""
+        observation = SimpleNamespace(text="approved")
+        target._require_running.side_effect = [None, Rejected("Desktop action stopped.")]
+        target._save_dialog.return_value = None
+        with patch.object(adapter, "_new_path", return_value=(Path("fixture.txt"), ())), patch.object(
+                adapter, "_keyboard", return_value=Mock()), patch.object(adapter.time, "sleep"), patch.object(
+                adapter, "_visible_elements") as elements, patch.object(adapter, "_value") as value:
+            with self.assertRaisesRegex(Rejected, "Desktop action stopped"):
+                DesktopTarget._save_as(target, Mock(), Mock(), observation, Mock(), "fixture.txt", lambda: False)
+            target._send.assert_called_once()  # only initial Save As chord
+            target._save_dialog.assert_called_once_with(unittest.mock.ANY, 11, pending=True)
+            elements.assert_not_called()
+            value.assert_not_called()
+
     def test_native_editor_readback_fallback_requires_verified_handle(self):
         edit=Mock()
         with patch.object(adapter, "_verified_editor_handle", return_value=123), patch.object(

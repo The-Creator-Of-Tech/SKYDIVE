@@ -943,7 +943,7 @@ class DesktopTarget:
         current = _describe(self.identity.hwnd, self.identity.app, initial=False)
         if current != self.descriptor:
             raise Rejected("Selected app process, executable or window identity changed.")
-        if any(hwnd != current.hwnd and _Ancestor(hwnd, 3) == current.hwnd
+        if any(hwnd != current.hwnd and (checks._GetWindow(hwnd, 4) == current.hwnd or _Ancestor(hwnd, 3) == current.hwnd)
                for hwnd, _ in checks._visible_roots()):
             raise Rejected("Unexpected app menu/dialog is open; inspect it manually.")
         return current.hwnd
@@ -1281,19 +1281,62 @@ class DesktopTarget:
             raise Rejected("Actual Notepad text did not equal the approved literal draft.")
         self._expected_text, self._initial = approved, False
 
-    def _save_dialog(self, uia, hwnd):
+    @staticmethod
+    def _save_owned_popup(window, hwnd):
+        # GA_ROOTOWNER can differ during a modern common-dialog transition.
+        # Direct GW_OWNER is authoritative for eligibility; the ancestor check
+        # is retained to detect unexpected nested popups, not to accept them.
+        return window != hwnd and (checks._GetWindow(window, 4) == hwnd
+                                   or _Ancestor(window, 3) == hwnd)
+
+    def _save_dialog(self, uia, hwnd, *, pending=False):
+        _default_desktop()
+        pid = self.identity.pid
+        if (hwnd != self.identity.hwnd or not native.IsWindow(hwnd)
+                or checks._owner_pid(hwnd) != pid
+                or checks._class(hwnd) != self.descriptor.window_class
+                or not native.IsWindowVisible(hwnd) or native.IsIconic(hwnd)
+                or checks._IsHung(hwnd)):
+            raise Rejected("NP-SAVE-DIALOG: Selected Notepad parent identity changed.")
         roots = checks._visible_roots()
         dialogs = [(window, owner_pid) for window, owner_pid in roots
-                   if window != hwnd and _Ancestor(window, 3) == hwnd]
+                   if self._save_owned_popup(window, hwnd)]
+        foreground = _Foreground()
+
+        def expected(window):
+            # No title or UIA access on an unrelated foreground window.
+            return (bool(window) and window != hwnd and native.IsWindow(window)
+                    and checks._owner_pid(window) == pid
+                    and checks._GetWindow(window, 4) == hwnd
+                    and _Ancestor(window, 2) == window
+                    and checks._class(window) == "#32770"
+                    and _title(window) in {"Save As", "Save as"})
+
+        if not dialogs and pending and (foreground == hwnd or expected(foreground)):
+            # The expected modal may become foreground just before EnumWindows
+            # reports it. Wait without any UIA reads or input, never for an
+            # unrelated foreground application.
+            return None
         if len(dialogs) != 1:
             raise Rejected("Native Save As dialog is missing or there is an unexpected popup.")
-        modal, pid = dialogs[0]
-        if (pid != self.identity.pid or checks._GetWindow(modal, 4) != hwnd
-                or checks._class(modal) != "#32770" or _title(modal) != "Save As"
-                or _Foreground() != modal or not checks._IsEnabled(modal) or native.IsIconic(modal)
-                or checks._IsHung(modal)):
+        modal, owner_pid = dialogs[0]
+        if owner_pid != pid or not expected(modal):
             raise Rejected("NP-SAVE-DIALOG: Unexpected or unverified Notepad Save As modal; no save action.")
+        if pending and foreground == hwnd:
+            # The uniquely identified expected modal has not taken focus yet.
+            return None
+        if (foreground != modal or not native.IsWindowVisible(modal)
+                or not checks._IsEnabled(modal) or native.IsIconic(modal)
+                or checks._IsHung(modal) or checks._IsEnabled(hwnd)):
+            raise Rejected("NP-SAVE-DIALOG: Unexpected or unverified Notepad Save As modal; no save action.")
+        creation, executable = checks._process_metadata(pid, self.descriptor.executable)
+        if (creation != self.descriptor.creation_time or executable != self.descriptor.executable
+                or _notepad_package(pid, executable) != self.descriptor.package):
+            raise Rejected("NP-SAVE-DIALOG: Selected Notepad process identity changed.")
         root = _root(uia, modal, pid)
+        if (_Foreground() != modal or checks._GetWindow(modal, 4) != hwnd
+                or checks._owner_pid(modal) != pid or checks._IsEnabled(hwnd)):
+            raise Rejected("NP-SAVE-DIALOG: Notepad modal identity changed during verification.")
         return modal, root
 
     def _save_as(self, uia, module, observation, edit, path_text, cancelled):
@@ -1308,8 +1351,9 @@ class DesktopTarget:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             self._require_running(cancelled)
-            if _Foreground() != self.identity.hwnd:
-                modal, dialog = self._save_dialog(uia, self.identity.hwnd)
+            ready = self._save_dialog(uia, self.identity.hwnd, pending=True)
+            if ready is not None:
+                modal, dialog = ready
                 break
             time.sleep(0.05)
         else:
@@ -1357,7 +1401,7 @@ class DesktopTarget:
                 break
             if foreground not in (self.identity.hwnd, modal):
                 raise Rejected("Notepad lost its verified Save As foreground; action stopped.")
-            if any(w not in (self.identity.hwnd, modal) and _Ancestor(w, 3) == self.identity.hwnd
+            if any(w not in (self.identity.hwnd, modal) and self._save_owned_popup(w, self.identity.hwnd)
                    for w, _ in checks._visible_roots()):
                 raise Rejected("Unexpected/overwrite dialog after Save; inspect manually. No confirmation sent.")
             time.sleep(0.05)
