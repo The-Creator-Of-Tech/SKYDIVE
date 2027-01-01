@@ -5,6 +5,7 @@ fresh local evidence. It cannot create permissions, inject native code,
 choose executable paths or claim success. The independent controller and
 local broker validate every selected operation before dispatch.
 """
+from .provider_credentials import get_session_key
 from dataclasses import dataclass
 import json
 import os
@@ -141,7 +142,7 @@ def plan_control_step(transcript, context, *, allowed_kinds, screen_parts=(),
         raise Rejected("CONTROL-PLAN: Invalid local evidence.") from None
     if len(detail) > 36_000:
         raise Rejected("CONTROL-PLAN: Local evidence exceeds bounds.")
-    key = os.environ.get("GEMINI_API_KEY", "")
+    key = get_session_key()
     if not key.strip():
         raise Rejected("CONTROL-PLAN: Configure your own Gemini key.")
     payload = {"systemInstruction": {"parts": [{"text": COMPOUND_SYSTEM if compound else SYSTEM}]},

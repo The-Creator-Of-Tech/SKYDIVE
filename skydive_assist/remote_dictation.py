@@ -1,4 +1,5 @@
 """Explicit one-shot Gemini dictation, never an action or always-on recorder."""
+from .provider_credentials import get_session_key
 import base64
 import io
 import json
@@ -88,7 +89,7 @@ def transcribe(model,stop,meter=None,*,consent=False,recorder=record_pcm,transpo
         raise Rejected("Remote dictation requires separate explicit audio consent.")
     if not isinstance(model,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}",model):
         raise Rejected("Choose a valid Gemini audio-capable model ID.")
-    key=os.environ.get("GEMINI_API_KEY")
+    key=get_session_key()
     if not key:
         raise Rejected("Configure your Gemini key before remote dictation.")
     if stop.is_set():
@@ -270,7 +271,7 @@ def transcribe_command_pcm(model, pcm, stop, *, consent=False, expected_key=None
             onset=True
     if not onset or voiced<12:
         raise CommandRecognitionRejected("local_speech")
-    key=os.environ.get("GEMINI_API_KEY")
+    key=get_session_key()
     if not key or (expected_key is not None and key != expected_key):
         raise CommandRecognitionRejected("configuration")
     buffer=io.BytesIO()

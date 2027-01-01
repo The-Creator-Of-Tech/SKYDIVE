@@ -5,6 +5,7 @@ Auth and host: https://aistudio.google.com/api-reference#authentication
 Only the user-triggered settings action may call this function. No prompts,
 capture, audio, retries, redirects, proxy or provider response logs.
 """
+from .provider_credentials import get_session_key
 import http.client
 import json
 import os
@@ -121,7 +122,7 @@ def check_live_access(*,key=None,cancel=None):
     """
     if cancel is not None and cancel.is_set():
         return _CANCELLED
-    key = os.environ.get("GEMINI_API_KEY", "") if key is None else key
+    key = get_session_key() if key is None else key
     if type(key) is not str:
         return _INVALID_KEY
     key = key.strip()

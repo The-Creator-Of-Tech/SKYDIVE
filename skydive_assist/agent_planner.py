@@ -3,6 +3,7 @@
 The planner has no native action authority. It sees only the reviewed selected
 ordinary application, trusted local control metadata, and bounded user goal.
 """
+from .provider_credentials import get_session_key
 import base64
 import io
 import json
@@ -113,7 +114,7 @@ def plan_step(scope,frame,*,remote_consent=False,progress=(),guard_ok=lambda:Tru
     validate_observation(frame,scope)
     permitted=permitted_actions(scope,frame)
     progress,feedback=validate_projection(progress,tuple(item["id"] for item in app_choices) if app_choices else ("selected",),feedback)
-    key=os.environ.get("GEMINI_API_KEY","")
+    key=get_session_key()
     if not key.strip():
         raise Rejected("AGENT-PLAN: Configure your own Gemini key.")
     if type(frame.png) is not bytes or not 1<=len(frame.png)<=4_000_000 or not 0<=time.monotonic()-frame.captured_at<=15:

@@ -5,6 +5,7 @@ or hidden/background screen capture. The caller separately previews and
 authorizes the exact selected frame, invalidates stale replies, and requires
 a new local review before rendering an optional control highlight.
 """
+from .provider_credentials import get_session_key
 import base64
 from dataclasses import dataclass
 from io import BytesIO
@@ -150,7 +151,7 @@ def explain_semantic(frame, objective, *, remote_consent=False, transport=reques
         raise Rejected("Explicit selected application image and control-label sharing consent required.")
     if not _plain(objective, MAX_OBJECTIVE):
         raise Rejected("Use a bounded non-sensitive request for application guidance.")
-    key = os.environ.get("GEMINI_API_KEY")
+    key = get_session_key()
     if (not key or not key.isascii() or len(key) > 512 or
             any(c.isspace() or not c.isprintable() for c in key)):
         raise Rejected("Configure a valid Gemini API key privately before requesting guidance.")

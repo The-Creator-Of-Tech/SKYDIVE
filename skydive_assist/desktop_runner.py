@@ -1,4 +1,5 @@
 """Single authorized observe/decide/execute/verify task orchestration."""
+from .provider_credentials import get_session_key
 import os
 import queue
 import threading
@@ -112,7 +113,7 @@ class TaskRunner:
         from .desktop_broker import _Stale
         retries=0
         corrected=False
-        provider_key=os.environ.get("GEMINI_API_KEY")
+        provider_key=get_session_key()
         self._send("capturing","Observing the selected real application.")
         try:
             self._guard()
@@ -124,7 +125,7 @@ class TaskRunner:
                 try:
                     action=self._decide(frame)
                 except ProposalPointFormatRejected:
-                    if corrected or self.broker.cancel.is_set() or os.environ.get("GEMINI_API_KEY")!=provider_key:
+                    if corrected or self.broker.cancel.is_set() or get_session_key()!=provider_key:
                         raise
                     corrected=True  # one correction across the entire task
                     self._guard()

@@ -1,14 +1,17 @@
-"""User-entered provider credentials are session-only; no secret persistence."""
+"""Explicit provider setup with optional Windows current-user secure storage."""
 import os
 import queue
 import threading
 import tkinter as tk
 from tkinter import ttk
 from .session import Rejected
+from .provider_credentials import (get_session_key, set_session_key, clear_session_key as clear_runtime_key,
+                                   remember_key, forget_key, credential_status)
 
 def configure_session_key(key, environment=None):
     """Validate local input only; never transmit, log or write a key."""
-    environment = os.environ if environment is None else environment
+    if environment is None:
+        return set_session_key(key)
     if not isinstance(key,str):
         raise Rejected("Enter your own Gemini API key.")
     key=key.strip()
@@ -17,7 +20,8 @@ def configure_session_key(key, environment=None):
     environment["GEMINI_API_KEY"]=key
 
 def clear_session_key(environment=None):
-    environment = os.environ if environment is None else environment
+    if environment is None:
+        return clear_runtime_key()
     environment.pop("GEMINI_API_KEY",None)
 
 class ProviderSetup:
@@ -35,7 +39,7 @@ class ProviderSetup:
                   font=("Segoe UI",16,"bold")).pack(anchor="w")
         ttk.Label(body,text="Use offline mode without an account, or configure your own Google "
                   "Gemini API key for optional visual inference and Live guidance. "
-                  "Your key is kept in this process only and is never written to disk by this app.",
+                  "Secure remember saves only in Windows Credential Manager for your user account. Session-only use is available below; no key is stored in app files or environment.",
                   wraplength=455,justify="left").pack(anchor="w",pady=8)
         self._access_generation=0
         self._access_cancel=None
@@ -51,12 +55,14 @@ class ProviderSetup:
                   wraplength=455,justify="left").pack(anchor="w")
         row=ttk.Frame(body)
         row.pack(fill="x",pady=(15,0))
-        self.use_button=ttk.Button(row,text="Use key for this session",command=self.use)
+        self.use_button=ttk.Button(row,text="Save key securely",command=self.save)
         self.use_button.pack(side="left")
         ttk.Button(row,text="Forget key locally",command=self.forget).pack(side="left",padx=8)
-        self.offline_button=ttk.Button(row,text="Close setup" if os.environ.get("GEMINI_API_KEY")
+        self.offline_button=ttk.Button(row,text="Close setup" if get_session_key()
                                        else "Continue offline",command=self.offline)
         self.offline_button.pack(side="right")
+        ttk.Button(body,text="Advanced: use key for this session only",command=self.use).pack(anchor="w",pady=(4,0))
+        ttk.Label(body,text="Session-only use leaves any previously remembered key unchanged. Forget removes the app credential.",wraplength=455).pack(anchor="w")
         self.access_status=tk.StringVar(value="")
         self.access_button=ttk.Button(body,text="Check configured key access (no audio)",command=self.check_access)
         self.access_button.pack(anchor="w",pady=(10,4))
@@ -98,7 +104,7 @@ class ProviderSetup:
         generation=self._access_generation
         cancel=threading.Event()
         self._access_cancel=cancel
-        key=os.environ.get("GEMINI_API_KEY","")
+        key=get_session_key()
         self.access_button.configure(state="disabled")
         self.access_status.set("Checking Google model metadata. No microphone, prompt or Live session.")
         outcome=queue.Queue(maxsize=1)
@@ -119,7 +125,7 @@ class ProviderSetup:
                     return
                 # Never display a success for a key that has been changed or
                 # forgotten even if an earlier metadata request completed.
-                if os.environ.get("GEMINI_API_KEY","")!=key:
+                if get_session_key()!=key:
                     self._invalidate_access()
                     self._refresh()
                     return
@@ -135,10 +141,10 @@ class ProviderSetup:
         self.root.after(75,poll)
 
     def _refresh(self):
-        self.status.set("Gemini key available in this process." if os.environ.get("GEMINI_API_KEY")
-                        else "No key configured. Offline actions remain available.")
+        base="Gemini key available in this process." if get_session_key() else "No key configured. Offline actions remain available."
+        self.status.set(base+(" "+credential_status() if credential_status() else ""))
         if hasattr(self,"offline_button"):
-            self.offline_button.configure(text="Close setup" if os.environ.get("GEMINI_API_KEY") else "Continue offline")
+            self.offline_button.configure(text="Close setup" if get_session_key() else "Continue offline")
 
     def use(self):
         self._invalidate_access()
@@ -152,11 +158,26 @@ class ProviderSetup:
             self.key.set("")
             self.status.set(str(exc))
 
+    def save(self):
+        self._invalidate_access()
+        try:
+            remember_key(self.key.get())
+            self.key.set("")
+            self._refresh()
+            self.change()
+            self.dialog.destroy()
+        except Rejected as exc:
+            self.key.set("")
+            self.status.set(str(exc)+" Enter it again for session-only use.")
+
     def forget(self):
         self._invalidate_access()
-        clear_session_key()
         self.key.set("")
-        self._refresh()
+        try:
+            forget_key()
+            self._refresh()
+        except Rejected as exc:
+            self.status.set(str(exc))
         self.change()
 
     def offline(self):

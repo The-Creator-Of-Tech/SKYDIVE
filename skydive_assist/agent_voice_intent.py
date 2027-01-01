@@ -3,6 +3,7 @@
 The result routes conversation vs a candidate desktop objective. It never
 rewrites the recognized utterance or grants app/operation permission.
 """
+from .provider_credentials import get_session_key
 import json
 import os
 from dataclasses import dataclass
@@ -137,7 +138,7 @@ def classify_voice_intent(transcript, *, context=(), prior_task=None, visual_con
             or type(context) is not tuple or len(context) > 4
             or not all(_plain(t, 1000) for t in context) or not current()):
         raise Rejected("Voice routing requires a current, explicitly consented addressed turn.")
-    key = os.environ.get("GEMINI_API_KEY", "")
+    key = get_session_key()
     if not key or not key.isascii() or len(key) > 512 or any(c.isspace() or not c.isprintable() for c in key):
         raise Rejected("Configure your own Gemini key for voice routing.")
     prior_fields=voice_context_fields(prior_task)

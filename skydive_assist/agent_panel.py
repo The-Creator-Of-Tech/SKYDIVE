@@ -1,4 +1,5 @@
 """User-facing dynamic selected-app agent; separate from literal task adapters."""
+from .provider_credentials import get_session_key
 import io
 import queue
 import time
@@ -294,7 +295,7 @@ class AgentPanel(SemanticPanel):
         if self.closed or c._busy() or self.target is None or self.frame is None:
             self.status.set("AGENT-REVIEW: Capture fresh selected app first.")
             return False
-        if not c.hotkey.available or not os.environ.get("GEMINI_API_KEY","").strip():
+        if not c.hotkey.available or not get_session_key().strip():
             self.status.set("AGENT-SETUP: Emergency hotkey and own Gemini key are required.")
             return False
         target,reviewed=self.target,self.frame

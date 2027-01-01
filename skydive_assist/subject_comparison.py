@@ -7,6 +7,7 @@ request with current epoch/cancellation guards. This module validates the
 evidence syntax and membership, not the truth of public pages or the semantic
 entailment of a quotation. Inference is explicitly model-generated.
 """
+from .provider_credentials import get_session_key
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -535,7 +536,7 @@ def compare_subjects(request, *, remote_consent=False, transport=request_json, g
     sources, criteria = _request(request)
     compatibility,_ = legacy_constraints(request.objective,request.criteria)
     constraints = request.constraints or compatibility
-    key = os.environ.get("GEMINI_API_KEY", "")
+    key = get_session_key()
     if not key or not key.isascii() or len(key)>512 or any(c.isspace() or not c.isprintable() for c in key):
         raise Rejected("Configure your Gemini API key privately before subject comparison.")
     payload = {"systemInstruction": {"parts": [{"text": _SYSTEM}]},

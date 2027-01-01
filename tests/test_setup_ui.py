@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 import os
 from skydive_assist.setup_ui import ProviderSetup, configure_session_key, clear_session_key
-from skydive_assist import live_access
+from skydive_assist import live_access, provider_credentials
 from skydive_assist.session import Rejected
 from skydive_assist.win32 import _workspace_environment
 
@@ -39,6 +39,8 @@ class ProviderDiagnosticLifecycleTests(unittest.TestCase):
     """Run actual provider wizard callbacks with deterministic local UI/worker fixtures."""
 
     def setUp(self):
+        runtime=patch.multiple(provider_credentials,_key=None,_status="")
+        runtime.start();self.addCleanup(runtime.stop)
         key_env=patch.dict(os.environ,{"GEMINI_API_KEY":"offline-original-key"})
         key_env.start()
         self.addCleanup(key_env.stop)
@@ -93,7 +95,8 @@ class ProviderDiagnosticLifecycleTests(unittest.TestCase):
         self.workers.pop(0)()
         self.dialog.dialog.winfo_exists.return_value=False
         self.callbacks.pop(0)()
-        self.assertEqual(os.environ["GEMINI_API_KEY"],"offline-replacement-key")
+        self.assertEqual(provider_credentials.get_session_key(),"offline-replacement-key")
+        self.assertNotIn("GEMINI_API_KEY",os.environ)
         self.assertEqual(self.check.call_args.kwargs["key"],"offline-original-key")
         self.assertTrue(self.check.call_args.kwargs["cancel"].is_set())
         self.assertEqual(self.dialog.access_status.get(),"")

@@ -3,6 +3,7 @@
 No screen pixels, native metadata, tools, actions, file output or implicit
 provider fallback. The local scope owns the exact immutable source request.
 """
+from .provider_credentials import get_session_key
 from hashlib import sha256
 import json
 import os
@@ -98,7 +99,7 @@ def compare_retained(request, *, remote_consent=False, transport=request_json, g
         sources.append({"id": source.alias, "text": source.text})
     if request.active_alias not in seen:
         raise Rejected("Exact current retained source is absent.")
-    key = os.environ.get("GEMINI_API_KEY")
+    key = get_session_key()
     if not key or not key.isascii() or len(key) > 512 or any(c.isspace() or not c.isprintable() for c in key):
         raise Rejected("Configure a valid Gemini API key privately before comparing retained summaries.")
     payload = {

@@ -1,4 +1,5 @@
 """Original floating controller for consented real desktop tasks."""
+from .provider_credentials import get_session_key
 import os
 import queue
 import re
@@ -576,7 +577,7 @@ class DesktopController:
         if not self.hotkey.available:
             self._display("error","Global emergency shortcut unavailable. Desktop execution disabled.")
             return False
-        if not os.environ.get("GEMINI_API_KEY"):
+        if not get_session_key():
             self._display("error","Configure your own Gemini key in Settings before authorizing a task.")
             return False
         parent=self._dialog_parent()
@@ -1005,7 +1006,7 @@ class DesktopController:
         if self._busy():
             self.stop()
             return False
-        if not os.environ.get("GEMINI_API_KEY"):
+        if not get_session_key():
             self._display("error","Configure Gemini in Settings to dictate.")
             return False
         if not messagebox.askyesno("Dictate a request?",
@@ -1133,7 +1134,7 @@ class DesktopController:
         if self._busy():
             self.stop()
             return False
-        if not os.environ.get("GEMINI_API_KEY","").strip():
+        if not get_session_key().strip():
             self._show_error("LIVE-KEY: No Gemini API key configured. Open Settings, enter your own key, then start Live. No microphone or network was opened.")
             return False
         available=(self.target is not None and self.preview_frame is not None
@@ -1349,6 +1350,8 @@ class DesktopController:
         self.root.destroy()
 
 def main(*,controls=False):
+    from .provider_credentials import load_remembered_key
+    load_remembered_key()
     set_dpi_awareness()
     root=tk.Tk()
     from .concurrent_controller import ConcurrentDesktopController

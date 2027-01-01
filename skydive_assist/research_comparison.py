@@ -3,6 +3,7 @@
 The independent local scope creates the exact one-use source request. This
 adapter offers no tools, actions, file capability, current screen or metadata.
 """
+from .provider_credentials import get_session_key
 from hashlib import sha256
 import json
 import os
@@ -86,7 +87,7 @@ def compare_research_sources(request,*,remote_consent=False,transport=request_js
         total+=len(raw)
         if total>24000:raise Rejected("Research comparison text exceeds bounded transfer size.")
         sources.append({"id":expected,"text":source.text})
-    key=os.environ.get("GEMINI_API_KEY")
+    key=get_session_key()
     if not key or not key.isascii() or len(key)>512 or any(c.isspace() or not c.isprintable() for c in key):
         raise Rejected("Configure the Gemini API key privately before research comparison.")
     payload={"systemInstruction":{"parts":[{"text":_SYSTEM}]},

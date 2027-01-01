@@ -5,6 +5,7 @@ Audio-only mode has no target or image requirement. This module has no screen
 capture, desktop control, tool execution or transcript storage. Optional screen
 updates require separate user consent and an approved app frame/callback.
 """
+from .provider_credentials import get_session_key
 import asyncio
 import base64
 import binascii
@@ -1993,7 +1994,7 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
                 raise Rejected("A previous live screen capture is still running. Session stopped.")
         if frame is not None:
             _validate_png(frame)
-        key = os.environ.get("GEMINI_API_KEY")
+        key = get_session_key()
         if not key or not key.strip():
             raise _failure("missing_key", "local", "Set GEMINI_API_KEY before using live guidance.")
         if len(key) > 512 or not key.isascii() or any(ch.isspace() or not ch.isprintable() for ch in key):

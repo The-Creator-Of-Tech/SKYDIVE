@@ -3,6 +3,7 @@
 A transcript can revoke a task, not authorize one. The broker is the only
 source of task frames; no independent capture races native execution.
 """
+from .provider_credentials import get_session_key
 import os
 from hashlib import sha256
 import queue
@@ -395,7 +396,7 @@ class ConcurrentDesktopController(DesktopController):
         if self._busy() or self._media_busy() or not self.hotkey.available or self.closing:
             self._display("paused","CONTROL: End other work first and ensure emergency stop is available.")
             return False
-        if not os.environ.get("GEMINI_API_KEY","").strip():
+        if not get_session_key().strip():
             self._display("error","CONTROL: Configure your own Gemini key first.")
             return False
         from .control_session_ui import review_control_session,review_standard_control_session
@@ -2025,7 +2026,7 @@ class ConcurrentDesktopController(DesktopController):
                 self.agent_voice_vision_draining=None
         if self.kind=="dictation" and self._busy():
             return False
-        if not os.environ.get("GEMINI_API_KEY","").strip():
+        if not get_session_key().strip():
             self.live_current="LIVE-KEY: no configured key"
             self._show_error("LIVE-KEY: No Gemini API key configured. Open Settings, enter your own key, then start Live. No microphone or network was opened.")
             return False

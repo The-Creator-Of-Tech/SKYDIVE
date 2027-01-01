@@ -1,4 +1,5 @@
 """Explicit provider selection; no redirects, arbitrary endpoints or tools."""
+from .provider_credentials import get_session_key
 import base64
 import json
 import os
@@ -144,7 +145,7 @@ def plan(provider, model, prompt, frame, *, remote_consent=False, transport=requ
             raise Rejected("Remote image transfer needs separate user confirmation.")
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", model):
             raise Rejected("Use a Gemini model ID, not a URL or path.")
-        key = os.environ.get("GEMINI_API_KEY")
+        key = get_session_key()
         if not key:
             raise Rejected("GEMINI_API_KEY is not configured in the current environment.")
         payload = {

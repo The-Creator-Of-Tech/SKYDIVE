@@ -1,4 +1,5 @@
 """One-step Gemini planner. Model proposals are data, not input authority."""
+from .provider_credentials import get_session_key
 import base64
 import io
 import json
@@ -102,7 +103,7 @@ def plan(authorization,frame,objective,*,model=MODEL,remote_consent=False,
         raise Rejected("Explicit selected-app remote sharing authorization required.")
     if not isinstance(model,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}",model):
         raise Rejected("Choose a valid Gemini model ID.")
-    key=os.environ.get("GEMINI_API_KEY")
+    key=get_session_key()
     if not key:
         raise Rejected("Configure your own Gemini key first.")
     if correction is True and key!=expected_key:
@@ -145,7 +146,7 @@ def plan(authorization,frame,objective,*,model=MODEL,remote_consent=False,
           {"inlineData":{"mimeType":"image/png","data":_image(frame.png)}}]}],
         "generationConfig":{"responseMimeType":"application/json","responseJsonSchema":schema,
                             "candidateCount":1,"maxOutputTokens":2048}}
-    if guard_ok() is not True or os.environ.get("GEMINI_API_KEY")!=key:
+    if guard_ok() is not True or get_session_key()!=key:
         raise Rejected("Desktop task stopped or provider configuration changed; no request sent.")
     response=transport(GEMINI_URL+model+":generateContent",payload,key)
     try:

@@ -5,6 +5,7 @@ present the exact resulting operation in a trusted local review and bind
 acceptance to the original sealed voice revision before native admission.
 No provider tools, pixels, native handles, paths, host discovery or file data.
 """
+from .provider_credentials import get_session_key
 from dataclasses import dataclass, replace
 import json
 import os
@@ -1002,7 +1003,7 @@ def propose_semantic_intent(transcript,capabilities,*,context=(),pending=None,re
     if named and named!=(frozenset(capabilities.apps)&{"chrome","edge"}):
         raise Rejected("Explicit browser engine differs from or is ambiguous under the selected grant; no fallback or model canonicalization.")
     guard()
-    key=os.environ.get("GEMINI_API_KEY")
+    key=get_session_key()
     if not key or not key.isascii() or len(key)>512 or any(c.isspace() or not c.isprintable() for c in key):
         raise Rejected("Configure a Gemini API key privately before semantic planning.")
     content={"utterance":transcript,"previous_context":list(context),"operations":list(capabilities.operations),

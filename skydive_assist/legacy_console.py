@@ -1,4 +1,5 @@
 """Retired practice-console fixture; historical regression tests only."""
+from .provider_credentials import get_session_key
 import io
 import queue
 import threading
@@ -142,7 +143,7 @@ class Console:
             return
         import os
         def changed():
-            if os.environ.get("GEMINI_API_KEY"):
+            if get_session_key():
                 self.provider.set("gemini")
                 self.model.set("gemini-3.5-flash-lite")
                 self.report("Gemini key available for this process. No request was sent.")
