@@ -78,6 +78,22 @@ class SemanticIntentTests(unittest.TestCase):
         for bad in variants:
             with self.subTest(bad=bad),self.assertRaises(Rejected):self.provider("Find public ocean facts",ready(bad))
         with self.assertRaises(Rejected):self.provider("Research public ocean facts",ready(step("research_report","ocean facts\nreport.txt",3,True)),caps=replace(CAPS,research_compare=False))
+    def test_semantic_provider_failure_diagnostic_is_fixed_and_no_retry(self):
+        from skydive_assist.providers import ProviderResponseJSONRejected
+        cases=((Rejected("Provider request failed (HTTP 400)."),"HTTP 400"),
+               (Rejected("Provider quota or rate limit reached. No automatic retry or paid fallback."),"HTTP 429"),
+               (Rejected("Provider rejected credentials or model access. Check your project permissions."),"HTTP 401/403"),
+               (ProviderResponseJSONRejected("PRIVATE-RAW"),"Invalid outer response JSON"),
+               (RuntimeError("PRIVATE-RAW"),"transport or service response"),
+               (Rejected("PRIVATE-RAW"),"transport or service response"))
+        for failure,expected in cases:
+            with self.subTest(expected=expected):
+                transport=Mock(side_effect=failure)
+                with patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-only"}),self.assertRaises(Rejected) as err:
+                    propose_semantic_intent("Find public courses",CAPS,remote_consent=True,guard_ok=lambda:True,transport=transport)
+                self.assertIn(expected,str(err.exception));self.assertIn("No plan authorized",str(err.exception))
+                self.assertNotIn("PRIVATE-RAW",str(err.exception));transport.assert_called_once()
+
     def test_private_input_never_reaches_transport(self):
         for utterance in ("मेरे फ़ोन का पासवर्ड","secret token 123456","10.0.0.1 log query","my company financial report"):
             with self.subTest(utterance=utterance):

@@ -21,7 +21,7 @@ from .control_session import (
     _combined_named_summary, _compare_retained_request, _norm,
     _reviewed_app_name, UnifiedSessionAuthority, ControlSession, sequence_kinds, selected_sequence_kinds,
 )
-from .providers import GEMINI_URL, request_json, _unique_object
+from .providers import GEMINI_URL, request_json, _unique_object, ProviderResponseJSONRejected
 from .semantic_guidance import MODEL
 from .session import Rejected
 from .constraint_amendment import (affirmative_edit,amendment_marker,targeted_loss_allowed,explicit_replacement,explicit_removal,
@@ -1031,7 +1031,21 @@ def propose_semantic_intent(transcript,capabilities,*,context=(),pending=None,re
                                  "candidateCount":1,"maxOutputTokens":2048}}
     guard()
     try:response=transport(GEMINI_URL+MODEL+":generateContent",payload,key)
-    except Exception:raise Rejected("Semantic intent provider request failed.") from None
+    except ProviderResponseJSONRejected:
+        raise Rejected("SEMANTIC-PROVIDER: Invalid outer response JSON. No plan authorized.") from None
+    except Rejected as exc:
+        # Only exact fixed messages from our transport, never provider error
+        # bodies, credential details or arbitrary exception text. A 400 does
+        # not establish which request/schema/model field Google rejected.
+        safe={
+            "Provider request failed (HTTP 400).":"Gemini rejected the request (HTTP 400); check model/schema compatibility.",
+            "Provider quota or rate limit reached. No automatic retry or paid fallback.":"Gemini reported quota or rate limiting (HTTP 429).",
+            "Provider rejected credentials or model access. Check your project permissions.":"Gemini denied credentials or project/model access (HTTP 401/403).",
+        }
+        detail=safe.get(str(exc),"Semantic intent provider request failed (transport or service response).")
+        raise Rejected("SEMANTIC-PROVIDER: "+detail+" No plan authorized.") from None
+    except Exception:
+        raise Rejected("SEMANTIC-PROVIDER: Semantic intent provider request failed (transport or service response). No plan authorized.") from None
     guard()
     plan=_decode(response,capabilities,previous=pending,transcript=transcript,context=context,strict_schema=response_schema if strict else None)
     guard()
