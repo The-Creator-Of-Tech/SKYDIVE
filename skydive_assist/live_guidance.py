@@ -1766,8 +1766,23 @@ async def _addressed_audio_health(audio, gate, stop):
         await asyncio.sleep(.025)
 
 
+class _AddressedConsentStop:
+    """Event-compatible guard checked at device and worker boundaries.
+
+    The timer that wakes the session owner is not the consent boundary.
+    A delayed event loop may not defer expiry of the actual audio grant.
+    This gate does not extend consent or set the caller's Stop event.
+    """
+    def __init__(self, stop, deadline, gate):
+        self.stop, self.deadline, self.gate = stop, deadline, gate
+
+    def is_set(self):
+        return self.stop.is_set() or time.monotonic() >= self.deadline or self.gate.closed
+
+
 async def _run_addressed(gate, key, stop, emit, seconds, sd, meter, final_command,
-                         command_model, local_receipt=None, wake_model=None, user_event=None):
+                         command_model, local_receipt=None, wake_model=None, user_event=None,
+                         *, consent_deadline=None):
     """One local mic session with independent finite addressed ASR requests.
 
     No idle Live socket, no provider output or tool calls, no ambient
@@ -1775,30 +1790,36 @@ async def _run_addressed(gate, key, stop, emit, seconds, sd, meter, final_comman
     auto-retries nor authorizes a task. The original session expiry remains.
     """
     deadline=time.monotonic()+seconds
+    if consent_deadline is not None:
+        deadline=min(deadline,consent_deadline)
+    local_stop=_AddressedConsentStop(stop,deadline,gate)
     capture=LocalWakeCapture(gate) if wake_model is not None else None
-    audio=_Audio(sd,stop,meter,gate,None,capture)
+    audio=_Audio(sd,local_stop,meter,gate,None,capture)
     workers=[]
     try:
-        if stop.is_set() or seconds<=0: return
-        audio.open()
-        if stop.is_set() or time.monotonic()>=deadline: return
-        _emit(emit,"Local microphone active: "+("wake-matched clips" if capture is not None else "hold-to-command clips")+
-              " use individual Gemini recognition requests. No idle upload or Live socket.")
-        workers=[asyncio.create_task(_addressed_audio_health(audio,gate,stop)),
-                 asyncio.create_task(_final_commands(gate,stop,emit,final_command,command_model,key,user_event=user_event)),
-                 asyncio.create_task(_stopper(stop,max(0.,deadline-time.monotonic())))]
-        if capture is not None:
-            workers.append(asyncio.create_task(_local_wake_turns(capture,gate,stop,wake_model,user_event,emit)))
-        if local_receipt is not None:
-            workers.append(asyncio.create_task(_local_receipts(audio,gate,stop,local_receipt,emit)))
-        done,_=await asyncio.wait(workers,return_when=asyncio.FIRST_COMPLETED)
-        for worker in done: worker.result()
+        if not local_stop.is_set():
+            audio.open()
+        if not local_stop.is_set():
+            _emit(emit,"Local microphone active: "+("wake-matched clips" if capture is not None else "hold-to-command clips")+
+                  " use individual Gemini recognition requests. No idle upload or Live socket.")
+            workers=[asyncio.create_task(_addressed_audio_health(audio,gate,local_stop)),
+                     asyncio.create_task(_final_commands(gate,local_stop,emit,final_command,command_model,key,user_event=user_event)),
+                     asyncio.create_task(_stopper(local_stop,max(0.,deadline-time.monotonic())))]
+            if capture is not None:
+                workers.append(asyncio.create_task(_local_wake_turns(capture,gate,local_stop,wake_model,user_event,emit)))
+            if local_receipt is not None:
+                workers.append(asyncio.create_task(_local_receipts(audio,gate,local_stop,local_receipt,emit)))
+            done,_=await asyncio.wait(workers,return_when=asyncio.FIRST_COMPLETED)
+            for worker in done: worker.result()
     finally:
-        # Revoke before audio cleanup or any late unary ASR result.
+        # Revoke first. A driver cleanup error must not bypass cancellation
+        # and collection of all the session-owned asynchronous workers.
         gate.close()
-        audio.close()
-        for worker in workers: worker.cancel()
-        if workers: await asyncio.gather(*workers,return_exceptions=True)
+        try:
+            audio.close()
+        finally:
+            for worker in workers: worker.cancel()
+            if workers: await asyncio.gather(*workers,return_exceptions=True)
     if not stop.is_set():
         if time.monotonic()>=deadline:
             _emit(emit,"Local command session time limit reached.")
@@ -2070,7 +2091,7 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
             try:
                 asyncio.run(_run_addressed(command_turn,key,stop,emit,
                     max(0.,seconds-(time.monotonic()-started)),sd,meter,final_command,command_model,
-                    local_receipt,wake_model,user_event))
+                    local_receipt,wake_model,user_event,consent_deadline=started+seconds))
             except Rejected:
                 raise
             except Exception:

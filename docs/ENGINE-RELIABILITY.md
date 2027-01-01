@@ -16,3 +16,6 @@ The active suite on Linux completed 1,309 cases: 1,225 passed, 84 skipped, zero 
 
 ## Windows gate
 Before a product release, test the exact executable with an ordinary Windows user, a freshly selected benign window, actual verified before/after UI state, two deliberate audio commands (and a typed command) in one session, cancellation, and expiry. Never substitute a synthetic boundary or an app launch for actual action verification.
+
+## Absolute consent deadline and cleanup regression
+Local addressed sessions now enforce the absolute monotonic consent deadline at the device and recognition worker boundaries, independent of periodic owner wake-up. Stop and gate closure still immediately revoke admission; no extra permissions or retries. Cleanup errors cannot bypass asynchronous worker cancellation. See [Python time](https://docs.python.org/3.12/library/time.html) and [asyncio tasks](https://docs.python.org/3.12/library/asyncio-task.html). Four new synthetic scenario comparisons: three baseline failures repaired and one unchanged PASS. Combined 37/37 compared scenarios, 8 repairs; public Linux active suite 1,313 cases, 1,229 passed and 84 skipped. Native Windows and microphone acceptance remains pending.
