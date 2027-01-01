@@ -583,6 +583,12 @@ class _Audio:
                 samplerate=16_000, blocksize=320, channels=1, dtype="int16",
                 callback=self._mic_callback, **options)
             self.streams.append(microphone)
+            # Resolve the *opened* native input stream before callbacks begin.
+            # MME input-only lacks a true callback clock; metadata proof may
+            # select receipt-only timing, never a different device or stream.
+            from .audio_frame_clock import SingleMicFrameClock,is_verified_mme_input
+            if is_verified_mme_input(self.sd,microphone):
+                self._mic_clock=SingleMicFrameClock(verified_mme_input=True)
             input_stream_options(self.sd,choice=input_choice)
         except Rejected:
             raise _failure("microphone_device", "audio",

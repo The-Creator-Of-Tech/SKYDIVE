@@ -5,10 +5,10 @@ No microphone, speaker, model, network or acoustic echo quality is claimed.
 import asyncio
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock,patch
 import unittest
 
-from skydive_assist.audio_frame_clock import SingleMicFrameClock,InputTimingError,FRAME_BYTES,FRAME_SAMPLES
+from skydive_assist.audio_frame_clock import SingleMicFrameClock,InputTimingError,FRAME_BYTES,FRAME_SAMPLES,is_verified_mme_input
 from skydive_assist.command_turn import CommandTurn,PLAYBACK_QUIET_SECONDS
 from skydive_assist import live_guidance as live
 from tests import test_live_guidance
@@ -51,6 +51,79 @@ class AudioClockTests(unittest.TestCase):
         self.assertIsNone(first.adc_started_at);self.assertEqual(self.clock.queued_pcm(first),PCM)
         self.now[0]+=.501
         with self.assertRaises(InputTimingError):self.clock.queued_pcm(first)
+
+    def test_actual_mme_input_only_metadata_pattern_receipt_only(self):
+        # Owner laptop exact PortAudio MME trace: paired 320-frame callbacks,
+        # zero currentTime and alternating 0/.020 ADC offsets; no samples used.
+        self.clock=SingleMicFrameClock(lambda:self.now[0],verified_mme_input=True)
+        for index in range(124):
+            if index:self.now[0]+=.000030 if index%2 else .039982
+            frame=self.ingest(.020 if index%2 else 0.,0.)
+            self.assertEqual(frame.sequence,index+1)
+            self.assertIsNone(frame.adc_started_at);self.assertFalse(self.clock.timestamp_available)
+            self.assertEqual(self.clock.queued_pcm(frame),PCM)
+        self.now[0]+=.501
+        with self.assertRaises(InputTimingError):self.clock.queued_pcm(frame)
+
+    def test_partial_clock_is_not_a_general_or_midstream_fallback(self):
+        self.ingest(0.,0.)
+        with self.assertRaises(InputTimingError):self.ingest(.020,0.)
+        for invalid in (timing(1.,0.),timing(.04,0.),timing(.01,0.),timing(-.02,0.),timing(float('nan'),0.),timing(.02,.04)):
+            with self.subTest(invalid=invalid):
+                self.clock=SingleMicFrameClock(lambda:self.now[0],verified_mme_input=True)
+                self.ingest(0.,0.);self.now[0]+=.02
+                with self.assertRaises(InputTimingError):self.clock.ingest(PCM,320,invalid)
+        for adc in (-.02,1.,.04,.01):
+            self.clock=SingleMicFrameClock(lambda:self.now[0],verified_mme_input=True)
+            with self.assertRaises(InputTimingError):self.ingest(adc,0.)
+        # PortAudio's time origin is not guaranteed positive. A known clock
+        # outside the measured MME unavailable profile retains the original
+        # elapsed-age/order/freshness checks, not a new absolute-origin veto.
+        for adc,current in ((-.02,0.),(-1.,-.96)):
+            self.clock=SingleMicFrameClock(lambda:self.now[0]);first=self.ingest(adc,current)
+            self.assertTrue(self.clock.timestamp_available);self.assertIsNotNone(first.adc_started_at)
+            self.now[0]+=.020;self.ingest(adc+.020,current+.020)
+        self.clock=SingleMicFrameClock(lambda:self.now[0])
+        with self.assertRaises(InputTimingError):self.ingest(0.,-.01)  # future ADC remains rejected
+        self.clock=SingleMicFrameClock(lambda:self.now[0],verified_mme_input=True)
+        frame=self.ingest(.0200000001,0.)
+        self.assertIsNone(frame.adc_started_at)
+        self.clock=SingleMicFrameClock(lambda:self.now[0],verified_mme_input=True)
+        self.ingest(1.,1.04);self.now[0]+=.02
+        with self.assertRaises(InputTimingError):self.ingest(.02,0.)
+
+    def test_mme_profile_requires_exact_opened_windows_input(self):
+        sd=Mock();sd.query_devices.return_value={"index":4,"hostapi":0,"max_input_channels":2}
+        sd.query_hostapis.return_value={"name":"MME"}
+        stream=SimpleNamespace(device=4,channels=1,blocksize=320,samplerate=16000.)
+        self.assertTrue(is_verified_mme_input(sd,stream,platform="win32"))
+        sd.query_devices.assert_called_once_with(4,kind="input");sd.query_hostapis.assert_called_once_with(0)
+        self.assertFalse(is_verified_mme_input(sd,stream,platform="linux"))
+        for incorrect in ({"name":"Windows WASAPI"},{"name":"Windows DirectSound"},{"name":"MME other"}):
+            sd.query_hostapis.return_value=incorrect
+            self.assertFalse(is_verified_mme_input(sd,stream,platform="win32"))
+        sd.query_hostapis.return_value={"name":"MME"};stream.device=True
+        self.assertFalse(is_verified_mme_input(sd,stream,platform="win32"))
+
+    def test_actual_audio_binds_mme_profile_before_native_callback(self):
+        class MME(test_live_guidance.FakeSD):
+            def RawInputStream(self,**kwargs):
+                stream=super().RawInputStream(**kwargs)
+                stream.device=4;stream.channels=1;stream.blocksize=320;stream.samplerate=16000.
+                return stream
+            def query_devices(self,index,kind):return {"index":index,"hostapi":0,"max_input_channels":2}
+            def query_hostapis(self,index):return {"name":"MME"}
+        audio=live._Audio(MME(),threading.Event())
+        with patch("skydive_assist.audio_frame_clock.sys.platform","win32"):
+            audio.open()
+        try:
+            # FakeStream's first zero-time callback starts the unknown clock.
+            audio._mic_callback(PCM,320,timing(.020,0.),SimpleNamespace(input_overflow=False))
+            self.assertFalse(audio.failed.is_set());self.assertFalse(audio._mic_clock.timestamp_available)
+            self.assertEqual(audio.mic.qsize(),2)
+            audio._mic_callback(PCM,320,timing(.02,.04),SimpleNamespace(input_overflow=False))
+            self.assertTrue(audio.failed.is_set());self.assertEqual(audio.failure,"microphone_timing")
+        finally:audio.close()
 
     def test_pre_hold_samples_never_enters_actual_command_wire(self):
         clock=[5.];gate=CommandTurn(clock=lambda:clock[0],final_capture=True)

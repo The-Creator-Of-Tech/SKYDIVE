@@ -3,11 +3,15 @@
 A PortAudio ADC timestamp is useful for rejecting old input; it is not proof
 of acoustic echo cancellation, speaker identity, or device clock accuracy.
 Drivers with no clock (both PortAudio times zero) retain callback-receipt
-freshness only. They never gain additional wake or action authorization.
+freshness only. Independently identified Windows MME input-only streams can
+also report bounded synthetic ADC offsets while currentTime stays zero. This
+is not a valid shared clock; it receives the same receipt-only treatment.
+Neither profile gains additional wake or action authorization.
 No audio is stored persistently or uploaded by this module.
 """
 from dataclasses import dataclass, field
 import math
+import sys
 import time
 
 
@@ -20,6 +24,30 @@ MAX_CALLBACK_GAP=.50
 MAX_ADC_GAP=.035
 MIN_ADC_DELTA=.010
 MAX_CLOCK_OFFSET_DRIFT=.10
+# MME input-only callback clock is unimplemented upstream; observed buffer
+# processor ADC values are small offsets, not a physical capture time.
+MME_BUFFER_OFFSET_TOLERANCE=1e-6
+
+
+def is_verified_mme_input(sd, stream, *, platform=None):
+    """Resolve the actual opened input stream, never a default-device guess.
+
+    Only Windows MME with exact current native stream dimensions qualifies.
+    Missing/ambiguous metadata leaves the standard strict clock unchanged.
+    No device names or audio content are retained or transmitted.
+    """
+    if (sys.platform if platform is None else platform)!="win32":return False
+    try:
+        index=stream.device
+        if (type(index) is not int or index<0 or stream.channels!=1 or
+                stream.blocksize!=FRAME_SAMPLES or stream.samplerate!=PCM_RATE):return False
+        device=sd.query_devices(index,kind="input")
+        if not isinstance(device,dict) or device.get("index",index)!=index:return False
+        host_index=device.get("hostapi")
+        if type(host_index) is not int or host_index<0 or device.get("max_input_channels",0)<1:return False
+        host=sd.query_hostapis(host_index)
+        return isinstance(host,dict) and host.get("name")=="MME"
+    except Exception:return False
 
 
 class InputTimingError(ValueError):
@@ -49,8 +77,10 @@ class TimedPCMFrame:
 
 class SingleMicFrameClock:
     """Validate one serialized callback stream; never open another device."""
-    def __init__(self,clock=time.monotonic):
+    def __init__(self,clock=time.monotonic,*,verified_mme_input=False):
+        if type(verified_mme_input) is not bool:raise ValueError("Invalid microphone clock profile")
         self._clock=clock
+        self._verified_mme_input=verified_mme_input
         self._seq=0
         self._previous_receipt=None
         self._previous_adc=None
@@ -78,7 +108,20 @@ class SingleMicFrameClock:
                 current=_finite_seconds(timing.currentTime)
             except (AttributeError,TypeError,InputTimingError):
                 raise InputTimingError("Invalid microphone device clock") from None
-        known=bool(adc or current)
+        # PortAudio WMME input-only initializes timeInfo to zero and does not
+        # implement ADC/currentTime. Its buffer processor may increment ADC
+        # offsets inside a host buffer. Only actual MME has this known profile.
+        # See upstream src/hostapi/wmme/pa_win_wmme.c (input-only timeInfo).
+        if self._verified_mme_input and current==0:
+            # Exact measured paired-buffer profile: only zero or one 20 ms
+            # frame offset, with floating-point tolerance. Other driver
+            # profiles require separate evidence rather than broad admission.
+            if adc<0 or not any(math.isclose(adc,offset,rel_tol=0,abs_tol=MME_BUFFER_OFFSET_TOLERANCE)
+                                for offset in (0.,FRAME_SECONDS)):
+                raise InputTimingError("Invalid unavailable MME clock offset")
+            known=False
+        else:
+            known=bool(adc or current)
         if self._timestamp_available is not None and self._timestamp_available!=known:
             raise InputTimingError("Microphone device clock changed")
         start=None
