@@ -11,7 +11,7 @@ import tkinter as tk
 from tkinter import ttk
 import unittest
 
-from skydive_assist.control_session_ui import build_choices, review_control_session, ControlSessionChoices, _default_wake_model_candidate, _ordinary_output_folder
+from skydive_assist.control_session_ui import build_choices, standard_control_choices, review_standard_control_session, review_control_session, ControlSessionChoices, _default_wake_model_candidate, _ordinary_output_folder
 from skydive_assist.session import Rejected
 
 
@@ -23,6 +23,23 @@ class LocalChoicesTests(unittest.TestCase):
                       path_exists=lambda _p:False)
         values.update(updates)
         return build_choices(**values)
+
+    def test_standard_scope_has_only_explicit_browser_and_bounded_audio(self):
+        for model in (None,r"C:\Aero\model"):
+            result=standard_control_choices(model,model_check=lambda path:path==model)
+            self.assertEqual(result.applications,("chrome",))
+            self.assertEqual(result.browser_engine,"edge")
+            self.assertEqual(result.domains,("www.google.com",))
+            self.assertEqual((result.ttl_seconds,result.max_tasks,result.max_actions),(300,8,24))
+            self.assertTrue(result.allow_provider_frames and result.allow_provider_speech)
+            self.assertTrue(result.allow_semantic_intent)
+            self.assertEqual(result.allow_hands_free,model is not None)
+            self.assertIsNone(result.output_path)
+            self.assertIsNone(result.output_folder)
+            self.assertFalse(any((result.selected_structural,result.unified_control,result.allow_live_scoped_frames,
+                                  result.allow_followup_reply,result.direct_file_save,result.allow_compound_research)))
+        with self.assertRaises(Rejected):
+            standard_control_choices("unavailable",model_check=lambda _:False)
 
     def test_exact_scope_and_limits(self):
         result = self.choices()
@@ -433,6 +450,38 @@ class ActualConsentModalTests(unittest.TestCase):
         finally:
             root=None
             gc.collect()
+
+    def test_standard_modal_start_cancel_and_advanced_are_distinct_local_choices(self):
+        for caption in ("Start (consent)","Cancel","Advanced"):
+            failures=[]
+            deadline=time.monotonic()+4.
+            def callback():
+                dialogs=[w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel)]
+                buttons=[w for w in self._children(dialogs[0]) if isinstance(w,ttk.Button)] if dialogs else []
+                desired=next((w for w in buttons if w.cget("text")==caption),None)
+                if desired is None or "disabled" in desired.state() or not desired.winfo_viewable():
+                    if time.monotonic()<deadline:
+                        self.root.after(25,callback)
+                    elif dialogs:
+                        failures.append("Consent button not visible")
+                        dialogs[0].destroy()
+                    return
+                desired.invoke()
+            self.root.after(50,callback)
+            sentinel=standard_control_choices(None)
+            with patch("skydive_assist.control_session_ui._default_wake_model_candidate",return_value=None),patch(
+                    "skydive_assist.control_session_ui.review_control_session",return_value=sentinel) as advanced:
+                choice=review_standard_control_session(self.root,selected_structural_label="Exact reviewed app")
+            self.assertFalse(failures)
+            if caption=="Cancel":
+                self.assertIsNone(choice)
+                advanced.assert_not_called()
+            elif caption=="Advanced":
+                self.assertIs(choice,sentinel)
+                advanced.assert_called_once_with(self.root,selected_structural_label="Exact reviewed app")
+            else:
+                self.assertEqual(choice,sentinel)
+                advanced.assert_not_called()
 
     @staticmethod
     def _children(widget):

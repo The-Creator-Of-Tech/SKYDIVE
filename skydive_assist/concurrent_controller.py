@@ -387,7 +387,7 @@ class ConcurrentDesktopController(DesktopController):
             self.correction=True
             self._revoke_screen()
 
-    def control_toggle(self):
+    def control_toggle(self, *, simple=False):
         """Only this visible local gesture can arm routine spoken control."""
         if self.control_session is not None or getattr(self,"agent_voice_binding",None) is not None:
             self.stop()
@@ -398,7 +398,7 @@ class ConcurrentDesktopController(DesktopController):
         if not os.environ.get("GEMINI_API_KEY","").strip():
             self._display("error","CONTROL: Configure your own Gemini key first.")
             return False
-        from .control_session_ui import review_control_session
+        from .control_session_ui import review_control_session,review_standard_control_session
         from .document_workflow import _selected_path,_parent_snapshot
         from .control_session import ControlSession
         from .control_runner import ControlRunner
@@ -431,7 +431,7 @@ class ConcurrentDesktopController(DesktopController):
         if set_eligible():
             if len(pins)==1:opts["pinned_structural_label"]=pins[0][0].identity.label
             else:opts["pinned_structural_labels"]=tuple(pin.identity.label for pin,_ in pins)
-        choices=review_control_session(self._dialog_parent(),**opts)
+        choices=(review_standard_control_session if simple is True else review_control_session)(self._dialog_parent(),**opts)
         if choices is None or not self._review_valid(generation):
             return False
         direct_output=None

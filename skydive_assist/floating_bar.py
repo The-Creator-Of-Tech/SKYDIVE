@@ -448,7 +448,7 @@ class FloatingBar:
         self._button(footer, "View", key="capture", command=self._capture).pack(side="left")
         # Explicit control grant is visible even between automatic tasks.
         if self._callbacks["control"] is not None:
-            self.control_button = self._button(footer, "Control off", key="control")
+            self.control_button = self._button(footer, "Scope", key="control")
             self.control_button.pack(side="left", padx=(4,0))
         # Privacy has its own fixed row. Activity and optional controls cannot
         # crowd out the actual frame/reply indicator at compact widths.
@@ -820,7 +820,7 @@ class FloatingBar:
         if hasattr(self, "control_button"):
             # Caption does not depend on phase; even an active task can be revoked.
             self.control_button.configure(
-                text="End control" if active else "Control off",
+                text="End control" if active else "Scope",
                 fg=AMBER if active else TEXT)
         if not self._proposal_present:
             self._replace_text(self.proposal_text,

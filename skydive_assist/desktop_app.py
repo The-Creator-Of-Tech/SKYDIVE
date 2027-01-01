@@ -106,7 +106,7 @@ class DesktopController:
         self.panel_task_status=tk.StringVar(value="Current task: none")
         self.panel_heard_status=tk.StringVar(value="Heard/proposed task: none")
         self.bar=FloatingBar(root,self.submit,self.dictate,self.stop,self.settings,
-                             self.show_panel,self.capture,self.live,
+                             self.show_panel,self.capture,self.start_session,
                              on_select=self.select_app,on_guide=self.show_guide,
                              on_use_heard=getattr(self,"use_heard",None),
                              on_control=getattr(self,"control_toggle",None),
@@ -143,7 +143,7 @@ class DesktopController:
             ttk.Button(row,text=text,command=fn).pack(side="left",padx=4)
         controls=ttk.Frame(pane)
         controls.pack(fill="x",pady=(0,8))
-        for text,fn in (("Target",self.select_app),("View",self.capture),("Live",self.live),("Mic",self.dictate)):
+        for text,fn in (("Target",self.select_app),("View",self.capture),("Start",self.start_session),("Voice chat",self.live),("Mic",self.dictate)):
             ttk.Button(controls,text=text,command=fn).pack(side="left",padx=4)
         entry_row=ttk.Frame(pane)
         entry_row.pack(fill="x",pady=(0,8))
@@ -1027,6 +1027,15 @@ class DesktopController:
                 meter.close()
         return self._start("dictation",run,"connecting","Speak your request. Stop cancels transcription.",
                            "Mic audio → Gemini",review_generation=review_generation)
+
+    def start_session(self):
+        """Primary Start opens the actual scoped Talk & Act consent path.
+
+        The concurrent controller owns authority and Stop. The base controller
+        retains its speech-only path when native concurrent control is absent.
+        """
+        control=getattr(self,"control_toggle",None)
+        return control(simple=True) if callable(control) else self.live()
 
     def _choose_live_mode(self,screen_available,*,compatibility=False):
         """Explicit microphone consent; screen sharing is optional and off by default."""

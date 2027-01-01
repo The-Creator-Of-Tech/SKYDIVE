@@ -385,7 +385,7 @@ class NativeFloatingTests(unittest.TestCase):
 
     def test_native_control_button_visible_and_disarm_always_available(self):
         self.assertTrue(self.bar.control_button.winfo_viewable())
-        self.assertIn("Control off", self.bar.control_button.cget("text"))
+        self.assertEqual("Scope", self.bar.control_button.cget("text"))
         self.bar.control_button.invoke()
         self.assertEqual(self.events, [("control", ())])
         self.bar.set_control_session(True, "Only approved ordinary scope")

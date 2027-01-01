@@ -298,6 +298,111 @@ def _default_wake_model_candidate(resolver=None, check=_model_dir):
         return None
 
 
+def standard_control_choices(model_path=None, *, model_check=_model_dir):
+    """Exact small scope explicitly described in the standard Start dialog.
+
+    This is choices data only: no local authority, capture, voice, or native
+    activity occurs until the existing controller validates a local Start.
+    """
+    return build_choices(output_path=None, ttl="300", commands="8", actions="24",
+                         voice=True, frames=True, chrome=True, notepad=False,
+                         hosts="www.google.com", browser_engine="edge",
+                         allow_hands_free=model_path is not None,
+                         hands_free_model_path=model_path, model_check=model_check,
+                         allow_semantic_intent=True)
+
+
+def review_standard_control_session(parent, **advanced_scope):
+    """One visible local consent to the narrow, explicit Talk & Act scope."""
+    model_path = _default_wake_model_candidate()
+    dialog=tk.Toplevel(parent)
+    dialog.withdraw()
+    dialog.title("Start Talk & Act")
+    dialog.transient(parent)
+    body=ttk.Frame(dialog,padding=18)
+    body.pack(fill="both",expand=True)
+    width=max(240,min(450,parent.winfo_screenwidth()-80))
+    ttk.Label(body,text="Start Talk & Act",font=("Segoe UI",15,"bold")).pack(anchor="w")
+    wake=("Say Aero or Cloudy before each request. Nearby voices can match; this is not speaker authentication. The local wake detector sends matched speech clips to Gemini."
+          if model_path is not None else
+          "Hold the talk button to speak. No bundled wake model is available. Only held microphone audio is sent to Gemini.")
+    for text in (
+        "This session can search Google in a new isolated Microsoft Edge window without your personal browser profile. Only www.google.com is approved; other sites, selected apps, files and Notepad require Advanced.",
+        wake,
+        "Allow task-specific images and visible text from the approved browser to go to Gemini. No whole-desktop or continuous screen sharing. Natural-language proposals may send your current request and up to six previous deliberate requests to Gemini; each proposed non-exact task needs local review.",
+        "No sign-in, passwords, purchases, sending, downloads, deletion or overwrite. Five minutes, eight requests and 24 operations maximum. Stop, emergency shortcut or human input can stop native work. Google quota/data terms apply."):
+        ttk.Label(body,text=text,wraplength=width,justify="left").pack(anchor="w",fill="x",pady=(7,0))
+    status=tk.StringVar(master=dialog,value="No microphone, screen sharing or control has started.")
+    ttk.Label(body,textvariable=status,wraplength=width,justify="left").pack(anchor="w",fill="x",pady=(8,0))
+    row=ttk.Frame(body)
+    row.pack(fill="x",pady=(12,0))
+    picked=[]
+    def finish(value):
+        picked.append(value)
+        dialog.destroy()
+    def ready():
+        try:
+            if not dialog.winfo_viewable():
+                return False
+            x,y=dialog.winfo_rootx(),dialog.winfo_rooty()
+            right,bottom=x+dialog.winfo_width(),y+dialog.winfo_height()
+            return all(w.winfo_viewable() and w.winfo_width()>1 and w.winfo_height()>1
+                and x<=w.winfo_rootx() and w.winfo_rootx()+w.winfo_width()<=right
+                and y<=w.winfo_rooty() and w.winfo_rooty()+w.winfo_height()<=bottom
+                for w in (start_button,advanced_button,cancel_button))
+        except tk.TclError:
+            return False
+    def arm():
+        if not ready():
+            status.set("Start and Cancel must both be visible. Nothing started.")
+            return
+        try:
+            result=standard_control_choices(model_path)
+        except Rejected as exc:
+            status.set(str(exc))
+            return
+        finish(result)
+    start_button=ttk.Button(row,text="Start (consent)",command=arm,state="disabled")
+    start_button.pack(side="left")
+    advanced_button=ttk.Button(row,text="Advanced",command=lambda:finish("advanced"),state="disabled")
+    advanced_button.pack(side="left",padx=8)
+    cancel_button=ttk.Button(row,text="Cancel",command=lambda:finish(None))
+    cancel_button.pack(side="right")
+    dialog.protocol("WM_DELETE_WINDOW",lambda:finish(None))
+    dialog.bind("<Escape>",lambda _event:finish(None))
+    ready_deadline=time.monotonic()+5.
+    def wait_ready():
+        if not dialog.winfo_exists():
+            return
+        if ready():
+            start_button.state(["!disabled"])
+            advanced_button.state(["!disabled"])
+        elif time.monotonic()<ready_deadline:
+            dialog.after(25,wait_ready)
+        else:
+            finish(None)
+    try:
+        dialog.update_idletasks()
+        dialog.deiconify()
+        dialog.update_idletasks()
+        dialog.grab_set()
+        wait_ready()
+        if dialog.winfo_exists():
+            parent.wait_window(dialog)
+    except tk.TclError:
+        try:
+            if dialog.winfo_exists():dialog.destroy()
+        except tk.TclError:
+            pass
+        return None
+    value=picked[0] if picked else None
+    if value=="advanced":
+        # Advanced is not an authorization; the existing local review must
+        # collect all of its permissions and output scope independently.
+        return review_control_session(parent,**advanced_scope)
+    return value
+
+
 def review_control_session(parent, *, initial_directory=None,
                            selected_structural_label=None, pinned_structural_label=None,
                            pinned_structural_labels=()):

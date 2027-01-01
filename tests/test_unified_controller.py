@@ -9,6 +9,32 @@ from tests.test_control_structural import NativeBoundary
 from skydive_assist.concurrent_controller import ConcurrentDesktopController
 
 class UnifiedControllerConsentTests(unittest.TestCase):
+    def test_primary_start_uses_one_standard_review_then_existing_native_lane(self):
+        from skydive_assist.control_session_ui import standard_control_choices
+        for accept in (False,True):
+            c=object.__new__(ConcurrentDesktopController)
+            c.control_session=None;c.control_runner=None;c.closing=False;c.agent_panel=None
+            c.hotkey=SimpleNamespace(available=True);c._busy=lambda:False;c._media_busy=lambda:False
+            c._review_generation=lambda:1;c._review_valid=lambda _:True;c._dialog_parent=lambda:None
+            c._display=Mock();c._close_control=Mock();c._close_scoped_frames=Mock();c._drop_control_reply=Mock()
+            c._cancel_local_receipt=Mock();c.live=Mock(return_value=True);c._compose=Mock()
+            with patch.dict("os.environ",{"GEMINI_API_KEY":"synthetic"}),patch(
+                "skydive_assist.control_session_ui.review_standard_control_session",
+                return_value=standard_control_choices() if accept else None) as review,patch(
+                "skydive_assist.control_session_ui.review_control_session") as advanced:
+                self.assertEqual(c.start_session(),accept)
+            review.assert_called_once_with(None,selected_structural_label=None)
+            advanced.assert_not_called()
+            if not accept:
+                self.assertIsNone(c.control_session)
+                c.live.assert_not_called()
+            else:
+                self.assertEqual(c.control_session.browser_engine,"edge")
+                self.assertEqual(c.control_session.approved_hosts,("www.google.com",))
+                self.assertIsNone(c.control_session.output_path)
+                c.live.assert_called_once_with(control=True)
+                c.control_runner.close()
+
     def case(self,*,changed=False,missing_consent=False):
         target=NativeBoundary(time.monotonic)
         target.identity=replace(target.identity,executable=r"C:\Windows\System32\notepad.exe",window_class="Notepad")
