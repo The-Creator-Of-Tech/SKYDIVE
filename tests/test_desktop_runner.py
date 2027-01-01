@@ -67,6 +67,61 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(t.count,0)
 
 
+    def test_real_planner_point_format_correction_fresh_same_scope_once(self):
+        import json,os
+        from functools import partial
+        from unittest.mock import patch
+        from skydive_assist.desktop_planner import plan
+        b,t,_=broker();calls=[];events=[]
+        exact={"kind":"search","target":"chrome_address","text":QUERY}
+        replies=iter(({**exact,"point":None},exact,{"kind":"done","target":"","text":"Verified results."}))
+        def transport(_url,payload,key):
+            calls.append((payload,key,t.captures,t.count))
+            return {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(next(replies))}]}}]}
+        with patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-key"}):
+            self.assertTrue(TaskRunner(b,"Search public topic",lambda *x:events.append(x),expected_preview=b.observe(),planner=partial(plan,transport=transport)).run())
+        self.assertEqual(len(calls),3)  # initial rejection, one correction, read-only verified explanation
+        self.assertEqual([call[3] for call in calls],[0,0,1])
+        self.assertGreater(calls[1][2],calls[0][2])
+        self.assertEqual(calls[0][1],calls[1][1]);self.assertEqual(t.issued,[DesktopAction("search","chrome_address",QUERY)])
+        self.assertEqual(calls[0][0]["contents"],calls[1][0]["contents"])
+        self.assertIn("previous proposal was rejected",calls[1][0]["systemInstruction"]["parts"][0]["text"])
+        self.assertNotIn("point\": null",json.dumps(calls[1][0]))
+        self.assertTrue(any("one corrected proposal" in msg for _,msg,*_ in events))
+
+    def test_format_correction_never_dispatches_wrong_scope_repeated_point_or_changed_state(self):
+        import json,os
+        from functools import partial
+        from unittest.mock import patch
+        from skydive_assist.desktop_planner import plan
+        exact={"kind":"search","target":"chrome_address","text":QUERY,"point":[.2,.3]}
+        for scenario in ("wrong query","wrong target","unknown action","extra field","repeated point","changed state","stop","key changed"):
+            with self.subTest(scenario=scenario):
+                b,t,_=broker();calls=[]
+                response=dict(exact)
+                if scenario=="wrong query":response["text"]="not authorized"
+                elif scenario=="wrong target":response["target"]="other"
+                elif scenario=="unknown action":response["kind"]="click"
+                elif scenario=="extra field":response["command"]="unapproved"
+                def transport(_url,payload,key):
+                    calls.append(payload)
+                    if scenario=="changed state":t.state_suffix="changed"
+                    elif scenario=="stop":b.stop()
+                    elif scenario=="key changed":os.environ["GEMINI_API_KEY"]="changed-test-key"
+                    return {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(response)}]}}]}
+                with patch.dict(os.environ,{"GEMINI_API_KEY":"synthetic-key"}):
+                    with self.assertRaises(Rejected):TaskRunner(b,"Search public topic",lambda *x:None,expected_preview=b.observe(),planner=partial(plan,transport=transport)).run()
+                self.assertEqual(t.count,0)
+                self.assertEqual(len(calls),2 if scenario=="repeated point" else 1)
+
+    def test_correction_cannot_revive_a_preview_invalidated_by_transient_state(self):
+        b,t,clock=broker();old=b.observe()
+        t.state_suffix="changed";clock.advance(1);self.assertIsNotNone(b.preview())
+        t.state_suffix="";clock.advance(1)
+        with self.assertRaisesRegex(Rejected,"changed during rejected proposal"):
+            b.refresh_proposal(old)
+        self.assertEqual(t.count,0)
+
     def test_explicit_native_check_requires_actual_two_receipts(self):
         from skydive_assist.desktop_runner import native_notepad_diagnostic
         b,t,_=broker("notepad")

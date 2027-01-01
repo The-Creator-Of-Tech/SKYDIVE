@@ -36,3 +36,12 @@ class DesktopPlannerTests(unittest.TestCase):
         self.assertIn("generativelanguage.googleapis.com",url)
         self.assertNotIn(PATH,json.dumps(payload))
         self.assertNotIn(PATH,json.loads(payload["contents"][0]["parts"][0]["text"])["user_objective"])
+        schema=payload["generationConfig"]["responseJsonSchema"]
+        branches={item["properties"]["kind"]["enum"][0]:item for item in schema["anyOf"]}
+        self.assertEqual(set(branches),{"replace_text","save_as","done","guide"})
+        for kind,branch in branches.items():
+            self.assertFalse(branch["additionalProperties"])
+            self.assertEqual(branch["required"],["kind","target","text"])
+            self.assertEqual("point" in branch["properties"],kind=="guide")
+        self.assertEqual(branches["save_as"]["properties"]["text"]["enum"],[""])
+        self.assertNotIn(PATH,json.dumps(schema))

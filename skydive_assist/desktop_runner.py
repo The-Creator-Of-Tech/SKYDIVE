@@ -1,9 +1,10 @@
 """Single authorized observe/decide/execute/verify task orchestration."""
+import os
 import queue
 import threading
 import time
 from .desktop_broker import DesktopBroker, DesktopAction, _same_state
-from .desktop_planner import plan, MODEL
+from .desktop_planner import plan, MODEL, ProposalPointFormatRejected
 from .session import Rejected
 
 class TaskRunner:
@@ -33,7 +34,7 @@ class TaskRunner:
     def _send(self,phase,message,frame=None):
         self.emit(phase,message,frame)
 
-    def _decide(self,frame,*,interpret_only=False):
+    def _decide(self,frame,*,interpret_only=False,correction=False,expected_key=None):
         """Keep the local selected-window preview fresh during an API request.
 
         One model call at a time. The broker owns all native observation
@@ -46,11 +47,17 @@ class TaskRunner:
             try:
                 if cancel.is_set():
                     return
-                action=self.planner(self.broker.authorization,frame,self.objective,
-                                    model=self.model,remote_consent=True,
-                                    progress=tuple(self.progress),interpret_only=interpret_only)
+                options={"model":self.model,"remote_consent":True,
+                         "progress":tuple(self.progress),"interpret_only":interpret_only}
+                if correction:
+                    options.update(correction=True,expected_key=expected_key,
+                                   guard_ok=lambda:not cancel.is_set() and self.guard_ok() is True)
+                action=self.planner(self.broker.authorization,frame,self.objective,**options)
                 if not cancel.is_set():
                     outcome.put_nowait((True,action))
+            except ProposalPointFormatRejected:
+                if not cancel.is_set():
+                    outcome.put_nowait((False,ProposalPointFormatRejected("Only bounded guidance points are allowed, never coordinate input.")))
             except Exception as exc:
                 if not cancel.is_set():
                     outcome.put_nowait((False,str(exc) if isinstance(exc,Rejected) else "Gemini request failed."))
@@ -93,6 +100,8 @@ class TaskRunner:
         except queue.Empty:
             raise Rejected("No valid planner response received.") from None
         if not ok:
+            if type(value) is ProposalPointFormatRejected:
+                raise value
             raise Rejected(value)
         if type(value) is not DesktopAction:
             raise Rejected("Planner did not return a typed action.")
@@ -102,6 +111,8 @@ class TaskRunner:
         """Return actual verification status; never claim a model's proposal succeeded."""
         from .desktop_broker import _Stale
         retries=0
+        corrected=False
+        provider_key=os.environ.get("GEMINI_API_KEY")
         self._send("capturing","Observing the selected real application.")
         try:
             self._guard()
@@ -110,7 +121,17 @@ class TaskRunner:
                 raise Rejected("Selected app changed after consent. Capture and authorize again before any upload.")
             while not self.broker.cancel.is_set():
                 self._send("thinking","Requesting one step from Gemini on the approved app.",frame)
-                action=self._decide(frame)
+                try:
+                    action=self._decide(frame)
+                except ProposalPointFormatRejected:
+                    if corrected or self.broker.cancel.is_set() or os.environ.get("GEMINI_API_KEY")!=provider_key:
+                        raise
+                    corrected=True  # one correction across the entire task
+                    self._guard()
+                    frame=self.broker.refresh_proposal(frame)
+                    self._guard()
+                    self._send("thinking","Gemini proposal had an invalid point field; requesting one corrected proposal from the unchanged app. No action was performed.",frame)
+                    action=self._decide(frame,correction=True,expected_key=provider_key)
                 if self.broker.cancel.is_set():
                     raise Rejected("Task stopped.")
                 self._guard()

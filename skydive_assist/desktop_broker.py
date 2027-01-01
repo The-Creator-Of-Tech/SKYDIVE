@@ -484,6 +484,32 @@ class DesktopBroker:
         finally:
             self._lane.release()
 
+    def refresh_proposal(self, prior):
+        """New authoritative frame only for an unchanged pending proposal.
+
+        A local preview that already invalidated the earlier observation
+        cannot be revived even if the app has returned to its former state.
+        """
+        if not self._lane.acquire(blocking=False):
+            raise Rejected("Another desktop operation is active. No operation was queued.")
+        try:
+            self._check()
+            epoch=self._epoch
+            with self._state:
+                if type(prior) is not DesktopFrame or self._current is not prior:
+                    raise Rejected("App changed during rejected proposal. Review a fresh task.")
+                self._current=None
+            fresh=self._capture(epoch)
+            if not _same_state(prior,fresh):
+                raise Rejected("App changed during rejected proposal. Review a fresh task.")
+            with self._state:
+                if self._cancel.is_set() or self._epoch!=epoch:
+                    raise Rejected("Desktop task stopped.")
+                self._current=fresh
+            return fresh
+        finally:
+            self._lane.release()
+
     def preview(self):
         """Cadenced local view only, never an authorization revision.
 
