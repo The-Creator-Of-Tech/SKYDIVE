@@ -47,6 +47,7 @@ _LOCAL_RECEIPT_WORKER_SLOT = threading.Lock()
 _WAKE_WORKER_SLOT = threading.Lock()
 _WAKE_LOAD_SLOT = threading.Lock()
 COMMAND_ASR_TIMEOUT = 28.
+CONTINUOUS_IDLE_SECONDS = 60.
 MAX_MESSAGE_BYTES = 1_048_576
 MAX_TRANSCRIPT_CHARS = 1024
 MAX_TRANSCRIPT_EVENTS = 512
@@ -924,6 +925,7 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
     if recognizer is None:
         recognizer = transcribe_command_pcm
     loop = asyncio.get_running_loop()
+    continuous=gate.continuous
     while not stop.is_set() and not gate.closed:
         sealed = gate.take_sealed()
         if sealed is None:
@@ -936,7 +938,8 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
         accepted=False
         if not _COMMAND_ASR_SLOT.acquire(blocking=False):
             if gate.reject_final(sealed):
-                _emit(emit, "Held command recognition is busy. Hold again after it finishes.")
+                _emit(emit, "Conversation recognition is busy. Repeat after it finishes." if continuous
+                      else "Held command recognition is busy. Hold again after it finishes.")
             if sealed.follow_up_intent is not None and user_event is not None and not stop.is_set():
                 user_event(LiveUserEvent("followup_rejected"))
             continue
@@ -982,7 +985,8 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
                 break
             if (not ok or not gate.complete_final(sealed, transcript)):
                 gate.reject_final(sealed)
-                _emit(emit, "No clear final held command. Hold again or type; no task authorized.")
+                _emit(emit, "No clear final conversation turn. Repeat or type; no task authorized." if continuous
+                      else "No clear final held command. Hold again or type; no task authorized.")
                 break
             # Gate is checked again immediately before the nonblocking
             # controller handoff. Controller must also check on dispatch.
@@ -996,13 +1000,15 @@ async def _final_commands(gate, stop, emit, callback, model, key, recognizer=Non
                 if not accepted:
                     gate.discard_final(sealed.revision)
                 else:
-                    _emit(emit, "Held command recognized; local controller checking the authorized task.")
+                    _emit(emit, "Conversation turn recognized; local controller checking the request." if continuous
+                          else "Held command recognized; local controller checking the authorized task.")
             else:
                 gate.discard_final(sealed.revision)
             break
         else:
             if not cancelled.is_set() and gate.reject_final(sealed):
-                _emit(emit, "Held command recognition timed out; no task authorized.")
+                _emit(emit, "Conversation recognition timed out; no task authorized." if continuous
+                      else "Held command recognition timed out; no task authorized.")
         if sealed.follow_up_intent is not None and not accepted and user_event is not None and not stop.is_set():
             user_event(LiveUserEvent("followup_rejected"))
 
@@ -1101,6 +1107,48 @@ async def _local_wake_turns(capture,gate,stop,model,user_event,emit,recognizer=N
                     _WAKE_WORKER_SLOT.release()
                     gate.reject_handsfree_candidate(candidate.revision)
                     raise
+        await asyncio.sleep(.02)
+
+
+async def _local_conversation_turns(capture,gate,stop,user_event,emit,*,clock=time.monotonic,
+                                    inactivity=CONTINUOUS_IDLE_SECONDS):
+    """Explicit active conversation: bounded local VAD, no repeated wake.
+
+    Reuses the existing MIT Freefall local EnergyVAD and its genuine quiet
+    boundary, finite capture cap, no idle PCM egress and playback suppression.
+    Nearby voices may match this VAD; they are NOT authenticated users or
+    native task authority. The local controller must review exact tasks.
+    """
+    last_activity=clock()
+    revoked_revision=None
+    while not stop.is_set() and not gate.closed:
+        if clock()-last_activity>=inactivity:
+            # Revoke native work before dropping the media lease. No late
+            # ASR/route may run after the locally bounded inactivity expiry.
+            user_event(LiveUserEvent("onset"))
+            gate.close()
+            stop.set()
+            _emit(emit,"Continuous conversation stopped after inactivity; microphone closing.")
+            return
+        onset,reply_onset=capture.take_onset_info()
+        if onset is not None and not gate.hands_free_paused and gate.pending_handsfree_candidate(onset):
+            last_activity=clock()
+            user_event(LiveUserEvent("onset"))  # revoke-only, never permission
+            revoked_revision=onset
+        candidate=capture.take_candidate()
+        if (candidate is not None and not stop.is_set() and not gate.hands_free_paused
+                and gate.pending_handsfree_candidate(candidate.revision)):
+            # Even if a callback completed a finite clip before the event
+            # loop consumed its onset, revoke the old action before upload.
+            if revoked_revision!=candidate.revision:
+                user_event(LiveUserEvent("onset"))
+                revoked_revision=candidate.revision
+            if (not stop.is_set() and not candidate.was_follow_up
+                    and gate.confirm_continuous_candidate(candidate.revision,candidate.pcm)):
+                last_activity=clock()
+                _emit(emit,"Continuous microphone active: finite conversation turn captured locally.")
+            else:
+                gate.reject_handsfree_candidate(candidate.revision)
         await asyncio.sleep(.02)
 
 
@@ -1535,7 +1583,8 @@ async def _speaker(ws, audio, stop, emit, progress, user_event=None, task_lane=N
 def _setup_profile(frame, user_event, task_lane=None, command_turn=None, hands_free_frames=False):
     """Static local diagnostic only; never serialized to the provider."""
     return ("screen" if frame is not None or hands_free_frames else "audio") + (
-        "+local-wake" if command_turn is not None and command_turn.hands_free
+        "+continuous-vad" if command_turn is not None and command_turn.continuous
+        else "+local-wake" if command_turn is not None and command_turn.hands_free
         else "+transcription" if user_event is not None else "") + ("+task-review" if task_lane is not None else "") + ("+sealed-command" if command_turn is not None and command_turn.final_capture else "+hold-command" if command_turn is not None else "")
 
 
@@ -1569,7 +1618,13 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                 else:
                     visual_context = " No screen images are available."
                 control_system=FINAL_CONTROL_SYSTEM
-                if wake_model is not None:
+                if command_turn is not None and command_turn.continuous:
+                    control_system=control_system.replace(
+                        "only deliberately held microphone audio","only finite microphone voice-activity turns during an explicitly active conversation").replace(
+                        "ask the user to hold again","ask the user to repeat after playback ends")
+                    control_system+=(" Nearby speech can occur; no utterance authenticates the user or authorizes native work. "
+                                     "Only the local exact human review can grant a desktop task.")
+                elif wake_model is not None:
                     control_system=control_system.replace(
                         "only deliberately held microphone audio","only locally wake-matched finite microphone audio").replace(
                         "ask the user to hold again","ask the user to repeat the wake-prefixed command after playback ends")
@@ -1604,7 +1659,8 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
             # Only the explicitly opted-in reviewed-voice profile gets this
             # local revoke-only detector. Hold mode already cancels at press.
             detector = LocalVoiceActivity() if user_event is not None and command_turn is None else None
-            wake_capture=LocalWakeCapture(command_turn) if wake_model is not None else None
+            continuous=bool(command_turn is not None and command_turn.continuous)
+            wake_capture=LocalWakeCapture(command_turn) if wake_model is not None or continuous else None
             audio = _Audio(sd, stop, meter, command_turn, detector,wake_capture)
             workers = []
             try:
@@ -1631,11 +1687,13 @@ async def _session(model, frame, key, stop, emit, sd, frame_source, meter, progr
                 if stop.is_set():
                     return
                 if wake_capture is not None:
-                    _emit(emit,"Hands-free microphone active: local wake matching; only addressed clips may be uploaded.")
+                    _emit(emit,"Continuous microphone active: finite local voice-activity turns may be uploaded; nearby speech is possible."
+                          if continuous else "Hands-free microphone active: local wake matching; only addressed clips may be uploaded.")
                 workers = [asyncio.create_task(_microphone(ws, audio, stop, progress, emit, user_event, command_turn)),
                            asyncio.create_task(_speaker(ws, audio, stop, emit, progress, user_event, task_lane, command_turn))]
                 if wake_capture is not None:
-                    workers.append(asyncio.create_task(_local_wake_turns(
+                    workers.append(asyncio.create_task(_local_conversation_turns(
+                        wake_capture,command_turn,stop,user_event,emit) if continuous else _local_wake_turns(
                         wake_capture,command_turn,stop,wake_model,user_event,emit)))
                 if detector is not None:
                     workers.append(asyncio.create_task(_local_voice_activity(detector, stop, progress, user_event)))
@@ -1728,7 +1786,8 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
              hands_free_consent: bool = False,
              hands_free_frames_consent: bool = False,
              follow_up_consent: bool = False,
-             agent_voice_frames_consent: bool = False) -> None:
+             agent_voice_frames_consent: bool = False,
+             continuous_consent: bool = False) -> None:
     """Run on a worker thread, after explicit one-session remote/media consent.
 
     Optional user_event additionally requires explicit transcription consent.
@@ -1770,6 +1829,14 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
     bystanders and pronunciation errors remain possible: not speaker auth.
     Playback and quiet recovery suppress local capture; no acoustic echo
     cancellation or hands-free conversational overlap is claimed.
+    Separate continuous conversation consent allows local finite VAD turns
+    during one visible explicitly active session, without repeated wake or
+    Hold. Nearby voices can be uploaded, not authenticated. No offline wake
+    recognizer is used or substituted. The exact sealed transcript remains
+    review-only; a local human reviews each proposed native task and scope.
+    Local onset revokes earlier work, pause/Stop and 60s inactivity end
+    further input. Playback and fresh quiet still gate capture; no acoustic
+    barge-in or full-duplex claim. Never use this for ambient automation.
     An additional explicitly consented read-only reply slot is armed only
     after a verified addressed result, opens after fresh local quiet, expires
     within 10 seconds and is consumed by one local candidate. Local offline
@@ -1849,9 +1916,15 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
         elif command_turn is not None and (type(command_turn) is not CommandTurn or command_turn.closed
                 or not callable(task_request) or not callable(task_cancel) or not callable(user_event)):
             raise _failure("command_capture", "local", "Hold-to-command requires the actual scoped local review callbacks.")
+        continuous=bool(type(command_turn) is CommandTurn and command_turn.continuous)
+        if (type(continuous_consent) is not bool or continuous_consent!=continuous
+                or continuous and (not final_mode or not callable(user_event) or hands_free_model is not None
+                                   or hands_free_consent is not False or follow_up_consent is not False
+                                   or hands_free_frames_consent is not False)):
+            raise _failure("command_capture","local","Continuous conversation requires separate explicit active-session consent, exact finite local gate and revocation callback; no wake/reply-slot profile.")
         handsfree = (hands_free_model is not None or hands_free_consent is not False
                       or (type(command_turn) is CommandTurn and command_turn.hands_free))
-        if handsfree and (not final_mode or not command_turn.hands_free
+        if handsfree and not continuous and (not final_mode or not command_turn.hands_free
                 or hands_free_consent is not True or type(hands_free_model) is not str
                 or not callable(user_event)):
             raise _failure("command_capture","local","Hands-free requires explicit local wake consent, offline Vosk model and revocation callback.")
@@ -1906,7 +1979,7 @@ def run_live(model: str, frame: bytes | None, stop: threading.Event,
         except (ImportError, OSError):
             raise _failure("audio_dependency", "local",
                            "Live audio support is unavailable. Reinstall Aero and check Windows audio support.") from None
-        if handsfree:
+        if handsfree and not continuous:
             wake_model=_load_local_wake(hands_free_model,stop)
         _emit(emit, "Connecting to Gemini Live. Stop cancels this session.")
         try:

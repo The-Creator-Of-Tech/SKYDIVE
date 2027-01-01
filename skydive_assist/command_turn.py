@@ -77,14 +77,19 @@ class CommandTurn:
     ``next_wire``/``sent`` are exclusively transport-side; a queued message is
     not considered delivered until ``sent`` confirms the identical event.
     """
-    def __init__(self, clock=time.monotonic, *, final_capture=False, hands_free=False, follow_up=False):
+    def __init__(self, clock=time.monotonic, *, final_capture=False, hands_free=False, follow_up=False, continuous=False):
         self._clock = clock
         self._lock = threading.RLock()
         if (type(final_capture) is not bool or type(hands_free) is not bool or type(follow_up) is not bool
-                or (hands_free and not final_capture) or (follow_up and not hands_free)):
+                or type(continuous) is not bool or (hands_free and not final_capture)
+                or (follow_up and not hands_free) or (continuous and (not hands_free or follow_up))):
             raise ValueError("Invalid deliberate capture mode.")
         self._final_capture = final_capture
         self._hands_free = hands_free
+        # Only explicit session setup may select continuous local VAD.
+        # Unlike wake matching it deliberately permits a bounded nearby
+        # utterance to reach ASR; it never identifies a speaker or authorizes.
+        self._continuous = continuous
         self._follow_up_enabled = follow_up
         self._follow_up_arm = None
         self._last_follow_up_armed = -1
@@ -131,6 +136,10 @@ class CommandTurn:
     @property
     def hands_free(self):
         return self._hands_free
+
+    @property
+    def continuous(self):
+        return self._continuous
 
     @property
     def hands_free_paused(self):
@@ -327,7 +336,7 @@ class CommandTurn:
     def confirm_handsfree_candidate(self, revision, pcm, wake, *, local_intent=None):
         """Only trusted local offline wake recognizer may release this clip."""
         with self._lock:
-            if (not self.pending_handsfree_candidate(revision) or type(pcm) is not bytes
+            if (self._continuous or not self.pending_handsfree_candidate(revision) or type(pcm) is not bytes
                     or not MIN_FINAL_PCM<=len(pcm)<MAX_WAKE_PCM or len(pcm)%PCM_BYTES):
                 return False
             if wake is None:
@@ -340,17 +349,39 @@ class CommandTurn:
                 return False
             self._follow_up_candidate_deadline=None
             self._wake = wake
-            self._final_pcm.extend(pcm)
-            self._captured_samples = len(pcm)//2
-            self._start = self._end = self._last_text_end = None
-            self._queue.append(CommandWireEvent(revision,"start"))
-            # Bounded exact pre-captured PCM; no idle audio or partial speech
-            # uploaded. Blocks are batched to 100ms for finite transmission.
-            for i in range(0,len(pcm),PCM_BYTES*5):
-                self._queue.append(CommandWireEvent(revision,"audio",pcm[i:i+PCM_BYTES*5]))
-            self._queue.append(CommandWireEvent(revision,"end"))
-            self._state = "draining"
-            return True
+            return self._queue_candidate(revision,pcm)
+
+    def confirm_continuous_candidate(self, revision, pcm):
+        """Only trusted local finite VAD capture, explicitly opted-in session."""
+        with self._lock:
+            if (not self._continuous or not self.pending_handsfree_candidate(revision)
+                    or type(pcm) is not bytes or not MIN_FINAL_PCM<=len(pcm)<MAX_WAKE_PCM
+                    or len(pcm)%PCM_BYTES):
+                return False
+            from .audio_meter import pcm_level
+            # Independent defense-in-depth of the finite local VAD boundary;
+            # never accept a truncated loud tail as a released conversation.
+            if pcm_level(pcm[-PCM_BYTES*15:])>=.006:
+                return False
+            self._wake=None
+            self._follow_up_intent=None
+            self._follow_up_candidate_deadline=None
+            return self._queue_candidate(revision,pcm)
+
+    def _queue_candidate(self,revision,pcm):
+        # Caller holds the exact revision lock. No provider text or ambient
+        # native authority enters this wire queue.
+        self._final_pcm.extend(pcm)
+        self._captured_samples = len(pcm)//2
+        self._start = self._end = self._last_text_end = None
+        self._queue.append(CommandWireEvent(revision,"start"))
+        # Bounded exact pre-captured PCM; no idle audio or partial speech
+        # uploaded. Blocks are batched to 100ms for finite transmission.
+        for i in range(0,len(pcm),PCM_BYTES*5):
+            self._queue.append(CommandWireEvent(revision,"audio",pcm[i:i+PCM_BYTES*5]))
+        self._queue.append(CommandWireEvent(revision,"end"))
+        self._state = "draining"
+        return True
 
     def set_hands_free_paused(self, paused):
         with self._lock:

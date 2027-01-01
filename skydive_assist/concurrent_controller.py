@@ -20,6 +20,10 @@ from .audio_meter import AudioMeter
 from .task_voice_review import PendingVoiceTask,match_task_to_transcript
 
 
+# Exact local consent token, not a model string or a path.
+CONTINUOUS_CONVERSATION=object()
+
+
 class ConcurrentDesktopController(DesktopController):
     def __init__(self, root):
         self.control_session=None
@@ -1047,6 +1051,11 @@ class ConcurrentDesktopController(DesktopController):
         if is_stop_only(command.transcript):
             self.emergency_stop()
             return True
+        if gate.continuous and scope is not None:
+            # Continuous speech is not authenticated/addressed by a wake.
+            # It can never enter the separately preapproved routine native
+            # control lane; only exact per-task human-reviewed AgentPanel.
+            return False
         if scope is None:
             binding=getattr(self,"agent_voice_binding",None)
             if (binding is None or command.follow_up or command.local_intent is not None
@@ -1863,7 +1872,19 @@ class ConcurrentDesktopController(DesktopController):
                     "A fixed local Windows voice may speak the independently verified result status; the visible count and overall-goal proof remain authoritative. "
                     "No other apps, ambient instructions or unapproved sensitive operations gain authority. "
                     "Session ends after five minutes or Stop. Use non-sensitive content and headphones. "
-                    "You can interrupt native work with new addressed speech, physical input or Stop.")
+                    "You can interrupt native work with new speech onset, physical input or Stop.")
+        continuous=messagebox.askyesnocancel("Start natural continuous conversation?",
+            disclosure+"\n\nYes — keep the microphone active and converse without saying a wake word or holding a button. "
+            "The local voice-activity detector sends finite speech clips (including possible nearby voices) to Gemini twice; "
+            "it does not authenticate who spoke. No desktop task executes from ambient speech: each exact proposed goal and app scope "
+            "requires local human review before native work. Playback/quiet periods block capture; no acoustic barge-in. "
+            "After 60 seconds of inactivity the session closes. Pause mic stops new uploads; Stop closes the device. "
+            "\n\nNo — choose local wake or Hold instead. Cancel — do not start.",
+            parent=self._dialog_parent())
+        if continuous is None:
+            return None
+        if continuous is True:
+            return CONTINUOUS_CONVERSATION
         if model_path:
             choice=messagebox.askyesnocancel("Start Talk & Act?",
                 disclosure+"\n\nYes: locally matched Aero/Cloudy wake phrases (nearby voices may match; not speaker authentication). "
@@ -1955,14 +1976,15 @@ class ConcurrentDesktopController(DesktopController):
                 return False
             lease=self.coordinator.start("media")
         from .command_turn import CommandTurn
-        hands_free=bool(agent_voice and wake_choice or control and getattr(self.control_choices,"allow_hands_free",False) is True)
-        hands_free_model=wake_choice if agent_voice and hands_free else getattr(self.control_choices,"hands_free_model_path",None) if hands_free else None
-        if hands_free and (type(hands_free_model) is not str or not hands_free_model):
+        continuous=bool(agent_voice and wake_choice is CONTINUOUS_CONVERSATION)
+        hands_free=bool(continuous or agent_voice and wake_choice or control and getattr(self.control_choices,"allow_hands_free",False) is True)
+        hands_free_model=None if continuous else wake_choice if agent_voice and hands_free else getattr(self.control_choices,"hands_free_model_path",None) if hands_free else None
+        if hands_free and not continuous and (type(hands_free_model) is not str or not hands_free_model):
             self.coordinator.finish(lease)
             self._show_error("Hands-free requires a locally selected extracted offline Vosk model; no microphone opened.")
             return False
-        follow_up=bool(hands_free and getattr(self.control_choices,"allow_followup_reply",False) is True)
-        command_gate=CommandTurn(final_capture=control or agent_voice,hands_free=hands_free,follow_up=follow_up) if deliberate else None
+        follow_up=bool(hands_free and not continuous and getattr(self.control_choices,"allow_followup_reply",False) is True)
+        command_gate=CommandTurn(final_capture=control or agent_voice,hands_free=hands_free,follow_up=follow_up,continuous=continuous) if deliberate else None
         control_scope=getattr(self,"control_session",None) if control else None
         self._clear_agent_voice_turns(end=True)
         self.agent_voice_binding=binding if agent_voice else None
@@ -2068,7 +2090,7 @@ class ConcurrentDesktopController(DesktopController):
         meter=AudioMeter()
         self.media_meter=meter
         self.media_phase="connecting"
-        self.media_message=("Connecting: Talk & Act, local wake." if agent_voice and hands_free else "Connecting: Talk & Act, Hold talk." if agent_voice else "Connecting: local wake and scoped hands-free control." if hands_free else "Connecting: deliberate scoped control." if control else "Connecting: speech review enabled." if transcript
+        self.media_message=("Connecting: Talk & Act, continuous conversation." if continuous else "Connecting: Talk & Act, local wake." if agent_voice and hands_free else "Connecting: Talk & Act, Hold talk." if agent_voice else "Connecting: local wake and scoped hands-free control." if hands_free else "Connecting: deliberate scoped control." if control else "Connecting: speech review enabled." if transcript
                             else "Connecting: compatibility voice only.")
         def run():
             try:
@@ -2104,7 +2126,9 @@ class ConcurrentDesktopController(DesktopController):
                 from .remote_dictation import COMMAND_TRANSCRIPT_MODEL
                 final_args=({"final_command":lambda dto:self._on_final_command(lease,dto),
                              "command_model":COMMAND_TRANSCRIPT_MODEL,"final_consent":True} if control or agent_voice else {})
-                if hands_free:
+                if continuous:
+                    final_args["continuous_consent"]=True
+                elif hands_free:
                     final_args.update(hands_free_model=hands_free_model,hands_free_consent=True)
                 if follow_up:
                     final_args["follow_up_consent"]=True
@@ -2179,13 +2203,14 @@ class ConcurrentDesktopController(DesktopController):
         busy=self._media_busy()
         gate=getattr(self,"command_turn",None)
         hands_free=bool(gate is not None and getattr(gate,"hands_free",False))
+        continuous=bool(gate is not None and getattr(gate,"continuous",False))
         if hasattr(self,"panel_command_button"):
             self.panel_command_button.configure(state="normal" if busy and gate is not None and not gate.closed and not hands_free
                                                and self.media_phase!="connecting" else "disabled")
         agent_active=getattr(self,"agent_voice_binding",None) is not None
         active=getattr(self,"control_session",None) is not None
         if hasattr(self.bar,"set_control_session"):
-            self.bar.set_control_session(active or agent_active,"Talk & Act • per-task exact local scope review" if agent_active else (("Unified reviewed/isolated browser • active: "+str(self.control_session.active_lane)) if hasattr(self.control_session,"active_lane") else ("Exact selected app; bounded structural control" if self.control_session.selected_structural else "Isolated public "+("Microsoft Edge" if self.control_session.browser_engine=="edge" else "Google Chrome")+" / new Notepad scope")) if active else "")
+            self.bar.set_control_session(active or agent_active,("Continuous conversation • review native tasks" if continuous else "Talk & Act • per-task exact local scope review") if agent_active else (("Unified reviewed/isolated browser • active: "+str(self.control_session.active_lane)) if hasattr(self.control_session,"active_lane") else ("Exact selected app; bounded structural control" if self.control_session.selected_structural else "Isolated public "+("Microsoft Edge" if self.control_session.browser_engine=="edge" else "Google Chrome")+" / new Notepad scope")) if active else "")
         if hasattr(self.bar,"set_local_receipt_voice"):
             authorized=(active or agent_active) and self._local_receipt_authorized()
             self.bar.set_local_receipt_voice(authorized=authorized,muted=getattr(self,"local_receipt_muted",True))
@@ -2221,8 +2246,11 @@ class ConcurrentDesktopController(DesktopController):
                               "Local wake • matched clips + scoped app → Gemini" if self.control_session.allow_provider_frames else
                               "Local wake • matched clips only → Gemini") if active and hands_free else
                              ("Held speech + scoped app → Gemini" if self.control_session.allow_provider_frames else "Held speech only → Gemini") if active else
-                             (("Local wake • " if hands_free else "Hold • ")+
-                              ("approved foreground images + addressed audio → Gemini" if getattr(self,"agent_voice_vision",None) is not None and self.agent_voice_vision.sharing
+                             (("Continuous mic • " if continuous else "Local wake • " if hands_free else "Hold • ")+
+                              ("Mic paused • no new clips" if continuous and getattr(gate,"hands_free_paused",False)
+                               else "approved foreground images + finite conversation clips → Gemini" if continuous and getattr(self,"agent_voice_vision",None) is not None and self.agent_voice_vision.sharing
+                               else "finite conversation clips → Gemini; review native goals" if continuous
+                               else "approved foreground images + addressed audio → Gemini" if getattr(self,"agent_voice_vision",None) is not None and self.agent_voice_vision.sharing
                                else "addressed audio + routing text → Gemini; visual waiting/paused" if getattr(self,"agent_voice_vision",None) is not None and self.agent_voice_vision.active
                                else "addressed audio + routing text → Gemini")) if agent_active else
                              "Explicit hold only → Gemini" if gate is not None else
