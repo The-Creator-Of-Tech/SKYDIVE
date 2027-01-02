@@ -212,7 +212,7 @@ def _uia_bool(value):
 _NATIVE_WINDOW_HANDLE_PROPERTY_ID = 30020
 
 
-def _verified_native_handle(element, *, allow_virtual=False):
+def _verified_native_handle(element, *, allow_virtual=False, check_unsupported=None):
     """Normalize only a separately corroborated no-HWND child.
 
     A root still requires its exact nonzero HWND at the existing root gate.
@@ -244,7 +244,20 @@ def _verified_native_handle(element, *, allow_virtual=False):
         except Exception:
             raise Rejected(f"{prefix} (UIA-HANDLE-RECHECK)") from None
         if type(corroboration) is not int or corroboration != 0:
-            raise Rejected(f"{prefix} (UIA-HANDLE-UNVERIFIED)")
+            # Microsoft IUIAutomation.CheckNotSupported distinguishes the
+            # reserved unsupported token. This is a diagnostic only, not
+            # authority to treat a missing native handle as verified zero.
+            unsupported = False
+            if check_unsupported is not None:
+                try:
+                    result = check_unsupported(corroboration)
+                    unsupported = (result is True or
+                                   type(result) is int and result in (1, -1))
+                except Exception:
+                    pass
+            tag = ("UIA-HANDLE-UNVERIFIED; PROPERTY-NOT-SUPPORTED" if unsupported
+                   else "UIA-HANDLE-UNVERIFIED")
+            raise Rejected(f"{prefix} ({tag})")
         if current is None or type(current) is int and current == 0:
             return 0
         raise Rejected(f"{prefix} (UIA-HANDLE-CHANGED)")
@@ -272,7 +285,9 @@ def _walk_semantics(uia, root, identity, geometry, guard):
             raise Rejected("Selected UI Automation tree crossed a process boundary.")
         if _uia_bool(element.CurrentIsPassword):
             raise Rejected("A password control is present. No capture delivered.")
-        handle = _verified_native_handle(element, allow_virtual=not is_root)
+        handle = _verified_native_handle(
+            element, allow_virtual=not is_root,
+            check_unsupported=lambda value: uia.CheckNotSupported(value))
         if handle and (not adapter.native.IsWindow(handle) or checks._owner_pid(handle) != identity.pid
                        or adapter._Ancestor(handle, 2) != identity.hwnd):
             raise Rejected("Selected UI Automation element crossed a native window boundary.")

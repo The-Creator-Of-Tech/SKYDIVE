@@ -332,10 +332,22 @@ class StructuralControlRunner:
                 allowed_control_ids=(selected_tab.id,) if selected_tab is not None else None)
             resolve_routine(local_intent,preflight,self.reviewed)
         self._used = True
+        def authorized():
+            # An approved target is not permission to change focus after
+            # Stop, a revoked command or lost controller safety guard.
+            # Check independently of foreground, since ordinary selected
+            # window activation may legitimately occur before foreground
+            # verification. The actual native broker still checks identity.
+            try:
+                return (not self._closed and not cancel.is_set()
+                        and not command.cancel.is_set()
+                        and self.scope.current(command) and guard_ok() is True)
+            except Exception:
+                return False
         def guard():
             try:
-                return (not self._closed and not cancel.is_set() and self.scope.current(command)
-                        and guard_ok() is True and self.target._foreground() == self.target.identity.hwnd)
+                return (authorized() and
+                        self.target._foreground() == self.target.identity.hwnd)
             except Exception:
                 return False
         # Expiry is propagated into the actual native operation's cancellation
@@ -347,7 +359,10 @@ class StructuralControlRunner:
         verified_frames = []
         receipt = []
         try:
-            if not self._paired:foreground(self.target, command.cancel)
+            if not self._paired:
+                if not authorized():
+                    raise Rejected("Selected app authority lost before focus; no activation requested.")
+                foreground(self.target, command.cancel)
             if not guard():
                 raise Rejected("Selected app lost the independent native foreground guard.")
             session = AgentSession(self.target.identity, command.transcript, command.epoch,
