@@ -423,8 +423,12 @@ class StructuralControlRunner:
                       **({"verified_receipt_sink":lambda before,result:self.scope.record_selected_transition(command,before,result)} if self._paired else {}))
             if not receipt or receipt[-1].verified_steps != len(verified):
                 raise Rejected("Selected structural verified-step receipt mismatch.")
-            if verified_frames and guard():
+            if not guard():
+                raise Rejected("Selected structural receipt authority lost; an earlier verified step may already have occurred. Re-arm a fresh exact preview.")
+            if verified_frames:
                 validate_observation(verified_frames[-1], self.target.identity)
+                if not guard():
+                    raise Rejected("Selected structural receipt authority lost during validation; re-arm a fresh exact preview.")
                 self.reviewed = verified_frames[-1]
                 self._used = False
             if selected_tab is not None and receipt[-1].independently_verified_goal and verified==["select"]:
