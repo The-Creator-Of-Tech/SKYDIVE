@@ -1,0 +1,35 @@
+name: Windows reliability evidence (scoped)
+on:
+  push:
+    branches:
+      - feature/interaction-engine-reliability
+    paths:
+      - '.github/workflows/reliability-windows-verification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-evidence:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned project dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Read-only selected fresh Paint preview capability
+        env:
+          AERO_TEST_SEMANTIC_NATIVE: '1'
+        run: python -m unittest tests.test_semantic_window.SemanticNativeTests -v
+      - name: Actual owned test-window scroll (synthetic content)
+        if: always()
+        env:
+          AERO_TEST_OWNED_SCROLL: '1'
+        run: python -m unittest tests.test_agent_native.OwnedNativeScrollTests -v
+      - name: Local speech interruption and cancellation fixtures (not microphone)
+        if: always()
+        run: python -m unittest tests.test_local_voice_capture_integrity tests.test_structural_focus_revocation tests.test_structural_receipt_revocation -v
